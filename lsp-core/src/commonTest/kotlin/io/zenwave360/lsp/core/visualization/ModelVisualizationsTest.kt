@@ -623,6 +623,8 @@ class ModelVisualizationsTest {
                 "zenwave/readResource",
                 "zenwave/indexStatus",
                 "zenwave/flowExploration",
+                "zenwave/flowStateGraph",
+                "zenwave/flowTrace",
             ),
             ZenwaveCustomRequests.ALL,
         )

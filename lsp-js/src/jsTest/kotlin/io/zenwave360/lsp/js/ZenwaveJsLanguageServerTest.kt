@@ -294,7 +294,7 @@ class ZenwaveJsLanguageServerTest {
             listOf(
                 "zenwave/hierarchy", "zenwave/forwardReferences", "zenwave/reverseReferences", "zenwave/organizeZflServices",
                 "zenwave/eventFlowViews", "zenwave/preview", "zenwave/symbolAt", "zenwave/statResource", "zenwave/readResource",
-                "zenwave/indexStatus", "zenwave/flowExploration",
+                "zenwave/indexStatus", "zenwave/flowExploration", "zenwave/flowStateGraph", "zenwave/flowTrace",
             ),
             advertised,
         )
@@ -1151,6 +1151,84 @@ flow CheckoutFlow {
                     "-32602 flow must be a string",
                     "-32602 textDocument.uri is required",
                     "-32803 file:///workspace/nope.zfl is not open",
+                ),
+                created,
+            )
+        }
+    }
+
+    @Test
+    fun flowStateGraphAndFlowTraceAnswerForAStartAndValidateTheirParams(): Promise<Unit> {
+        val created = mutableListOf<String>()
+        val recording = RecordingConnection()
+        ZenwaveJsLanguageServer(defaultCoreLanguageServer(), recording.connection, "1.2.3-test") { code, message, _ ->
+            created += "$code $message"
+            jsonObject("responseError" to code)
+        }.listen()
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopZdlUri, "zdl", 1, shopZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopFlowUri, "zfl", 1, shopFlow))
+        fun params(extra: dynamic): dynamic {
+            val result = jsonObject("textDocument" to jsonObject("uri" to shopFlowUri))
+            js("Object.assign")(result, extra)
+            return result
+        }
+        fun call(method: String, extra: dynamic): Promise<dynamic> = recording.call(method, params(extra)) as Promise<dynamic>
+        lateinit var line: Number
+        lateinit var findingTraceSize: Number
+        lateinit var stateId: String
+
+        return call("zenwave/flowStateGraph", js("({start: 'PlaceOrder', semantics: {retryBound: 3}})")).then { graph: dynamic ->
+            assertEquals("PlaceOrder", graph.start)
+            assertEquals("3", graph.semantics.retryBound)
+            assertTrue((graph.nodes as Array<dynamic>).size > 1 && (graph.edges as Array<dynamic>).isNotEmpty())
+            call("zenwave/flowExploration", js("({})"))
+        }.then { exploration: dynamic ->
+            val finding = (exploration.starts[0].findings as Array<dynamic>).first { it.check == "E1" }
+            line = finding.range.line
+            findingTraceSize = (finding.trace as Array<dynamic>).size
+            call("zenwave/flowTrace", jsonObject("finding" to jsonObject("check" to "E1", "line" to line)))
+        }.then { marked: dynamic ->
+            assertTrue((marked.mermaid as String).startsWith("sequenceDiagram") && "E1" in (marked.mermaid as String))
+            assertEquals(findingTraceSize, (marked.trace as Array<dynamic>).size)
+            stateId = (marked.trace as Array<dynamic>).last().state as String
+            call("zenwave/flowTrace", jsonObject("stateId" to stateId))
+        }.then { unmarked: dynamic ->
+            assertTrue("E1" !in (unmarked.mermaid as String))
+            rejection(call("zenwave/flowStateGraph", js("({start: 'Nope'})")))
+        }.then { _: dynamic ->
+            rejection(call("zenwave/flowStateGraph", js("({start: 7})")))
+        }.then { _: dynamic ->
+            rejection(call("zenwave/flowTrace", js("({})")))
+        }.then { _: dynamic ->
+            rejection(call("zenwave/flowTrace", js("({stateId: 's0', finding: {check: 'E1', line: 1}})")))
+        }.then { _: dynamic ->
+            rejection(call("zenwave/flowTrace", js("({stateId: 's9999'})")))
+        }.then { _: dynamic ->
+            rejection(call("zenwave/flowTrace", js("({finding: {check: 'E3', line: 7}})")))
+        }.then { _: dynamic ->
+            rejection(call("zenwave/flowTrace", js("({finding: 'E1'})")))
+        }.then { _: dynamic ->
+            rejection(call("zenwave/flowTrace", js("({finding: {check: 1, line: 7}})")))
+        }.then { _: dynamic ->
+            rejection(call("zenwave/flowTrace", js("({finding: {check: 'E1', line: 1.5}})")))
+        }.then { _: dynamic ->
+            rejection(call("zenwave/flowTrace", js("({finding: {check: 'E1', line: 7, subject: 3}})")))
+        }.then { _: dynamic ->
+            rejection(call("zenwave/flowTrace", js("({stateId: 3})")))
+        }.then { _: dynamic ->
+            assertEquals(
+                listOf(
+                    "-32602 unknown start 'Nope', the flow has PlaceOrder",
+                    "-32602 start must be a string",
+                    "-32602 finding or stateId is required",
+                    "-32602 finding and stateId are exclusive",
+                    "-32602 unknown state 's9999' of start PlaceOrder",
+                    "-32602 unknown finding E3 at line 7 of start PlaceOrder",
+                    "-32602 finding must be an object",
+                    "-32602 finding.check must be a string",
+                    "-32602 finding.line must be a positive integer",
+                    "-32602 finding.subject must be a string",
+                    "-32602 stateId must be a string",
                 ),
                 created,
             )

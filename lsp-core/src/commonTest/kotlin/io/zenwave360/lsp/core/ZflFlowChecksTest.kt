@@ -8,6 +8,7 @@ import io.zenwave360.lsp.core.platform.InMemoryDocumentSessionStore
 import io.zenwave360.lsp.core.platform.ZenwaveLanguageServer
 import io.zenwave360.lsp.core.visualization.DocumentFailureKind
 import io.zenwave360.lsp.core.visualization.DocumentRequestException
+import io.zenwave360.lsp.core.visualization.FlowFindingRef
 import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
 import io.zenwave360.lsp.core.xref.InMemoryCrossReferenceIndex
 import io.zenwave360.lsp.core.zdl.ZdlLanguageModule
@@ -596,5 +597,91 @@ class ZflFlowChecksTest {
                 assertFailsWith<InvalidRequestParamsException> { io.zenwave360.lsp.core.visualization.semanticsNumberText("retryBound", bad) }.message,
             )
         }
+    }
+
+    // ---- zenwave/flowStateGraph and zenwave/flowTrace
+
+    private suspend fun stuckServer(name: String): Pair<ZenwaveLanguageServer, String> {
+        val text = flow(happy, "completed: PaymentCaptured { Order: CONFIRMED, Payment: CAPTURED }")
+        val zdl = writeTestFile("flowchecks/views/$name/shop.zdl", shopZdl)
+        val zfl = writeTestFile("flowchecks/views/$name/order.zfl", text)
+        return server().opened(zfl, text).opened(zdl, shopZdl) to zfl
+    }
+
+    @Test
+    fun theStateGraphOfAStartIsTheJsonOfFxR11() = runTest {
+        val (server, zfl) = stuckServer("graph")
+
+        val graph = json(server.flowStateGraph(zfl))
+
+        assertEquals("OrderFlow", graph["flow"]!!.jsonPrimitive.content)
+        assertEquals("PlaceOrder", graph["start"]!!.jsonPrimitive.content)
+        assertTrue(graph["nodes"]!!.jsonArray.size > 1)
+        assertTrue(graph["edges"]!!.jsonArray.isNotEmpty())
+        val withSwitch = json(server.flowStateGraph(zfl, start = "PlaceOrder", semantics = mapOf("retryBound" to "3")))
+        assertEquals("3", withSwitch["semantics"]!!.jsonObject["retryBound"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun aFindingsTraceIsAMarkedSequenceDiagramAndAStatesIsNot() = runTest {
+        val (server, zfl) = stuckServer("trace")
+        val finding = json(server.flowExploration(zfl))["starts"]!!.jsonArray[0].jsonObject["findings"]!!.jsonArray
+            .map { it.jsonObject }.first { it["check"]!!.jsonPrimitive.content == "E1" }
+        val line = finding["range"]!!.jsonObject["line"]!!.jsonPrimitive.content.toInt()
+
+        val marked = json(server.flowTrace(zfl, finding = FlowFindingRef("E1", line)))
+
+        val mermaid = marked["mermaid"]!!.jsonPrimitive.content
+        assertTrue(mermaid.startsWith("sequenceDiagram"), mermaid)
+        assertTrue("E1" in mermaid, "the breaking step carries the check: $mermaid")
+        val trace = marked["trace"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(finding["trace"]!!.jsonArray.size, trace.size)
+        assertEquals("PlaceOrder", marked["start"]!!.jsonPrimitive.content)
+
+        val stateId = trace.last()["state"]!!.jsonPrimitive.content
+        val unmarked = json(server.flowTrace(zfl, stateId = stateId))
+        assertTrue(unmarked["mermaid"]!!.jsonPrimitive.content.startsWith("sequenceDiagram"))
+        assertTrue("E1" !in unmarked["mermaid"]!!.jsonPrimitive.content, "a state's trace is not marked")
+        assertEquals(stateId, unmarked["trace"]!!.jsonArray.last().jsonObject["state"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun anUnknownStartFindingOrStateIsInvalidParamsWithTheSameMessagesOnEveryTransport() = runTest {
+        val (server, zfl) = stuckServer("invalid")
+        suspend fun invalid(message: String, block: suspend () -> Unit) {
+            assertEquals(message, assertFailsWith<InvalidRequestParamsException> { block() }.message)
+        }
+
+        invalid("unknown start 'Nope', the flow has PlaceOrder") { server.flowStateGraph(zfl, start = "Nope") }
+        invalid("finding or stateId is required") { server.flowTrace(zfl) }
+        invalid("finding and stateId are exclusive") { server.flowTrace(zfl, finding = FlowFindingRef("E1", 1), stateId = "s0") }
+        invalid("unknown finding E3 at line 7 of start PlaceOrder") { server.flowTrace(zfl, finding = FlowFindingRef("E3", 7)) }
+        invalid("unknown state 's9999' of start PlaceOrder") { server.flowTrace(zfl, stateId = "s9999") }
+        invalid("unknown flow 'Other', the document has OrderFlow") { server.flowStateGraph(zfl, flow = "Other") }
+        assertEquals(DocumentFailureKind.DOCUMENT_NOT_FOUND, assertFailsWith<DocumentRequestException> { server.flowTrace("file:///nope.zfl", stateId = "s0") }.kind)
+    }
+
+    @Test
+    fun anExplorationIsReusedWhileItsInputsAreTheSame() {
+        val cache = io.zenwave360.lsp.core.zfl.ZflExplorationCache(capacity = 2)
+        val related = io.zenwave360.lsp.core.contracts.RelatedDocuments(
+            mapOf("file:///a.zdl" to DocumentSnapshot(DocumentRef("file:///a.zdl", "zdl", 1), "entity A {}")),
+        )
+        val changed = io.zenwave360.lsp.core.contracts.RelatedDocuments(
+            mapOf("file:///a.zdl" to DocumentSnapshot(DocumentRef("file:///a.zdl", "zdl", 2), "entity B {}")),
+        )
+        fun key(version: Int = 1, with: io.zenwave360.lsp.core.contracts.RelatedDocuments = related, semantics: Map<String, String>? = null, checks: List<String>? = null) =
+            io.zenwave360.lsp.core.zfl.ZflExplorationCache.key("file:///f.zfl", version, with, "F", semantics, checks)
+        val sample = io.zenwave360.language.zfl.explore.ZflExploration("F", null, emptyList(), emptyMap(), emptyList())
+        var explored = 0
+
+        repeat(3) { cache.getOrPut(key()) { explored++; sample } }
+        assertEquals(1, explored, "same document version, ZDLs, semantics and checks")
+        cache.getOrPut(key(version = 2)) { explored++; sample }
+        cache.getOrPut(key(with = changed)) { explored++; sample }
+        assertEquals(3, explored, "a new version or a changed ZDL explores again")
+        assertEquals(key(semantics = mapOf("a" to "1", "b" to "2")), key(semantics = mapOf("b" to "2", "a" to "1")))
+        assertEquals(key(checks = listOf("E1", "E2")), key(checks = listOf("E2", "E1")))
+        assertTrue(key(semantics = mapOf("a" to "1")) != key() && key(checks = emptyList()) != key())
     }
 }

@@ -20,7 +20,7 @@ import io.zenwave360.lsp.core.contracts.KnownDocuments
 import io.zenwave360.lsp.core.contracts.RelatedDocuments
 import io.zenwave360.lsp.core.model.SemanticModel
 import io.zenwave360.lsp.core.parser.ZflParser
-import io.zenwave360.language.zfl.explore.ZflExploration
+import io.zenwave360.language.zfl.explore.ZflFlowExplorer
 import io.zenwave360.lsp.core.visualization.DocumentFailureKind
 import io.zenwave360.lsp.core.visualization.DocumentRequestException
 import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
@@ -36,6 +36,7 @@ class ZflLanguageModule(
     private val hierarchyBuilder = ZflHierarchyBuilder()
     private val crossReferenceContributor = ZflCrossReferenceContributor()
     private val formatter = ZflFormatter()
+    private val explorations = ZflExplorationCache()
 
     override val languageId: String = "zfl"
 
@@ -120,7 +121,10 @@ class ZflLanguageModule(
         val missing = ZflNavigation(snapshot.ref.uri, snapshot.text, data).missingZdlDiagnostics(related)
         if (data["problems"].asZflList().isNotEmpty()) return missing
         val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) } ?: return missing
-        return missing + ZflFlowChecks(snapshot.ref.uri, snapshot.text, data, zflModel, related).diagnostics()
+        val uri = snapshot.ref.uri
+        return missing + ZflFlowChecks(uri, snapshot.text, data, zflModel, related) { flow, zdls ->
+            explorations.getOrPut(ZflExplorationCache.key(uri, snapshot.ref.version, related, flow.name, null, null)) { ZflFlowExplorer().explore(flow, zdls) }
+        }.diagnostics()
     }
 
     /** The exploration of a flow of an open document against the ZDLs in [related] (FX-R7). */
@@ -131,11 +135,11 @@ class ZflLanguageModule(
         flow: String?,
         semantics: Map<String, String>?,
         checks: List<String>?,
-    ): ZflExploration {
+    ): ZflExplored {
         val semanticModel = parsedArtifact as SemanticModel
         val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) }
             ?: throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "${snapshot.ref.uri} could not be analysed")
-        return ZflFlowChecks.explore(snapshot.ref.uri, semanticModel.asZflMap(), zflModel, related, flow, semantics, checks)
+        return ZflFlowChecks.explore(snapshot.ref.uri, semanticModel.asZflMap(), zflModel, related, flow, semantics, checks, snapshot.ref.version, explorations)
     }
 
     override fun definitionDependencies(snapshot: DocumentSnapshot, position: Position, parsedArtifact: Any?): List<String> {

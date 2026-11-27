@@ -23,6 +23,8 @@ object ZenwaveCustomRequests {
     const val READ_RESOURCE = "zenwave/readResource"
     const val INDEX_STATUS = "zenwave/indexStatus"
     const val FLOW_EXPLORATION = "zenwave/flowExploration"
+    const val FLOW_STATE_GRAPH = "zenwave/flowStateGraph"
+    const val FLOW_TRACE = "zenwave/flowTrace"
 
     val ALL: List<String> = listOf(
         HIERARCHY,
@@ -36,6 +38,8 @@ object ZenwaveCustomRequests {
         READ_RESOURCE,
         INDEX_STATUS,
         FLOW_EXPLORATION,
+        FLOW_STATE_GRAPH,
+        FLOW_TRACE,
     )
 }
 
@@ -133,6 +137,9 @@ fun semanticsNumberText(name: String, value: Double): String {
     }
     return value.toLong().toString()
 }
+
+/** The finding of a `zenwave/flowTrace` request: its check, its 1-based line and, when several share them, the member or event it is about. */
+data class FlowFindingRef(val check: String, val line: Int, val subject: String? = null)
 
 /** A request's parameters are malformed. Servers send it as [ZenwaveErrorCodes.INVALID_PARAMS]. */
 class InvalidRequestParamsException(message: String) : IllegalArgumentException(message)
