@@ -583,6 +583,103 @@ class ZenwaveLspWireTest {
         assertEquals(1, link["range"].asJsonObject["start"].asJsonObject["line"].asInt, "the line of @zdl")
     }
 
+    // ---- FV-R1, FV-R2, FX-R9: the flow checks, as diagnostics and as a request
+
+    /** The diagnostics published for [uri], read until one satisfies [accept]; fails when none does within 30 seconds. */
+    private fun awaitDiagnostics(uri: String, accept: (List<JsonObject>) -> Boolean): List<JsonObject> {
+        while (true) {
+            val notification = client.notifications.poll(30, TimeUnit.SECONDS) ?: fail("no diagnostics matching for $uri")
+            if (notification["method"].asString != "textDocument/publishDiagnostics") continue
+            val published = notification["params"].asJsonObject
+            if (published["uri"].asString != uri) continue
+            val diagnostics = published["diagnostics"].asJsonArray.map { it.asJsonObject }
+            if (accept(diagnostics)) return diagnostics
+        }
+    }
+
+    private fun shopOnDisk(prefix: String): Triple<String, String, String> {
+        val dir = java.nio.file.Files.createTempDirectory(prefix)
+        java.nio.file.Files.writeString(dir.resolve("shop.zdl"), SHOP_ZDL)
+        return Triple(dir.toString(), uriOf(dir.resolve("shop.zdl")), uriOf(dir.resolve("order.zfl")))
+    }
+
+    @Test
+    fun theExplorerWarnsOnAnOpenFlowWithTheTraceAsRelatedInformation() {
+        val (_, _, zflUri) = shopOnDisk("flow-checks")
+        initialize()
+        open(zflUri, "zfl", SHOP_FLOW)
+
+        val diagnostics = awaitDiagnostics(zflUri) { list -> list.any { it["code"]?.asString == "zfl.explore.E1" } }
+
+        val stuck = diagnostics.single { it["code"]?.asString == "zfl.explore.E1" }
+        assertEquals(2, stuck["severity"].asInt, "warning")
+        assertEquals(SHOP_FLOW.lines().indexOfFirst { "when PaymentDeclined do cancelOrder" in it }, stuck["range"].asJsonObject["start"].asJsonObject["line"].asInt)
+        val trace = stuck["relatedInformation"].asJsonArray.map { it.asJsonObject }
+        assertEquals(listOf("placeOrder", "authorizePayment", "cancelOrder"), trace.drop(1).map { it["message"].asString.substringAfter(": ").substringBefore(" ") })
+        assertEquals(zflUri, trace.last()["location"].asJsonObject["uri"].asString)
+        assertTrue(trace.last()["message"].asString.endsWith("Order CREATED→CANCELLED"), trace.last().toString())
+    }
+
+    @Test
+    fun aChangeInALinkedZdlChecksTheOpenFlowAgain() {
+        val (_, zdlUri, zflUri) = shopOnDisk("flow-relint")
+        initialize()
+        open(zflUri, "zfl", SHOP_FLOW)
+        awaitDiagnostics(zflUri) { list -> list.any { it["code"]?.asString == "zfl.explore.E1" } }
+        open(zdlUri, "zdl", SHOP_ZDL)
+
+        // The ZDL loses capturePayment, so the payment never reaches CAPTURED: the flow warns without being edited.
+        val edited = SHOP_ZDL.replace("capturePayment(OrderInput) Payment", "capturePayments(OrderInput) Payment")
+        val change = JsonObject().apply {
+            add("textDocument", JsonObject().apply { addProperty("uri", zdlUri); addProperty("version", 2) })
+            add("contentChanges", JsonArray().apply { add(JsonObject().apply { addProperty("text", edited) }) })
+        }
+        notify("textDocument/didChange", change.toString())
+
+        val relinted = awaitDiagnostics(zflUri) { list -> list.any { it["code"]?.asString == "zfl.walk" && "expects CAPTURED" in it["message"].asString } }
+        assertTrue(relinted.all { it["severity"].asInt in 2..3 })
+    }
+
+    @Test
+    fun flowExplorationAnswersTheResultOfAFlowAndValidatesItsParams() {
+        val (_, _, zflUri) = shopOnDisk("flow-exploration")
+        initialize()
+        open(zflUri, "zfl", SHOP_FLOW)
+        val uri = """"textDocument":{"uri":"$zflUri"}"""
+
+        val result = request("zenwave/flowExploration", """{$uri,"semantics":{"delivery":"atLeastOnce","retryBound":3}}""").asJsonObject
+        assertEquals("OrderFlow", result["flow"].asString)
+        assertEquals("violations", result["result"].asString)
+        assertEquals("atLeastOnce", result["semantics"].asJsonObject["delivery"].asString)
+        assertEquals("3", result["semantics"].asJsonObject["retryBound"].asString)
+        val finding = result["starts"].asJsonArray[0].asJsonObject["findings"].asJsonArray.map { it.asJsonObject }.first { it["check"].asString == "E1" }
+        assertTrue(finding["trace"].asJsonArray.size() > 0)
+        val none = request("zenwave/flowExploration", """{$uri,"checks":[]}""").asJsonObject
+        assertEquals("explored", none["result"].asString)
+
+        fun invalid(params: String, message: String) {
+            val error = errorOf("zenwave/flowExploration", params)
+            assertEquals(-32602, error["code"].asInt, params)
+            assertEquals(message, error["message"].asString, params)
+        }
+        invalid("""{$uri,"semantics":{"nope":"x"}}""", "semantics: Unknown or fixed switch 'nope'")
+        invalid("""{$uri,"semantics":{"delivery":"sometimes"}}""", "semantics: delivery=sometimes is not one of exactlyOnce, atLeastOnce")
+        invalid("""{$uri,"semantics":[]}""", "semantics must be an object")
+        invalid("""{$uri,"semantics":{"delivery":{}}}""", "semantics.delivery must be a string, a number or a boolean")
+        for (integral in listOf("3", "3.0", "3e0")) {
+            assertEquals("3", request("zenwave/flowExploration", """{$uri,"semantics":{"retryBound":$integral}}""").asJsonObject["semantics"].asJsonObject["retryBound"].asString, integral)
+        }
+        invalid("""{$uri,"semantics":{"retryBound":2.5}}""", "semantics.retryBound must be an integer")
+        invalid("""{$uri,"checks":["E9"]}""", "unknown check 'E9', the checks are E1, E2, E3, E4, E5, E6, E7, E8")
+        invalid("""{$uri,"checks":"E1"}""", "checks must be an array of strings")
+        invalid("""{$uri,"flow":"Other"}""", "unknown flow 'Other', the document has OrderFlow")
+        invalid("""{$uri,"flow":7}""", "flow must be a string")
+        invalid("""{}""", "textDocument.uri is required")
+        val (code, data) = requestError("zenwave/flowExploration", """{"textDocument":{"uri":"file:///workspace/nope.zfl"}}""")
+        assertEquals(-32803, code)
+        assertEquals("documentNotFound", data!!.asJsonObject["kind"].asString)
+    }
+
     @Test
     fun definitionToAnApiDocumentWithNoRangeReachesTheClientAtTheStartOfTheFile() {
         initialize()
@@ -1224,6 +1321,96 @@ class ZenwaveLspWireTest {
             entity CustomerOrder {
                 customer Customer
                 total Integer
+            }
+        """.trimIndent()
+
+        val SHOP_ZDL = """
+            @aggregate
+            @lifecycle(field: status, initial: CREATED)
+            entity Order {
+                orderId String required unique
+                status OrderStatus
+            }
+            enum OrderStatus { CREATED, CONFIRMED, CANCELLED }
+
+            @aggregate
+            @lifecycle(field: status, initial: AUTHORIZED)
+            entity Payment {
+                orderId String required unique
+                status PaymentStatus
+            }
+            enum PaymentStatus { AUTHORIZED, DECLINED, CAPTURED }
+
+            input OrderInput { orderId String }
+
+            service OrderService for (Order) {
+                @transition(to: CREATED)
+                placeOrder(OrderInput) Order
+                @transition(from: CREATED, to: CONFIRMED)
+                confirmOrder(OrderInput) Order
+                @transition(from: [CREATED, CONFIRMED], to: CANCELLED)
+                cancelOrder(OrderInput) Order
+            }
+
+            service PaymentService for (Payment) {
+                @transition(to: [AUTHORIZED, DECLINED])
+                authorizePayment(OrderInput) Payment
+                @transition(from: AUTHORIZED, to: CAPTURED)
+                capturePayment(OrderInput) Payment
+            }
+        """.trimIndent()
+
+        /** Its cancelled branch has no `end`: the explorer finds a state at rest where no end was reached (E1). */
+        val SHOP_FLOW = """
+            systems {
+                @zdl("shop.zdl")
+                Shop {
+                    service OrderService { commands: placeOrder, confirmOrder, cancelOrder }
+                    service PaymentService { commands: authorizePayment, capturePayment }
+                }
+            }
+
+            flow OrderFlow {
+                view OrderView by Order.orderId {
+                    Order
+                    Payment.orderId
+                }
+
+                start PlaceOrder {
+                    orderId String
+                }
+
+                when PlaceOrder do placeOrder {
+                    service Shop.OrderService
+                    emits OrderPlaced
+                }
+
+                when OrderPlaced do authorizePayment {
+                    service Shop.PaymentService
+                    @outcome(authorized)
+                    emits PaymentAuthorized
+                    @outcome(declined)
+                    emits PaymentDeclined
+                }
+
+                when PaymentAuthorized do confirmOrder {
+                    service Shop.OrderService
+                    emits OrderConfirmed
+                }
+
+                when OrderConfirmed do capturePayment {
+                    service Shop.PaymentService
+                    emits PaymentCaptured
+                }
+
+                when PaymentDeclined do cancelOrder {
+                    service Shop.OrderService
+                    emits OrderCancelled
+                }
+
+                end {
+                    completed: PaymentCaptured { Order: CONFIRMED, Payment: CAPTURED }
+                }
             }
         """.trimIndent()
 

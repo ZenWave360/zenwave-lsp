@@ -99,6 +99,11 @@ internal object DtoMapper {
             source = diagnostic.source
             setCode(diagnostic.code)
             data = diagnostic.data
+            if (diagnostic.relatedInformation.isNotEmpty()) {
+                relatedInformation = diagnostic.relatedInformation.map {
+                    org.eclipse.lsp4j.DiagnosticRelatedInformation(org.eclipse.lsp4j.Location(it.uri, requireNotNull(toLspRange(it.range))), it.message)
+                }
+            }
         }
 
     private fun DiagnosticSeverity.toLspSeverity(): LspDiagnosticSeverity =
@@ -177,6 +182,14 @@ data class TextDocumentRequest(
     val variant: com.google.gson.JsonElement? = null,
     val positions: com.google.gson.JsonElement? = null,
     val lanes: com.google.gson.JsonElement? = null,
+)
+
+/** Params of `zenwave/flowExploration`. Nullable: Gson leaves absent properties null. */
+data class FlowExplorationRequest(
+    val textDocument: org.eclipse.lsp4j.TextDocumentIdentifier?,
+    val flow: com.google.gson.JsonElement? = null,
+    val semantics: com.google.gson.JsonElement? = null,
+    val checks: com.google.gson.JsonElement? = null,
 )
 
 /** Params of `zenwave/preview`; `mode` is docs (default) or diagrams for ZDL. */
@@ -299,4 +312,30 @@ internal fun positionsOrNull(positions: JsonElement?): Map<String, io.zenwave360
         id to if (x != null && y != null) io.zenwave360.lsp.core.visualization.SavedPoint(x, y)
         else io.zenwave360.lsp.core.visualization.SavedPoint(Double.NaN, Double.NaN)
     }
+}
+
+/** The `flow` param as lsp-js reads it: absent or null is the only flow of the document; any other non-string is InvalidParams. */
+internal fun flowNameOrNull(value: com.google.gson.JsonElement?): String? {
+    if (value == null || value.isJsonNull) return null
+    if (!value.isJsonPrimitive || !value.asJsonPrimitive.isString) throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("flow must be a string")
+    return value.asString
+}
+
+/** The `semantics` param as lsp-js reads it: an object of switch names to a string, number or boolean; absent or null is the defaults. */
+internal fun semanticsOrNull(value: com.google.gson.JsonElement?): Map<String, String>? {
+    if (value == null || value.isJsonNull) return null
+    if (!value.isJsonObject) throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("semantics must be an object")
+    return value.asJsonObject.entrySet().associate { (name, entry) ->
+        if (!entry.isJsonPrimitive) throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("semantics.$name must be a string, a number or a boolean")
+        name to if (entry.asJsonPrimitive.isNumber) io.zenwave360.lsp.core.visualization.semanticsNumberText(name, entry.asDouble) else entry.asString
+    }
+}
+
+/** The `checks` param as lsp-js reads it: an array of check ids; absent or null is all of them. */
+internal fun checksOrNull(value: com.google.gson.JsonElement?): List<String>? {
+    if (value == null || value.isJsonNull) return null
+    if (!value.isJsonArray || value.asJsonArray.any { !it.isJsonPrimitive || !it.asJsonPrimitive.isString }) {
+        throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("checks must be an array of strings")
+    }
+    return value.asJsonArray.map { it.asString }
 }

@@ -72,6 +72,9 @@ class ZdlLanguageModuleTest {
 
                 @transition(from: RESERVED)
                 releaseStock(ReserveStockInput) ReserveStockResult
+
+                @transition(from: RESERVED, to: RELEASED)
+                cancelStock(ReserveStockInput) ReserveStockResult
             }
         """.trimIndent()
         val snapshot = zdlSnapshot("file:///workspace/models/inventory.zdl", text)

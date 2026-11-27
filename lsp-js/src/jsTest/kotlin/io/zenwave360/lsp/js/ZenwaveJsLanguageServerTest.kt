@@ -294,7 +294,7 @@ class ZenwaveJsLanguageServerTest {
             listOf(
                 "zenwave/hierarchy", "zenwave/forwardReferences", "zenwave/reverseReferences", "zenwave/organizeZflServices",
                 "zenwave/eventFlowViews", "zenwave/preview", "zenwave/symbolAt", "zenwave/statResource", "zenwave/readResource",
-                "zenwave/indexStatus",
+                "zenwave/indexStatus", "zenwave/flowExploration",
             ),
             advertised,
         )
@@ -910,6 +910,250 @@ flow CheckoutFlow {
             rejection(views(js("({lanes: 3})")))
         }.then { _: dynamic ->
             assertEquals(listOf("-32602 unknown lanes: teams", "-32602 lanes must be a string"), created)
+        }
+    }
+
+    // ---- FV-R1, FV-R2, FX-R9, FX-R14: the flow checks, as diagnostics and as a request
+
+    private val shopZdl = """
+        @aggregate
+        @lifecycle(field: status, initial: CREATED)
+        entity Order {
+            orderId String required unique
+            status OrderStatus
+        }
+        enum OrderStatus { CREATED, CONFIRMED, CANCELLED }
+
+        @aggregate
+        @lifecycle(field: status, initial: AUTHORIZED)
+        entity Payment {
+            orderId String required unique
+            status PaymentStatus
+        }
+        enum PaymentStatus { AUTHORIZED, DECLINED, CAPTURED }
+
+        input OrderInput { orderId String }
+
+        service OrderService for (Order) {
+            @transition(to: CREATED)
+            placeOrder(OrderInput) Order
+            @transition(from: CREATED, to: CONFIRMED)
+            confirmOrder(OrderInput) Order
+            @transition(from: [CREATED, CONFIRMED], to: CANCELLED)
+            cancelOrder(OrderInput) Order
+        }
+
+        service PaymentService for (Payment) {
+            @transition(to: [AUTHORIZED, DECLINED])
+            authorizePayment(OrderInput) Payment
+            @transition(from: AUTHORIZED, to: CAPTURED)
+            capturePayment(OrderInput) Payment
+        }
+    """.trimIndent()
+
+    /** Its cancelled branch has no `end`: the explorer finds a state at rest where no end was reached (E1). */
+    private val shopFlow = """
+        systems {
+            @zdl("shop.zdl")
+            Shop {
+                service OrderService { commands: placeOrder, confirmOrder, cancelOrder }
+                service PaymentService { commands: authorizePayment, capturePayment }
+            }
+        }
+
+        flow OrderFlow {
+            view OrderView by Order.orderId {
+                Order
+                Payment.orderId
+            }
+
+            start PlaceOrder {
+                orderId String
+            }
+
+            when PlaceOrder do placeOrder {
+                service Shop.OrderService
+                emits OrderPlaced
+            }
+
+            when OrderPlaced do authorizePayment {
+                service Shop.PaymentService
+                @outcome(authorized)
+                emits PaymentAuthorized
+                @outcome(declined)
+                emits PaymentDeclined
+            }
+
+            when PaymentAuthorized do confirmOrder {
+                service Shop.OrderService
+                emits OrderConfirmed
+            }
+
+            when OrderConfirmed do capturePayment {
+                service Shop.PaymentService
+                emits PaymentCaptured
+            }
+
+            when PaymentDeclined do cancelOrder {
+                service Shop.OrderService
+                emits OrderCancelled
+            }
+
+            end {
+                completed: PaymentCaptured { Order: CONFIRMED, Payment: CAPTURED }
+            }
+        }
+    """.trimIndent()
+
+    private val shopFlowUri = "file:///workspace/shop/order.zfl"
+    private val shopZdlUri = "file:///workspace/shop/shop.zdl"
+
+    private fun diagnosticsOf(recording: RecordingConnection, uri: String): List<dynamic> =
+        recording.diagnostics.filter { it.uri == uri }.flatMap { (it.diagnostics as Array<dynamic>).toList() }
+
+    @Test
+    fun theExplorerWarnsOnAnOpenFlowWithTheTraceAsRelatedInformation(): Promise<Unit> {
+        val (server, recording) = listening()
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopZdlUri, "zdl", 1, shopZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopFlowUri, "zfl", 1, shopFlow))
+
+        return server.linksPublishing!!.then {
+            val stuck = diagnosticsOf(recording, shopFlowUri).single { it.code == "zfl.explore.E1" }
+            assertEquals(2, stuck.severity, "warning")
+            assertEquals(shopFlow.lines().indexOfFirst { "when PaymentDeclined do cancelOrder" in it }, stuck.range.start.line)
+            val trace = (stuck.relatedInformation as Array<dynamic>).toList()
+            assertEquals(
+                listOf("placeOrder", "authorizePayment", "cancelOrder"),
+                trace.drop(1).map { (it.message as String).substringAfter(": ").substringBefore(" ") },
+            )
+            assertEquals(shopFlowUri, trace.last().location.uri)
+            assertTrue((trace.last().message as String).endsWith("Order CREATED→CANCELLED"), JSON.stringify(trace.last()))
+        }
+    }
+
+    @Test
+    fun aChangeInALinkedZdlChecksTheOpenFlowAgain(): Promise<Unit> {
+        val (server, recording) = listening()
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopFlowUri, "zfl", 1, shopFlow))
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopZdlUri, "zdl", 1, shopZdl))
+
+        return server.linksPublishing!!.then {
+            val edited = shopZdl.replace("capturePayment(OrderInput) Payment", "capturePayments(OrderInput) Payment")
+            recording.diagnostics.clear()
+            recording.call(
+                "onDidChangeTextDocument",
+                jsonObject(
+                    "textDocument" to jsonObject("uri" to shopZdlUri, "version" to 2),
+                    "contentChanges" to arrayOf(jsonObject("text" to edited)),
+                ),
+            )
+            server.linksPublishing!!
+        }.then {
+            val walk = diagnosticsOf(recording, shopFlowUri).filter { it.code == "zfl.walk" }
+            assertTrue(walk.any { (it.message as String).contains("expects CAPTURED") }, "the flow was checked again without being edited: ${JSON.stringify(walk)}")
+        }
+    }
+
+    @Test
+    fun aCheckForAnEditThatWasReplacedDoesNotPublish(): Promise<Unit> {
+        val (server, recording) = listening()
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopFlowUri, "zfl", 1, shopFlow))
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopZdlUri, "zdl", 1, shopZdl))
+
+        return server.linksPublishing!!.then {
+            recording.diagnostics.clear()
+            fun edit(version: Int, text: String) = recording.call(
+                "onDidChangeTextDocument",
+                jsonObject("textDocument" to jsonObject("uri" to shopFlowUri, "version" to version), "contentChanges" to arrayOf(jsonObject("text" to text))),
+            )
+            edit(2, shopFlow + "\n")
+            val first = server.linksPublishing!!
+            edit(3, shopFlow + "\n\n")
+            first.then { server.linksPublishing!! }
+        }.then {
+            val withChecks = recording.diagnostics.filter { it.uri == shopFlowUri }
+                .filter { (it.diagnostics as Array<dynamic>).any { d -> d.code == "zfl.explore.E1" } }
+            assertEquals(1, withChecks.size, "only the latest edit was checked: ${recording.diagnostics.size} publications")
+        }
+    }
+
+    private fun flowExploration(recording: RecordingConnection, params: dynamic): Promise<dynamic> =
+        recording.call("zenwave/flowExploration", params) as Promise<dynamic>
+
+    private fun rejection(promise: Promise<dynamic>): Promise<dynamic> =
+        promise.then<dynamic>({ _: dynamic -> fail("expected a rejection") }, { error: Throwable -> error.asDynamic() })
+
+    @Test
+    fun flowExplorationAnswersTheResultOfAFlowAndValidatesItsParams(): Promise<Unit> {
+        val created = mutableListOf<String>()
+        val recording = RecordingConnection()
+        ZenwaveJsLanguageServer(defaultCoreLanguageServer(), recording.connection, "1.2.3-test") { code, message, _ ->
+            created += "$code $message"
+            jsonObject("responseError" to code)
+        }.listen()
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopZdlUri, "zdl", 1, shopZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopFlowUri, "zfl", 1, shopFlow))
+        fun params(extra: dynamic = js("({})")): dynamic {
+            val result = jsonObject("textDocument" to jsonObject("uri" to shopFlowUri))
+            js("Object.assign")(result, extra)
+            return result
+        }
+
+        return flowExploration(recording, params(js("({semantics: {delivery: 'atLeastOnce', retryBound: 3}})"))).then { result: dynamic ->
+            assertEquals("OrderFlow", result.flow)
+            assertEquals("violations", result.result)
+            assertEquals("atLeastOnce", result.semantics.delivery)
+            assertEquals("3", result.semantics.retryBound)
+            val findings = (result.starts[0].findings as Array<dynamic>).toList()
+            assertTrue((findings.first { it.check == "E1" }.trace as Array<dynamic>).isNotEmpty())
+            flowExploration(recording, params(js("({checks: []})")))
+        }.then { none: dynamic ->
+            assertEquals("explored", none.result)
+            rejection(flowExploration(recording, params(js("({semantics: {nope: 'x'}})"))))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, params(js("({semantics: {delivery: 'sometimes'}})"))))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, params(js("({semantics: []})"))))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, params(js("({semantics: {delivery: {}}})"))))
+        }.then { _: dynamic ->
+            flowExploration(recording, params(js("({semantics: {retryBound: 3.0}})")))
+        }.then { three: dynamic ->
+            assertEquals("3", three.semantics.retryBound)
+            flowExploration(recording, params(js("({semantics: {retryBound: 3e0}})")))
+        }.then { three: dynamic ->
+            assertEquals("3", three.semantics.retryBound)
+            rejection(flowExploration(recording, params(js("({semantics: {retryBound: 2.5}})"))))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, params(js("({checks: ['E9']})"))))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, params(js("({checks: 'E1'})"))))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, params(js("({flow: 'Other'})"))))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, params(js("({flow: 7})"))))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, jsonObject()))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, jsonObject("textDocument" to jsonObject("uri" to "file:///workspace/nope.zfl"))))
+        }.then { notFound: dynamic ->
+            assertEquals(-32803, notFound.responseError)
+            assertEquals(
+                listOf(
+                    "-32602 semantics: Unknown or fixed switch 'nope'",
+                    "-32602 semantics: delivery=sometimes is not one of exactlyOnce, atLeastOnce",
+                    "-32602 semantics must be an object",
+                    "-32602 semantics.delivery must be a string, a number or a boolean",
+                    "-32602 semantics.retryBound must be an integer",
+                    "-32602 unknown check 'E9', the checks are E1, E2, E3, E4, E5, E6, E7, E8",
+                    "-32602 checks must be an array of strings",
+                    "-32602 unknown flow 'Other', the document has OrderFlow",
+                    "-32602 flow must be a string",
+                    "-32602 textDocument.uri is required",
+                    "-32803 file:///workspace/nope.zfl is not open",
+                ),
+                created,
+            )
         }
     }
 

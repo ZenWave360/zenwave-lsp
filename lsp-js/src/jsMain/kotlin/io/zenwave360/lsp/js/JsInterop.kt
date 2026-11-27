@@ -113,6 +113,9 @@ internal fun diagnosticToJson(diagnostic: Diagnostic): dynamic =
         "source" to diagnostic.source,
         "message" to diagnostic.message,
         "data" to stringMapToJson(diagnostic.data),
+        "relatedInformation" to diagnostic.relatedInformation.takeIf { it.isNotEmpty() }?.map {
+            jsonObject("location" to jsonObject("uri" to it.uri, "range" to rangeToJson(it.range)), "message" to it.message)
+        }?.toTypedArray(),
     )
 
 /** LSP SymbolKind values, mapped from hierarchy node kinds as lsp-jvm's DtoMapper does. */
@@ -180,4 +183,34 @@ internal fun fullDocumentRange(text: String): Range {
         start = Position(0, 0),
         end = Position((lines.size - 1).coerceAtLeast(0), lines.lastOrNull()?.length ?: 0),
     )
+}
+
+/**
+ * The `semantics` param of `zenwave/flowExploration`: absent or null is the defaults; an object of switch names to a string,
+ * a number or a boolean, as lsp-jvm reads it. Whether the names and values exist is the server's to say.
+ */
+internal fun semanticsOrNull(value: dynamic): Map<String, String>? {
+    if (!isPresent(value)) return null
+    if (jsTypeOf(value) != "object" || js("Array.isArray(value)") as Boolean) {
+        throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("semantics must be an object")
+    }
+    val names = js("Object.keys(value)").unsafeCast<Array<String>>()
+    return names.associateWith { name ->
+        val entry = value[name]
+        when (jsTypeOf(entry)) {
+            "number" -> io.zenwave360.lsp.core.visualization.semanticsNumberText(name, entry.unsafeCast<Double>())
+            "string", "boolean" -> entry.toString()
+            else -> throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("semantics.$name must be a string, a number or a boolean")
+        }
+    }
+}
+
+/** The `checks` param of `zenwave/flowExploration`: absent or null is all the checks; an array of check ids. */
+internal fun checksOrNull(value: dynamic): List<String>? {
+    if (!isPresent(value)) return null
+    val entries = if (js("Array.isArray(value)") as Boolean) value.unsafeCast<Array<dynamic>>() else null
+    if (entries == null || entries.any { jsTypeOf(it) != "string" }) {
+        throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("checks must be an array of strings")
+    }
+    return entries.map { it as String }
 }

@@ -22,6 +22,7 @@ object ZenwaveCustomRequests {
     const val STAT_RESOURCE = "zenwave/statResource"
     const val READ_RESOURCE = "zenwave/readResource"
     const val INDEX_STATUS = "zenwave/indexStatus"
+    const val FLOW_EXPLORATION = "zenwave/flowExploration"
 
     val ALL: List<String> = listOf(
         HIERARCHY,
@@ -34,6 +35,7 @@ object ZenwaveCustomRequests {
         STAT_RESOURCE,
         READ_RESOURCE,
         INDEX_STATUS,
+        FLOW_EXPLORATION,
     )
 }
 
@@ -120,6 +122,17 @@ class DocumentRequestException(
     message: String,
     val diagnostics: List<Diagnostic> = emptyList(),
 ) : RuntimeException(message)
+
+/**
+ * A numeric switch of `semantics` as the text the explorer reads, the same on every transport: an integer in the range both
+ * JSON readers keep exactly. `3`, `3.0` and `3e0` are `"3"`.
+ */
+fun semanticsNumberText(name: String, value: Double): String {
+    if (!value.isFinite() || value != kotlin.math.floor(value) || kotlin.math.abs(value) > 9007199254740991.0) {
+        throw InvalidRequestParamsException("semantics.$name must be an integer")
+    }
+    return value.toLong().toString()
+}
 
 /** A request's parameters are malformed. Servers send it as [ZenwaveErrorCodes.INVALID_PARAMS]. */
 class InvalidRequestParamsException(message: String) : IllegalArgumentException(message)

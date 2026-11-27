@@ -26,6 +26,7 @@ const EXPECTED_CUSTOM_REQUESTS = [
   'zenwave/statResource',
   'zenwave/readResource',
   'zenwave/indexStatus',
+  'zenwave/flowExploration',
 ];
 
 const checkoutUri = 'file:///workspace/checkout.zfl';
@@ -512,6 +513,73 @@ describe('Node IPC entry point', { timeout: 120_000 }, () => {
     assert.ok(link, 'a link diagnostic');
     assert.equal(link.message, 'ZDL of system Orders not found: orders/a.zdl, orders/b.zdl');
     assert.equal(link.range.start.line, 1);
+  });
+
+  test('an open flow is explored against its ZDL: warnings with the trace, and zenwave/flowExploration', async () => {
+    const zdlUri = 'file:///workspace/shop/shop.zdl';
+    const zflUri = 'file:///workspace/shop/order.zfl';
+    const zdl = [
+      '@aggregate', '@lifecycle(field: status, initial: CREATED)', 'entity Order {', '    orderId String required unique', '    status OrderStatus', '}',
+      'enum OrderStatus { CREATED, CONFIRMED, CANCELLED }',
+      '@aggregate', '@lifecycle(field: status, initial: AUTHORIZED)', 'entity Payment {', '    orderId String required unique', '    status PaymentStatus', '}',
+      'enum PaymentStatus { AUTHORIZED, DECLINED, CAPTURED }',
+      'input OrderInput { orderId String }',
+      'service OrderService for (Order) {', '    @transition(to: CREATED)', '    placeOrder(OrderInput) Order',
+      '    @transition(from: CREATED, to: CONFIRMED)', '    confirmOrder(OrderInput) Order',
+      '    @transition(from: [CREATED, CONFIRMED], to: CANCELLED)', '    cancelOrder(OrderInput) Order', '}',
+      'service PaymentService for (Payment) {', '    @transition(to: [AUTHORIZED, DECLINED])', '    authorizePayment(OrderInput) Payment',
+      '    @transition(from: AUTHORIZED, to: CAPTURED)', '    capturePayment(OrderInput) Payment', '}',
+    ].join('\n');
+    const zfl = [
+      'systems {', '    @zdl("shop.zdl")', '    Shop {',
+      '        service OrderService { commands: placeOrder, confirmOrder, cancelOrder }',
+      '        service PaymentService { commands: authorizePayment, capturePayment }', '    }', '}', '',
+      'flow OrderFlow {', '    view OrderView by Order.orderId {', '        Order', '        Payment.orderId', '    }',
+      '    start PlaceOrder {', '        orderId String', '    }',
+      '    when PlaceOrder do placeOrder {', '        service Shop.OrderService', '        emits OrderPlaced', '    }',
+      '    when OrderPlaced do authorizePayment {', '        service Shop.PaymentService', '        @outcome(authorized)', '        emits PaymentAuthorized',
+      '        @outcome(declined)', '        emits PaymentDeclined', '    }',
+      '    when PaymentAuthorized do confirmOrder {', '        service Shop.OrderService', '        emits OrderConfirmed', '    }',
+      '    when OrderConfirmed do capturePayment {', '        service Shop.PaymentService', '        emits PaymentCaptured', '    }',
+      '    when PaymentDeclined do cancelOrder {', '        service Shop.OrderService', '        emits OrderCancelled', '    }',
+      '    end {', '        completed: PaymentCaptured { Order: CONFIRMED, Payment: CAPTURED }', '    }', '}',
+    ].join('\n');
+    await server.connection.sendNotification('textDocument/didOpen', { textDocument: { uri: zdlUri, languageId: 'zdl', version: 1, text: zdl } });
+    await server.connection.sendNotification('textDocument/didOpen', { textDocument: { uri: zflUri, languageId: 'zfl', version: 1, text: zfl } });
+
+    let stuck;
+    for (let attempt = 0; attempt < 10 && !stuck; attempt++) {
+      const diagnostics = await within(10, server.diagnosticsFor(zflUri), 'flow diagnostics');
+      stuck = diagnostics.find((d) => d.code === 'zfl.explore.E1');
+    }
+    assert.ok(stuck, 'an explorer diagnostic');
+    assert.equal(stuck.severity, 2);
+    assert.equal(stuck.range.start.line, zfl.split('\n').findIndex((l) => l.includes('when PaymentDeclined do cancelOrder')));
+    assert.deepEqual(
+      stuck.relatedInformation.slice(1).map((entry) => entry.message.split(': ')[1].split(' ')[0]),
+      ['placeOrder', 'authorizePayment', 'cancelOrder'],
+    );
+    assert.equal(stuck.relatedInformation.at(-1).location.uri, zflUri);
+
+    const result = await server.connection.sendRequest('zenwave/flowExploration', {
+      textDocument: { uri: zflUri }, semantics: { delivery: 'atLeastOnce' }, checks: ['E1'],
+    });
+    assert.equal(result.flow, 'OrderFlow');
+    assert.equal(result.result, 'violations');
+    assert.equal(result.semantics.delivery, 'atLeastOnce');
+    assert.deepEqual(result.starts[0].findings.map((f) => f.check), ['E1']);
+    for (const params of [
+      { textDocument: { uri: zflUri }, semantics: { nope: 'x' } },
+      { textDocument: { uri: zflUri }, semantics: { delivery: 'sometimes' } },
+      { textDocument: { uri: zflUri }, checks: ['E9'] },
+      { textDocument: { uri: zflUri }, flow: 'Other' },
+      { textDocument: { uri: zflUri }, semantics: [] },
+      {},
+    ]) {
+      assert.equal((await requestFailure(server, 'zenwave/flowExploration', params)).code, INVALID_PARAMS, JSON.stringify(params));
+    }
+    const notOpen = await requestFailure(server, 'zenwave/flowExploration', { textDocument: { uri: 'file:///workspace/never-opened.zfl' } });
+    assert.deepEqual(notOpen.data, { kind: 'documentNotFound' });
   });
 
   test('an unregistered request is answered with MethodNotFound', async () => {

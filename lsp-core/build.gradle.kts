@@ -40,9 +40,9 @@ kotlin {
             dependencies {
                 implementation(kotlin("stdlib-common"))
 
-                implementation("io.zenwave360.dsl:dsl-kotlin:1.11.0")
-                implementation("io.zenwave360.dsl:dsl-views:1.11.0")
-                implementation("io.zenwave360.dsl:dsl-docs:1.11.0")
+                implementation("io.zenwave360.dsl:dsl-kotlin:1.11.1-SNAPSHOT")
+                implementation("io.zenwave360.dsl:dsl-views:1.11.1-SNAPSHOT")
+                implementation("io.zenwave360.dsl:dsl-docs:1.11.1-SNAPSHOT")
                 implementation("io.zenwave360.jsonrefparser:json-schema-ref-parser-kmp:0.9.24")
                 implementation("io.zenwave360.architecture:architecture-manifest:0.9.6")
                 implementation("io.zenwave360.architecture:workspace-runtime:0.9.6")
