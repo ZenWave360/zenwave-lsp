@@ -35,6 +35,14 @@ interface LanguageModule {
     /** Documents the links of this document name, whose absence is a diagnostic ([linkDiagnostics]), such as a ZFL system's `@zdl`. */
     fun linkDependencies(snapshot: DocumentSnapshot, parsedArtifact: Any?): List<String> = emptyList()
 
+    /**
+     * The links of this document grouped by what they are alternatives for, in priority order: the first location of a group that
+     * exists wins (a ZFL system's `@zdl` list, NAV-R9). Only a winner, or a location that could still become one, makes the server
+     * check this document again when it changes.
+     */
+    fun linkAlternatives(snapshot: DocumentSnapshot, parsedArtifact: Any?): List<List<String>> =
+        linkDependencies(snapshot, parsedArtifact).map { listOf(it) }
+
     /** The diagnostics for links to documents that [related] could not reach. */
     fun linkDiagnostics(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<Diagnostic> = emptyList()
 

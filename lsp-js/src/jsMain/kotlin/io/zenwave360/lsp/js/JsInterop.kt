@@ -198,7 +198,8 @@ internal fun semanticsOrNull(value: dynamic): Map<String, String>? {
     return names.associateWith { name ->
         val entry = value[name]
         when (jsTypeOf(entry)) {
-            "string", "number", "boolean" -> entry.toString()
+            "number" -> io.zenwave360.lsp.core.visualization.semanticsNumberText(name, entry.unsafeCast<Double>())
+            "string", "boolean" -> entry.toString()
             else -> throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("semantics.$name must be a string, a number or a boolean")
         }
     }

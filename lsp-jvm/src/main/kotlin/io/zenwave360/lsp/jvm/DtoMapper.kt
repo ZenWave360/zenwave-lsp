@@ -327,7 +327,7 @@ internal fun semanticsOrNull(value: com.google.gson.JsonElement?): Map<String, S
     if (!value.isJsonObject) throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("semantics must be an object")
     return value.asJsonObject.entrySet().associate { (name, entry) ->
         if (!entry.isJsonPrimitive) throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("semantics.$name must be a string, a number or a boolean")
-        name to entry.asString
+        name to if (entry.asJsonPrimitive.isNumber) io.zenwave360.lsp.core.visualization.semanticsNumberText(name, entry.asDouble) else entry.asString
     }
 }
 

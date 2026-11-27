@@ -107,6 +107,9 @@ class ZflLanguageModule(
     override fun linkDependencies(snapshot: DocumentSnapshot, parsedArtifact: Any?): List<String> =
         declaredZdlLocations(snapshot.ref.uri, (parsedArtifact as SemanticModel).asZflMap()).values.flatten().distinct()
 
+    override fun linkAlternatives(snapshot: DocumentSnapshot, parsedArtifact: Any?): List<List<String>> =
+        declaredZdlLocations(snapshot.ref.uri, (parsedArtifact as SemanticModel).asZflMap()).values.toList()
+
     /**
      * The missing ZDLs (NAV-R7), then what the ZDLs found say about the flows: the cross-file lint, the walk and the explorer
      * (FV-R1, FX-R9). A document with syntax errors is not checked.

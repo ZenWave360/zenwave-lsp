@@ -441,7 +441,7 @@ class ZenwaveJsLanguageServer(
         logProcessingFailure(uri)
         publishDiagnosticsIfHandled(DocumentSnapshot(DocumentRef(uri, "", version), nextText))
         publishImportDiagnostics(uri)
-        publishLinkDiagnostics(uri, version, LINK_DEBOUNCE_MS)
+        publishLinkDiagnostics(uri, LINK_DEBOUNCE_MS)
         publishLinkedDiagnostics(uri)
     }
 
@@ -563,14 +563,16 @@ class ZenwaveJsLanguageServer(
     /**
      * NAV-R7: a link to a document that cannot be reached (a ZFL `@zdl`) gets a diagnostic once the server has tried to read it,
      * and FV-R1, FX-R9: what the reachable ZDLs say about the flows. With a [debounceMs], the check runs after it and only when
-     * the document is still at [version], so a burst of edits is checked once.
+     * nothing superseded it meanwhile, so a burst of edits is checked once per document.
      */
     @OptIn(DelicateCoroutinesApi::class)
-    private fun publishLinkDiagnostics(uri: String, version: Int? = null, debounceMs: Long = 0) {
+    private fun publishLinkDiagnostics(uri: String, debounceMs: Long = 0) {
         if (!uri.endsWith(".zfl")) return
+        // Numbered now, not when it runs: a later check of the same document, from its own edit or from a ZDL's, supersedes this one.
+        val check = server.beginLinkCheck(uri)
         val publishing: Promise<Unit> = GlobalScope.promise {
             if (debounceMs > 0) delay(debounceMs)
-            server.diagnosticsWithLinks(uri, version)?.let { diagnostics ->
+            server.diagnosticsWithLinks(uri, check)?.let { diagnostics ->
                 connection.sendDiagnostics(jsonObject("uri" to uri, "diagnostics" to diagnostics.map(::diagnosticToJson).toTypedArray()))
             }
         }
@@ -583,7 +585,7 @@ class ZenwaveJsLanguageServer(
 
     /** FV-R2: the open ZFLs that link [uri] are checked again when it opens, changes or closes. */
     private fun publishLinkedDiagnostics(uri: String) {
-        server.openDocumentsLinking(uri).forEach { publishLinkDiagnostics(it, null, LINK_DEBOUNCE_MS) }
+        server.openDocumentsLinking(uri).forEach { publishLinkDiagnostics(it, LINK_DEBOUNCE_MS) }
     }
 
     private fun publishDiagnosticsIfHandled(snapshot: DocumentSnapshot) {

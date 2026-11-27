@@ -12,6 +12,7 @@ import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
 import io.zenwave360.lsp.core.xref.InMemoryCrossReferenceIndex
 import io.zenwave360.lsp.core.zdl.ZdlLanguageModule
 import io.zenwave360.lsp.core.zfl.ZflLanguageModule
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -60,7 +61,7 @@ class ZflFlowChecksTest {
             orderId String required unique
             status PaymentStatus
         }
-        enum PaymentStatus { AUTHORIZED, DECLINED, CAPTURED, VOIDED, VOID_FAILED }
+        enum PaymentStatus { AUTHORIZED, DECLINED, CAPTURED }
 
         input OrderInput { orderId String }
 
@@ -78,8 +79,6 @@ class ZflFlowChecksTest {
             authorizePayment(OrderInput) Payment
             @transition(from: AUTHORIZED, to: CAPTURED)
             capturePayment(OrderInput) Payment
-            @transition(from: AUTHORIZED, to: [VOIDED, VOID_FAILED])
-            voidPayment(OrderInput) Payment
         }
     """.trimIndent()
 
@@ -251,14 +250,48 @@ class ZflFlowChecksTest {
     }
 
     @Test
-    fun theZdlsThatAreNotReachableSkipTheirChecks() = runTest {
+    fun aSystemWhoseZdlCannotBeReadSkipsItsChecksAndTheExplorationSaysItIsIncomplete() = runTest {
         val text = flow(happy, "completed: PaymentCaptured { Order: CONFIRMED, Payment: CAPTURED }", zdl = "missing.zdl")
         val zfl = writeTestFile("flowchecks/missing/order.zfl", text)
         val server = server().opened(zfl, text)
 
         val diagnostics = diagnosticsOf(server, zfl)
 
-        assertEquals(listOf("zfl.zdl-not-found"), diagnostics.mapNotNull { it.code }.filter { it.startsWith("zfl.") && it != "zfl.semantic" })
+        assertEquals(1, diagnostics.count { it.code == "zfl.zdl-not-found" })
+        assertEquals(emptyList(), diagnostics.filter { it.code == "zfl.lint" || it.code == "zfl.walk" }.map { it.message })
+        val incomplete = diagnostics.single { it.code == "zfl.explore.incomplete" }
+        assertTrue("system Shop has no readable ZDL" in incomplete.message, incomplete.message)
+    }
+
+    @Test
+    fun theSystemsThatCanBeReadAreStillCheckedWhenAnotherCannot() = runTest {
+        val wrongEnd = "completed: PaymentCaptured { Order: CONFIRMED, Payment: AUTHORIZED }\ncancelled: OrderCancelled { Order: CANCELLED, Payment: DECLINED }"
+        val withBilling = flow(
+            happy + "\nwhen OrderConfirmed do invoice {\n    service Billing.BillingService\n    emits Invoiced\n}\n",
+            wrongEnd,
+        ).replaceFirst("systems {", "systems {\n    @zdl(\"missing.zdl\")\n    Billing { service BillingService { commands: invoice } }")
+        val zdl = writeTestFile("flowchecks/partial/shop.zdl", shopZdl)
+        val zfl = writeTestFile("flowchecks/partial/order.zfl", withBilling)
+        val server = server().opened(zfl, withBilling).opened(zdl, shopZdl)
+
+        val diagnostics = diagnosticsOf(server, zfl)
+
+        assertEquals(listOf("ZDL of system Billing not found: missing.zdl"), diagnostics.filter { it.code == "zfl.zdl-not-found" }.map { it.message })
+        assertTrue(diagnostics.any { it.code == "zfl.walk" && "Payment" in it.message }, "Shop is still walked: ${diagnostics.map { it.code }}")
+        assertEquals(emptyList(), diagnostics.filter { "no ZDL of the flow's systems" in it.message }.map { it.message })
+        assertTrue("system Billing has no readable ZDL" in diagnostics.single { it.code == "zfl.explore.incomplete" }.message)
+    }
+
+    @Test
+    fun aFlowWithoutAnyZdlIsStillExplored() = runTest {
+        val text = flow(happy, happyEnd).replace("@zdl(\"shop.zdl\")\n", "")
+        val zfl = writeTestFile("flowchecks/unlinked/order.zfl", text)
+        val server = server().opened(zfl, text)
+
+        val diagnostics = assertNotNull(server.diagnosticsWithLinks(zfl))
+
+        assertEquals(emptyList(), diagnostics.filter { it.code == "zfl.lint" }.map { it.message })
+        assertTrue("system Shop has no readable ZDL" in diagnostics.single { it.code == "zfl.explore.incomplete" }.message)
     }
 
     @Test
@@ -284,15 +317,71 @@ class ZflFlowChecksTest {
     }
 
     @Test
-    fun aCheckScheduledForAnEditThatWasReplacedDoesNotRun() = runTest {
+    fun aCheckThatIsNotTheLatestOfItsDocumentPublishesNothing() = runTest {
         val text = flow(happy, "completed: PaymentCaptured { Order: CONFIRMED, Payment: CAPTURED }")
         val zdl = writeTestFile("flowchecks/stale/shop.zdl", shopZdl)
         val zfl = writeTestFile("flowchecks/stale/order.zfl", text)
-        val server = server().opened(zfl, text, version = 1).opened(zdl, shopZdl)
-        server.change(zfl, "$text\n", 2)
+        val server = server().opened(zfl, text).opened(zdl, shopZdl)
+        val first = server.beginLinkCheck(zfl)
+        val second = server.beginLinkCheck(zfl)
 
-        assertNull(server.diagnosticsWithLinks(zfl, version = 1))
-        assertNotNull(server.diagnosticsWithLinks(zfl, version = 2))
+        assertNull(server.diagnosticsWithLinks(zfl, first))
+        assertNotNull(server.diagnosticsWithLinks(zfl, second))
+    }
+
+    @Test
+    fun aCheckStillReadingWhenALaterOneStartsPublishesNothing() = runTest {
+        val text = flow(happy, "completed: PaymentCaptured { Order: CONFIRMED, Payment: CAPTURED }")
+        val zdl = writeTestFile("flowchecks/inflight/shop.zdl", shopZdl)
+        val zfl = writeTestFile("flowchecks/inflight/order.zfl", text)
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var reads = 0
+        val server = ZenwaveLanguageServer(
+            modules = listOf(ZdlLanguageModule(), ZflLanguageModule()),
+            sessionStore = InMemoryDocumentSessionStore(),
+            crossReferenceIndex = InMemoryCrossReferenceIndex(),
+            documentReader = io.zenwave360.lsp.core.platform.DocumentReader {
+                if (reads++ == 0) gate.await()
+                shopZdl
+            },
+        ).opened(zfl, text)
+        assertNotNull(zdl)
+
+        val older = this.async { server.diagnosticsWithLinks(zfl) }
+        testScheduler.runCurrent()
+        val newer = server.diagnosticsWithLinks(zfl)
+        gate.complete(Unit)
+
+        assertNull(older.await(), "the older reading finished last and must not republish")
+        assertNotNull(newer)
+    }
+
+    @Test
+    fun afterAFixTheCheckStillPublishesSoTheOldWarningsGoAway() = runTest {
+        val stuck = flow(happy, "completed: PaymentCaptured { Order: CONFIRMED, Payment: CAPTURED }")
+        val zdl = writeTestFile("flowchecks/fixed/shop.zdl", shopZdl)
+        val zfl = writeTestFile("flowchecks/fixed/order.zfl", stuck)
+        val server = server().opened(zfl, stuck).opened(zdl, shopZdl)
+        assertTrue(diagnosticsOf(server, zfl).any { it.code == "zfl.explore.E1" })
+
+        server.change(zfl, flow(happy, happyEnd), 2)
+        val fixed = assertNotNull(server.diagnosticsWithLinks(zfl), "an empty result of the links is still a result")
+
+        assertEquals(emptyList(), fixed.filter { it.code?.startsWith("zfl.explore") == true || it.code == "zfl.walk" }.map { it.message })
+    }
+
+    @Test
+    fun onlyTheWinningZdlOrOneThatMayBecomeItChecksTheFlowAgain() = runTest {
+        val text = flow(happy, happyEnd).replace("@zdl(\"shop.zdl\")", "@zdl(\"first.zdl\", \"shop.zdl\", \"other.zdl\")")
+        val first = writeTestFile("flowchecks/winner/first.zdl", shopZdl)
+        val shop = writeTestFile("flowchecks/winner/shop.zdl", shopZdl)
+        val other = writeTestFile("flowchecks/winner/other.zdl", shopZdl)
+        val zfl = writeTestFile("flowchecks/winner/order.zfl", text)
+        val server = server().opened(zfl, text).opened(shop, shopZdl).opened(other, shopZdl)
+
+        assertEquals(listOf(zfl), server.openDocumentsLinking(shop), "the first one that exists wins")
+        assertEquals(listOf(zfl), server.openDocumentsLinking(first), "it outranks the winner: it may become it")
+        assertEquals(emptyList(), server.openDocumentsLinking(other), "a fallback behind the winner changes nothing")
     }
 
     @Test
@@ -418,5 +507,94 @@ class ZflFlowChecksTest {
         val error = io.zenwave360.lsp.core.zdl.toDiagnostic("file:///a.zdl", mapOf("message" to "e"))
 
         assertEquals(listOf(DiagnosticSeverity.INFO, DiagnosticSeverity.WARNING, DiagnosticSeverity.ERROR), listOf(info, warning, error).map { it.severity })
+    }
+
+    // ---- FV-R1: what the flow uses that the winning ZDL lacks
+
+    private suspend fun usageOf(zdlText: String, flowText: String = flow(happy, happyEnd), name: String): List<Diagnostic> {
+        val zdl = writeTestFile("flowchecks/usage/$name/shop.zdl", zdlText)
+        val zfl = writeTestFile("flowchecks/usage/$name/order.zfl", flowText)
+        val server = server().opened(zfl, flowText).opened(zdl, zdlText)
+        return diagnosticsOf(server, zfl).filter { it.code?.startsWith("zfl.zdl.") == true }
+    }
+
+    @Test
+    fun aCommandTheZdlLacksIsAWarningAtTheCommand() = runTest {
+        val text = flow(happy, happyEnd)
+        val found = usageOf(shopZdl.replace("capturePayment(OrderInput) Payment", "capturePayments(OrderInput) Payment"), text, "command")
+
+        val missing = found.single { it.code == "zfl.zdl.command-missing" }
+        assertEquals(DiagnosticSeverity.WARNING, missing.severity)
+        assertEquals("Command 'capturePayment' is not a method of service PaymentService in the ZDL of system Shop.", missing.message)
+        assertEquals(lineOf(text, "do capturePayment"), missing.range.start.line)
+    }
+
+    @Test
+    fun aServiceTheZdlLacksIsAWarningAndItsCommandsAreNotAlsoMissing() = runTest {
+        val found = usageOf(shopZdl.replace("service PaymentService for", "service PaymentsService for"), name = "service")
+
+        assertEquals(listOf("zfl.zdl.service-missing"), found.map { it.code }.distinct())
+        assertTrue(found.all { "Service 'PaymentService' is not in the ZDL of system Shop." == it.message })
+    }
+
+    @Test
+    fun aCommandWithoutATransitionOnAViewMemberWithALifecycleIsAWarning() = runTest {
+        val text = flow(happy, happyEnd)
+        val found = usageOf(shopZdl.replace("@transition(from: AUTHORIZED, to: CAPTURED)\n", ""), text, "transition")
+
+        val missing = found.single { it.code == "zfl.zdl.no-transition" }
+        assertEquals("Command 'capturePayment' runs on Payment, which has a lifecycle, but its method has no @transition.", missing.message)
+        assertEquals(lineOf(text, "do capturePayment"), missing.range.start.line)
+    }
+
+    @Test
+    fun anEventTheMethodDoesNotDeclareInWithEventsIsAWarningAtTheEmission() = runTest {
+        val text = flow(happy, happyEnd)
+        val zdl = shopZdl.replace("placeOrder(OrderInput) Order", "placeOrder(OrderInput) Order withEvents OrderRegistered") +
+            "\nevent OrderPlaced { orderId String }\nevent OrderRegistered { orderId String }\n"
+        val found = usageOf(zdl, text, "events")
+
+        val undeclared = found.single { it.code == "zfl.zdl.event-not-declared" }
+        assertEquals("Event 'OrderPlaced' is emitted by 'placeOrder', but its method does not declare it in withEvents.", undeclared.message)
+        // the explicit emission has no source reference of its own: the command is where it is anchored
+        assertEquals(lineOf(text, "do placeOrder"), undeclared.range.start.line)
+    }
+
+    @Test
+    fun aMissingEventIsReportedHereOnlyWhenTheFlowHasNoViewForTheLinterToCheckItAgainst() = runTest {
+        val viewless = flow(happy, happyEnd).replace(Regex("view OrderView by Order.orderId \\{[^}]*\\}"), "")
+        val withView = flow(happy, happyEnd)
+
+        assertTrue(usageOf(shopZdl, viewless, "viewless").any { it.code == "zfl.zdl.event-missing" && "OrderPlaced" in it.message })
+        assertEquals(emptyList(), usageOf(shopZdl, withView, "withview").filter { it.code == "zfl.zdl.event-missing" })
+    }
+
+    @Test
+    fun anExplorerFindingAboutAZdlElementIsOnTheSystemWithTheZdlLocationAsRelatedInformation() = runTest {
+        val text = flow(happy, happyEnd)
+        val zdlText = shopZdl.replace("enum PaymentStatus { AUTHORIZED, DECLINED, CAPTURED }", "enum PaymentStatus { AUTHORIZED, DECLINED, CAPTURED, VOIDED }")
+        val zdl = writeTestFile("flowchecks/e6/shop.zdl", zdlText)
+        val zfl = writeTestFile("flowchecks/e6/order.zfl", text)
+        val server = server().opened(zfl, text).opened(zdl, zdlText)
+
+        val e6 = diagnosticsOf(server, zfl).single { it.code == "zfl.explore.E6" && "VOIDED" in it.message }
+
+        assertEquals(DiagnosticSeverity.WARNING, e6.severity)
+        assertEquals(lineOf(text, "Shop {"), e6.range.start.line)
+        val related = e6.relatedInformation.single()
+        assertEquals(zdl, related.uri)
+        assertEquals(lineOf(zdlText, "enum PaymentStatus"), related.range.start.line)
+    }
+
+    @Test
+    fun numericSwitchesAreIntegersWhateverTheJsonSaidAboutThem() {
+        assertEquals("3", io.zenwave360.lsp.core.visualization.semanticsNumberText("retryBound", 3.0))
+        assertEquals("1000", io.zenwave360.lsp.core.visualization.semanticsNumberText("stateCap", 1e3))
+        for (bad in listOf(2.5, Double.NaN, Double.POSITIVE_INFINITY, 1e300)) {
+            assertEquals(
+                "semantics.retryBound must be an integer",
+                assertFailsWith<InvalidRequestParamsException> { io.zenwave360.lsp.core.visualization.semanticsNumberText("retryBound", bad) }.message,
+            )
+        }
     }
 }

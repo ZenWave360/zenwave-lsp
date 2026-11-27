@@ -666,6 +666,10 @@ class ZenwaveLspWireTest {
         invalid("""{$uri,"semantics":{"delivery":"sometimes"}}""", "semantics: delivery=sometimes is not one of exactlyOnce, atLeastOnce")
         invalid("""{$uri,"semantics":[]}""", "semantics must be an object")
         invalid("""{$uri,"semantics":{"delivery":{}}}""", "semantics.delivery must be a string, a number or a boolean")
+        for (integral in listOf("3", "3.0", "3e0")) {
+            assertEquals("3", request("zenwave/flowExploration", """{$uri,"semantics":{"retryBound":$integral}}""").asJsonObject["semantics"].asJsonObject["retryBound"].asString, integral)
+        }
+        invalid("""{$uri,"semantics":{"retryBound":2.5}}""", "semantics.retryBound must be an integer")
         invalid("""{$uri,"checks":["E9"]}""", "unknown check 'E9', the checks are E1, E2, E3, E4, E5, E6, E7, E8")
         invalid("""{$uri,"checks":"E1"}""", "checks must be an array of strings")
         invalid("""{$uri,"flow":"Other"}""", "unknown flow 'Other', the document has OrderFlow")

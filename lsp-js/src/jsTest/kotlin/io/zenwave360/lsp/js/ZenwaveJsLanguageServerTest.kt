@@ -1117,6 +1117,14 @@ flow CheckoutFlow {
         }.then { _: dynamic ->
             rejection(flowExploration(recording, params(js("({semantics: {delivery: {}}})"))))
         }.then { _: dynamic ->
+            flowExploration(recording, params(js("({semantics: {retryBound: 3.0}})")))
+        }.then { three: dynamic ->
+            assertEquals("3", three.semantics.retryBound)
+            flowExploration(recording, params(js("({semantics: {retryBound: 3e0}})")))
+        }.then { three: dynamic ->
+            assertEquals("3", three.semantics.retryBound)
+            rejection(flowExploration(recording, params(js("({semantics: {retryBound: 2.5}})"))))
+        }.then { _: dynamic ->
             rejection(flowExploration(recording, params(js("({checks: ['E9']})"))))
         }.then { _: dynamic ->
             rejection(flowExploration(recording, params(js("({checks: 'E1'})"))))
@@ -1136,6 +1144,7 @@ flow CheckoutFlow {
                     "-32602 semantics: delivery=sometimes is not one of exactlyOnce, atLeastOnce",
                     "-32602 semantics must be an object",
                     "-32602 semantics.delivery must be a string, a number or a boolean",
+                    "-32602 semantics.retryBound must be an integer",
                     "-32602 unknown check 'E9', the checks are E1, E2, E3, E4, E5, E6, E7, E8",
                     "-32602 checks must be an array of strings",
                     "-32602 unknown flow 'Other', the document has OrderFlow",

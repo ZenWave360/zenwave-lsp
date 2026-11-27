@@ -136,6 +136,9 @@ class ZenwaveLanguageServer(
     private val linkState = mutableMapOf<String, Pair<List<String>, List<Boolean>>>()
     private val linkLock = PlatformReadWriteLock()
 
+    /** The number of the latest check of the links of each open document (see [beginLinkCheck]). */
+    private val linkChecks = mutableMapOf<String, Int>()
+
     /** What a document contributes and the locations it lists, with whether each was known when it was worked out. */
     private class Contributed(val contributions: List<CrossReferenceContribution>, val links: List<String>, val flags: List<Boolean>)
 
@@ -201,6 +204,7 @@ class ZenwaveLanguageServer(
 
     fun close(uri: String) {
         sessionStore.close(uri)
+        linkLock.write { linkChecks.remove(uri) }
         lock.write {
             parsedCache.remove(FileUris.key(uri))
             importRuns.remove(uri)
@@ -305,27 +309,39 @@ class ZenwaveLanguageServer(
     }
 
     /**
+     * Starts a check of the links of [uri] and returns its number: a check that is no longer the latest of its document, because
+     * the document or a ZDL it links changed, publishes nothing. Call it when the check is scheduled, not when it runs.
+     */
+    fun beginLinkCheck(uri: String): Int =
+        linkLock.write { ((linkChecks[uri] ?: 0) + 1).also { linkChecks[uri] = it } }
+
+    private fun isLatestLinkCheck(uri: String, check: Int): Boolean =
+        linkLock.read { linkChecks[uri] == check }
+
+    /**
      * The diagnostics of an open document with those for its links to other documents: a ZFL `@zdl` naming a missing ZDL
      * (NAV-R7) and what the reachable ZDLs say about its flows, from the cross-file linter, the walk and the explorer
-     * (FV-R1, FX-R9). Null when the links add nothing, or when the document changed while they were read, or is not at
-     * [version] when one is given (a check scheduled for an edit that has since been replaced).
+     * (FV-R1, FX-R9). Always the whole list, possibly with no link findings, so that a client drops what a fix removed. Null
+     * when the document is not open, cannot answer, or [check] was superseded by a later one while this one was reading.
      * Reading is why this is apart from [diagnostics], which answers at once.
      */
-    suspend fun diagnosticsWithLinks(uri: String, version: Int? = null): List<Diagnostic>? {
+    suspend fun diagnosticsWithLinks(uri: String, check: Int = beginLinkCheck(uri)): List<Diagnostic>? {
+        // A `zenwave:` document publishes its diagnostics together with its import problems (AR-R9), which this would replace.
+        if (uri.startsWith(ZENWAVE_SCHEME)) return null
         val snapshot = sessionStore.get(uri) ?: return null
-        if (version != null && snapshot.ref.version != version) return null
+        if (!isLatestLinkCheck(uri, check)) return null
         val entry = getOrBuildCacheEntry(snapshot)
         val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return null
-        val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact)) ?: return null
+        val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact))
+        if (!isLatestLinkCheck(uri, check)) return null
         val links = module.linkDiagnostics(snapshot, entry.parsedArtifact, related)
-        if (links.isEmpty() || sessionStore.get(uri)?.ref?.version != snapshot.ref.version) return null
+        if (!isLatestLinkCheck(uri, check) || sessionStore.get(uri)?.ref?.version != snapshot.ref.version) return null
         return entry.diagnostics + links
     }
 
-    /** The documents [dependencies] name, from the editor when open and otherwise read; null when there are none other than [uri]. */
-    private suspend fun relatedDocuments(uri: String, dependencies: List<String>): RelatedDocuments? {
+    /** The documents [dependencies] name, from the editor when open and otherwise read; what cannot be reached is absent. */
+    private suspend fun relatedDocuments(uri: String, dependencies: List<String>): RelatedDocuments {
         val others = dependencies.distinct().filter { it != uri }
-        if (others.isEmpty()) return null
         return RelatedDocuments(others.mapNotNull { dependency ->
             val document = sessionStore.get(dependency)
                 ?: readUnopened(dependency)?.let { DocumentSnapshot(DocumentRef(dependency, "", UNOPENED_VERSION), it) }
@@ -334,11 +350,23 @@ class ZenwaveLanguageServer(
     }
 
     /**
-     * The open documents that list [uri] among their links (a ZFL whose `@zdl` names it), which are to be checked again
-     * when it opens, changes or closes (FV-R2). Closed documents are not.
+     * The open documents to check again because [uri] opened, changed or closed (FV-R2): those that link it as the winner of one of
+     * their alternatives, or as a location that outranks the first one known to exist, which it may become. A fallback behind
+     * the winner does not change what they say. Closed documents are not.
      */
-    fun openDocumentsLinking(uri: String): List<String> =
-        linkLock.read { linkedBy[FileUris.key(uri)]?.toList().orEmpty() }.filter { it != uri && sessionStore.get(it) != null }
+    fun openDocumentsLinking(uri: String): List<String> {
+        val key = FileUris.key(uri)
+        val candidates = linkLock.read { linkedBy[key]?.toList().orEmpty() }.filter { it != uri }
+        return candidates.filter { document ->
+            val snapshot = sessionStore.get(document) ?: return@filter false
+            val entry = getOrBuildCacheEntry(snapshot)
+            val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return@filter false
+            module.linkAlternatives(snapshot, entry.parsedArtifact).any { group ->
+                val known = group.indexOfFirst { knownDocuments.isKnown(it) }
+                (if (known < 0) group else group.take(known + 1)).any { FileUris.key(it) == key }
+            }
+        }
+    }
 
     /**
      * The exploration of a flow of an open ZFL document as the JSON of FX-R7 (`zenwave/flowExploration`): [flow] is the one to explore (the
@@ -361,7 +389,7 @@ class ZenwaveLanguageServer(
         if (entry.diagnostics.any { it.severity == io.zenwave360.lsp.core.contracts.DiagnosticSeverity.ERROR }) {
             throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "$uri has errors", entry.diagnostics)
         }
-        val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact)) ?: RelatedDocuments.NONE
+        val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact))
         return module.explore(snapshot, entry.parsedArtifact, related, flow, semantics, checks).toJson()
     }
 
