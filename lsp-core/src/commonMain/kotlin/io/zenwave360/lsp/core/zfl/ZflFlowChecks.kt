@@ -41,6 +41,8 @@ internal class ZflFlowChecks(
     private val model: Map<String, Any?>,
     private val zflModel: ZflSemanticModel,
     private val related: RelatedDocuments,
+    /** Explores a flow against the winning ZDLs; the module passes one that reuses what it explored before. */
+    private val exploreFlow: (ZflFlow, Map<String, ZdlModel>) -> ZflExploration = { flow, zdls -> ZflFlowExplorer().explore(flow, zdls) },
 ) {
     private val lines = text.lines()
     private val winners: Map<String, String> = winningZdlUris(uri, model, related)
@@ -151,7 +153,7 @@ internal class ZflFlowChecks(
     }
 
     private fun exploreDiagnostics(flow: ZflFlow, walked: Set<Pair<Int?, String>>): List<Diagnostic> {
-        val exploration = guarded { ZflFlowExplorer().explore(flow, zdls) } ?: return emptyList()
+        val exploration = guarded { exploreFlow(flow, zdls) } ?: return emptyList()
         val flowLine = flow.sourceRef?.line ?: 1
         val result = mutableListOf<Diagnostic>()
         val seen = mutableSetOf<Triple<String, Int?, String>>()
@@ -281,7 +283,9 @@ internal class ZflFlowChecks(
             flowName: String?,
             semantics: Map<String, String>?,
             checks: List<String>?,
-        ): ZflExploration {
+            version: Int,
+            cache: ZflExplorationCache,
+        ): ZflExplored {
             val configured = try {
                 Semantics.of(semantics.orEmpty())
             } catch (e: IllegalArgumentException) {
@@ -300,8 +304,10 @@ internal class ZflFlowChecks(
                 names.isEmpty() -> throw InvalidRequestParamsException("the document declares no flow")
                 else -> throw InvalidRequestParamsException("flow is required, the document has ${names.joinToString(", ")}")
             }
-            return ZflFlowExplorer(configured, enabled = checks?.toSet() ?: ZflExplorationChecks.ALL)
-                .explore(flow, winningZdls(uri, model, related))
+            val key = ZflExplorationCache.key(uri, version, related, flow.name, semantics, checks)
+            return ZflExplored(flow, cache.getOrPut(key) {
+                ZflFlowExplorer(configured, enabled = checks?.toSet() ?: ZflExplorationChecks.ALL).explore(flow, winningZdls(uri, model, related))
+            })
         }
 
         private inline fun <T> guarded(block: () -> T): T? =

@@ -681,6 +681,49 @@ class ZenwaveLspWireTest {
     }
 
     @Test
+    fun flowStateGraphAndFlowTraceAnswerForAStartAndValidateTheirParams() {
+        val (_, _, zflUri) = shopOnDisk("flow-views")
+        initialize()
+        open(zflUri, "zfl", SHOP_FLOW)
+        val uri = """"textDocument":{"uri":"$zflUri"}"""
+
+        val graph = request("zenwave/flowStateGraph", """{$uri,"start":"PlaceOrder","semantics":{"retryBound":3}}""").asJsonObject
+        assertEquals("PlaceOrder", graph["start"].asString)
+        assertEquals("3", graph["semantics"].asJsonObject["retryBound"].asString)
+        assertTrue(graph["nodes"].asJsonArray.size() > 1 && graph["edges"].asJsonArray.size() > 0)
+
+        val exploration = request("zenwave/flowExploration", """{$uri}""").asJsonObject
+        val finding = exploration["starts"].asJsonArray[0].asJsonObject["findings"].asJsonArray.map { it.asJsonObject }.first { it["check"].asString == "E1" }
+        val line = finding["range"].asJsonObject["line"].asInt
+        val marked = request("zenwave/flowTrace", """{$uri,"finding":{"check":"E1","line":$line}}""").asJsonObject
+        assertTrue(marked["mermaid"].asString.startsWith("sequenceDiagram") && "E1" in marked["mermaid"].asString)
+        assertEquals(finding["trace"].asJsonArray.size(), marked["trace"].asJsonArray.size())
+        val stateId = marked["trace"].asJsonArray.last().asJsonObject["state"].asString
+        val unmarked = request("zenwave/flowTrace", """{$uri,"stateId":"$stateId"}""").asJsonObject
+        assertFalse("E1" in unmarked["mermaid"].asString)
+
+        fun invalid(method: String, params: String, message: String) {
+            val error = errorOf(method, params)
+            assertEquals(-32602, error["code"].asInt, params)
+            assertEquals(message, error["message"].asString, params)
+        }
+        invalid("zenwave/flowStateGraph", """{$uri,"start":"Nope"}""", "unknown start 'Nope', the flow has PlaceOrder")
+        invalid("zenwave/flowStateGraph", """{$uri,"start":7}""", "start must be a string")
+        invalid("zenwave/flowTrace", """{$uri}""", "finding or stateId is required")
+        invalid("zenwave/flowTrace", """{$uri,"stateId":"s0","finding":{"check":"E1","line":1}}""", "finding and stateId are exclusive")
+        invalid("zenwave/flowTrace", """{$uri,"stateId":"s9999"}""", "unknown state 's9999' of start PlaceOrder")
+        invalid("zenwave/flowTrace", """{$uri,"finding":{"check":"E3","line":7}}""", "unknown finding E3 at line 7 of start PlaceOrder")
+        invalid("zenwave/flowTrace", """{$uri,"finding":"E1"}""", "finding must be an object")
+        invalid("zenwave/flowTrace", """{$uri,"finding":{"check":1,"line":7}}""", "finding.check must be a string")
+        invalid("zenwave/flowTrace", """{$uri,"finding":{"check":"E1","line":1.5}}""", "finding.line must be a positive integer")
+        invalid("zenwave/flowTrace", """{$uri,"finding":{"check":"E1","line":7,"subject":3}}""", "finding.subject must be a string")
+        invalid("zenwave/flowTrace", """{$uri,"stateId":3}""", "stateId must be a string")
+        val (code, data) = requestError("zenwave/flowTrace", """{"textDocument":{"uri":"file:///workspace/nope.zfl"},"stateId":"s0"}""")
+        assertEquals(-32803, code)
+        assertEquals("documentNotFound", data!!.asJsonObject["kind"].asString)
+    }
+
+    @Test
     fun definitionToAnApiDocumentWithNoRangeReachesTheClientAtTheStartOfTheFile() {
         initialize()
         val uri = "file:///workspace/models/orders.zdl"

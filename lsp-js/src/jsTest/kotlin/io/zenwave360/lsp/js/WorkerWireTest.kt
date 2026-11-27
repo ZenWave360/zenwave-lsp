@@ -120,7 +120,7 @@ class WorkerWireTest {
                 listOf(
                     "zenwave/hierarchy", "zenwave/forwardReferences", "zenwave/reverseReferences", "zenwave/organizeZflServices",
                     "zenwave/eventFlowViews", "zenwave/preview", "zenwave/symbolAt", "zenwave/statResource", "zenwave/readResource",
-                    "zenwave/indexStatus", "zenwave/flowExploration",
+                    "zenwave/indexStatus", "zenwave/flowExploration", "zenwave/flowStateGraph", "zenwave/flowTrace",
                 ),
                 (result.capabilities.experimental.customRequests as Array<String>).toList(),
             )

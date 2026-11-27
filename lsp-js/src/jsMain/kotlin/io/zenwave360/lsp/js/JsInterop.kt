@@ -214,3 +214,23 @@ internal fun checksOrNull(value: dynamic): List<String>? {
     }
     return entries.map { it as String }
 }
+
+/** An optional string param of the flow requests, as lsp-jvm reads it: absent or null is none, any other non-string is invalid params. */
+internal fun optionalString(value: dynamic, name: String): String? {
+    if (!isPresent(value)) return null
+    if (jsTypeOf(value) != "string") throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("$name must be a string")
+    return value as String
+}
+
+/** The `finding` param of `zenwave/flowTrace`: `{ check, line, subject? }`. */
+internal fun findingOrNull(value: dynamic): io.zenwave360.lsp.core.visualization.FlowFindingRef? {
+    if (!isPresent(value)) return null
+    fun invalid(message: String): Nothing = throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException(message)
+    if (jsTypeOf(value) != "object" || js("Array.isArray(value)") as Boolean) invalid("finding must be an object")
+    if (jsTypeOf(value.check) != "string") invalid("finding.check must be a string")
+    val line = value.line
+    if (jsTypeOf(line) != "number" || !(js("Number.isInteger(line)") as Boolean) || (line as Double) < 1) invalid("finding.line must be a positive integer")
+    val subject = value.subject
+    if (isPresent(subject) && jsTypeOf(subject) != "string") invalid("finding.subject must be a string")
+    return io.zenwave360.lsp.core.visualization.FlowFindingRef(value.check as String, (line as Double).toInt(), stringOrNull(subject))
+}

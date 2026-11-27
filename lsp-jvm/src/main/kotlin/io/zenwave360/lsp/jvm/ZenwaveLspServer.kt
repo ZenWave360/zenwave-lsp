@@ -121,6 +121,22 @@ interface ZenwaveCustomRequests {
     @JsonRequest("zenwave/flowExploration")
     fun flowExploration(request: FlowExplorationRequest): CompletableFuture<JsonElement>
 
+    /**
+     * The explored state graph of one start of a flow (FX-R11): `{flow, start, semantics, complete, cut, checks, nodes, edges}`.
+     * Params `{textDocument, flow?, start?, semantics?, checks?}`; `start` is required when the flow has several.
+     * Errors as `zenwave/flowExploration`, and -32602 for an unknown or missing start.
+     */
+    @JsonRequest("zenwave/flowStateGraph")
+    fun flowStateGraph(request: FlowStateGraphRequest): CompletableFuture<JsonElement>
+
+    /**
+     * A trace of one start as a Mermaid sequence diagram and as steps (FX-R12): `{mermaid, start, trace}`. Params
+     * `{textDocument, flow?, start?, finding?: {check, line, subject?}, stateId?, semantics?, checks?}`; exactly one of `finding`
+     * (its last step marked with the check) and `stateId` (the shortest trace to it, unmarked). -32602 for an unknown finding or state.
+     */
+    @JsonRequest("zenwave/flowTrace")
+    fun flowTrace(request: FlowTraceRequest): CompletableFuture<JsonElement>
+
     /** `{representations: [{id, title, format, content}], defaultRepresentationId}`, or a -32803 error. */
     @JsonRequest("zenwave/preview")
     fun preview(request: PreviewRequest): CompletableFuture<JsonElement>
@@ -455,6 +471,28 @@ class ZenwaveLspServer(
             val semantics = semanticsOrNull(request.semantics)
             val checks = checksOrNull(request.checks)
             JsonParser.parseString(runBlocking { server.flowExploration(uri, flow, semantics, checks) })
+        }
+
+    override fun flowStateGraph(request: FlowStateGraphRequest): CompletableFuture<JsonElement> =
+        answer {
+            val uri = requireTextDocumentUri(request.textDocument)
+            val flow = flowNameOrNull(request.flow)
+            val start = startNameOrNull(request.start)
+            val semantics = semanticsOrNull(request.semantics)
+            val checks = checksOrNull(request.checks)
+            JsonParser.parseString(runBlocking { server.flowStateGraph(uri, flow, start, semantics, checks) })
+        }
+
+    override fun flowTrace(request: FlowTraceRequest): CompletableFuture<JsonElement> =
+        answer {
+            val uri = requireTextDocumentUri(request.textDocument)
+            val flow = flowNameOrNull(request.flow)
+            val start = startNameOrNull(request.start)
+            val finding = findingOrNull(request.finding)
+            val stateId = stateIdOrNull(request.stateId)
+            val semantics = semanticsOrNull(request.semantics)
+            val checks = checksOrNull(request.checks)
+            JsonParser.parseString(runBlocking { server.flowTrace(uri, flow, start, finding, stateId, semantics, checks) })
         }
 
     override fun preview(request: PreviewRequest): CompletableFuture<JsonElement> =

@@ -27,6 +27,8 @@ const EXPECTED_CUSTOM_REQUESTS = [
   'zenwave/readResource',
   'zenwave/indexStatus',
   'zenwave/flowExploration',
+  'zenwave/flowStateGraph',
+  'zenwave/flowTrace',
 ];
 
 const checkoutUri = 'file:///workspace/checkout.zfl';
@@ -580,6 +582,19 @@ describe('Node IPC entry point', { timeout: 120_000 }, () => {
     }
     const notOpen = await requestFailure(server, 'zenwave/flowExploration', { textDocument: { uri: 'file:///workspace/never-opened.zfl' } });
     assert.deepEqual(notOpen.data, { kind: 'documentNotFound' });
+
+    const graph = await server.connection.sendRequest('zenwave/flowStateGraph', { textDocument: { uri: zflUri }, start: 'PlaceOrder' });
+    assert.equal(graph.start, 'PlaceOrder');
+    assert.ok(graph.nodes.length > 1 && graph.edges.length > 0);
+    const finding = result.starts[0].findings[0];
+    const trace = await server.connection.sendRequest('zenwave/flowTrace', {
+      textDocument: { uri: zflUri }, finding: { check: finding.check, line: finding.range.line },
+      semantics: { delivery: 'atLeastOnce' }, checks: ['E1'],
+    });
+    assert.ok(trace.mermaid.startsWith('sequenceDiagram'));
+    assert.equal(trace.trace.length, finding.trace.length);
+    assert.equal((await requestFailure(server, 'zenwave/flowTrace', { textDocument: { uri: zflUri } })).code, INVALID_PARAMS);
+    assert.equal((await requestFailure(server, 'zenwave/flowStateGraph', { textDocument: { uri: zflUri }, start: 'Nope' })).code, INVALID_PARAMS);
   });
 
   test('an unregistered request is answered with MethodNotFound', async () => {

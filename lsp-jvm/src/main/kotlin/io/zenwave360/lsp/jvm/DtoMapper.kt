@@ -192,6 +192,26 @@ data class FlowExplorationRequest(
     val checks: com.google.gson.JsonElement? = null,
 )
 
+/** Params of `zenwave/flowStateGraph`. Nullable: Gson leaves absent properties null. */
+data class FlowStateGraphRequest(
+    val textDocument: org.eclipse.lsp4j.TextDocumentIdentifier?,
+    val flow: com.google.gson.JsonElement? = null,
+    val start: com.google.gson.JsonElement? = null,
+    val semantics: com.google.gson.JsonElement? = null,
+    val checks: com.google.gson.JsonElement? = null,
+)
+
+/** Params of `zenwave/flowTrace`: a `finding` or a `stateId`. */
+data class FlowTraceRequest(
+    val textDocument: org.eclipse.lsp4j.TextDocumentIdentifier?,
+    val flow: com.google.gson.JsonElement? = null,
+    val start: com.google.gson.JsonElement? = null,
+    val finding: com.google.gson.JsonElement? = null,
+    val stateId: com.google.gson.JsonElement? = null,
+    val semantics: com.google.gson.JsonElement? = null,
+    val checks: com.google.gson.JsonElement? = null,
+)
+
 /** Params of `zenwave/preview`; `mode` is docs (default) or diagrams for ZDL. */
 data class PreviewRequest(
     val textDocument: org.eclipse.lsp4j.TextDocumentIdentifier?,
@@ -338,4 +358,33 @@ internal fun checksOrNull(value: com.google.gson.JsonElement?): List<String>? {
         throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("checks must be an array of strings")
     }
     return value.asJsonArray.map { it.asString }
+}
+
+/** The `start` param as lsp-js reads it: absent or null is the only start of the flow. */
+internal fun startNameOrNull(value: com.google.gson.JsonElement?): String? {
+    if (value == null || value.isJsonNull) return null
+    if (!value.isJsonPrimitive || !value.asJsonPrimitive.isString) throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("start must be a string")
+    return value.asString
+}
+
+/** The `stateId` param as lsp-js reads it. */
+internal fun stateIdOrNull(value: com.google.gson.JsonElement?): String? {
+    if (value == null || value.isJsonNull) return null
+    if (!value.isJsonPrimitive || !value.asJsonPrimitive.isString) throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException("stateId must be a string")
+    return value.asString
+}
+
+/** The `finding` param as lsp-js reads it: `{ check, line, subject? }`. */
+internal fun findingOrNull(value: com.google.gson.JsonElement?): io.zenwave360.lsp.core.visualization.FlowFindingRef? {
+    if (value == null || value.isJsonNull) return null
+    fun invalid(message: String): Nothing = throw io.zenwave360.lsp.core.visualization.InvalidRequestParamsException(message)
+    if (!value.isJsonObject) invalid("finding must be an object")
+    val finding = value.asJsonObject
+    val check = finding.get("check")
+    if (check == null || !check.isJsonPrimitive || !check.asJsonPrimitive.isString) invalid("finding.check must be a string")
+    val line = finding.get("line")
+    if (line == null || !line.isJsonPrimitive || !line.asJsonPrimitive.isNumber || line.asDouble != Math.floor(line.asDouble) || line.asDouble < 1) invalid("finding.line must be a positive integer")
+    val subject = finding.get("subject")
+    if (subject != null && !subject.isJsonNull && (!subject.isJsonPrimitive || !subject.asJsonPrimitive.isString)) invalid("finding.subject must be a string")
+    return io.zenwave360.lsp.core.visualization.FlowFindingRef(check.asString, line.asInt, subject?.takeIf { !it.isJsonNull }?.asString)
 }

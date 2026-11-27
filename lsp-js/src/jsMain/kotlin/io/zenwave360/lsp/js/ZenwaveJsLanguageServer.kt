@@ -215,6 +215,28 @@ class ZenwaveJsLanguageServer(
                 JSON.parse<dynamic>(server.flowExploration(uri, stringOrNull(flow), semantics, checks))
             }
         }
+        registerCustomRequest(ZenwaveCustomRequests.FLOW_STATE_GRAPH) { params ->
+            answer {
+                val uri = textDocumentUri(params)
+                val flow = optionalString(params.flow, "flow")
+                val start = optionalString(params.start, "start")
+                val semantics = semanticsOrNull(params.semantics)
+                val checks = checksOrNull(params.checks)
+                JSON.parse<dynamic>(server.flowStateGraph(uri, flow, start, semantics, checks))
+            }
+        }
+        registerCustomRequest(ZenwaveCustomRequests.FLOW_TRACE) { params ->
+            answer {
+                val uri = textDocumentUri(params)
+                val flow = optionalString(params.flow, "flow")
+                val start = optionalString(params.start, "start")
+                val finding = findingOrNull(params.finding)
+                val stateId = optionalString(params.stateId, "stateId")
+                val semantics = semanticsOrNull(params.semantics)
+                val checks = checksOrNull(params.checks)
+                JSON.parse<dynamic>(server.flowTrace(uri, flow, start, finding, stateId, semantics, checks))
+            }
+        }
     }
 
     private fun resourceUri(params: dynamic): String =

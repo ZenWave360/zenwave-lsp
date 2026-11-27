@@ -377,7 +377,28 @@ class ZenwaveLanguageServer(
      * @throws DocumentRequestException when the document is not open, not ZFL, or cannot be read
      * @throws InvalidRequestParamsException for an unknown flow, switch, value or check
      */
-    suspend fun flowExploration(uri: String, flow: String? = null, semantics: Map<String, String>? = null, checks: List<String>? = null): String {
+    suspend fun flowExploration(uri: String, flow: String? = null, semantics: Map<String, String>? = null, checks: List<String>? = null): String =
+        explored(uri, flow, semantics, checks).exploration.toJson()
+
+    /**
+     * The state graph of one start of a flow of an open ZFL as the JSON of FX-R11 (`zenwave/flowStateGraph`). [start] is required when
+     * the flow has several. The other parameters are those of [flowExploration], whose exploration it reuses when nothing changed.
+     */
+    suspend fun flowStateGraph(uri: String, flow: String? = null, start: String? = null, semantics: Map<String, String>? = null, checks: List<String>? = null): String =
+        io.zenwave360.lsp.core.zfl.ZflExplorationViews.graph(explored(uri, flow, semantics, checks), start)
+
+    /**
+     * `{mermaid, start, trace}` of a trace of one start (`zenwave/flowTrace`): that of a [finding] with its last step marked with the
+     * check, or the shortest one to [stateId], unmarked (FX-R12). One of the two is required.
+     * @throws InvalidRequestParamsException for an unknown finding or state, or both or neither given
+     */
+    suspend fun flowTrace(
+        uri: String, flow: String? = null, start: String? = null,
+        finding: io.zenwave360.lsp.core.visualization.FlowFindingRef? = null, stateId: String? = null,
+        semantics: Map<String, String>? = null, checks: List<String>? = null,
+    ): String = io.zenwave360.lsp.core.zfl.ZflExplorationViews.trace(explored(uri, flow, semantics, checks), start, finding, stateId)
+
+    private suspend fun explored(uri: String, flow: String?, semantics: Map<String, String>?, checks: List<String>?): io.zenwave360.lsp.core.zfl.ZflExplored {
         val snapshot = sessionStore.get(uri)
             ?: throw DocumentRequestException(DocumentFailureKind.DOCUMENT_NOT_FOUND, "$uri is not open")
         val entry = getOrBuildCacheEntry(snapshot)
@@ -390,7 +411,7 @@ class ZenwaveLanguageServer(
             throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "$uri has errors", entry.diagnostics)
         }
         val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact))
-        return module.explore(snapshot, entry.parsedArtifact, related, flow, semantics, checks).toJson()
+        return module.explore(snapshot, entry.parsedArtifact, related, flow, semantics, checks)
     }
 
     fun completion(uri: String, position: Position): List<CompletionItem> =
