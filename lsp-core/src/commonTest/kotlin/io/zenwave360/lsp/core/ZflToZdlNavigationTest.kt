@@ -286,7 +286,7 @@ class ZflToZdlNavigationTest {
         val line = missingText.lines()[diagnostics.range.start.line]
         assertEquals("orders/nowhere.zdl", line.substring(diagnostics.range.start.character, diagnostics.range.end.character))
 
-        assertEquals(null, server.diagnosticsWithLinks(reachableUri))
+        assertEquals(emptyList(), server.diagnosticsWithLinks(reachableUri).orEmpty().filter { it.code == "zfl.zdl-not-found" })
     }
 
     /** NAV-R9: the flow of [flow] with a `@zdl` that lists [refs] in order. */
@@ -304,7 +304,7 @@ class ZflToZdlNavigationTest {
 
         assertEquals(zdl, target.uri)
         assertEquals(lineOf(orders, "createOrder("), target.range!!.start.line)
-        assertEquals(null, server.diagnosticsWithLinks(zfl), "one location resolves: no warning")
+        assertEquals(emptyList(), server.diagnosticsWithLinks(zfl).orEmpty().filter { it.code == "zfl.zdl-not-found" }, "one location resolves: no warning")
     }
 
     @Test
@@ -343,7 +343,7 @@ class ZflToZdlNavigationTest {
         val target = server.definitionReading(zfl, at(text, "do createOrder", "createOrder")).single()
 
         assertEquals(zdl, target.uri)
-        assertEquals(null, server.diagnosticsWithLinks(zfl))
+        assertEquals(emptyList(), server.diagnosticsWithLinks(zfl).orEmpty().filter { it.code == "zfl.zdl-not-found" })
     }
 
     @Test

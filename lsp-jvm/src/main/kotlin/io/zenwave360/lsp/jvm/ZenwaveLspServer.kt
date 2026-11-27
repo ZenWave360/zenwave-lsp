@@ -68,6 +68,8 @@ import org.eclipse.lsp4j.services.TextDocumentService
 import org.eclipse.lsp4j.services.WorkspaceService
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ForkJoinPool
+import java.util.concurrent.TimeUnit
 
 /**
  * The ZenWave custom requests. Their methods are advertised in `capabilities.experimental.customRequests` from
@@ -110,6 +112,15 @@ interface ZenwaveCustomRequests {
     @JsonRequest("zenwave/eventFlowViews")
     fun eventFlowViews(request: TextDocumentRequest): CompletableFuture<JsonElement>
 
+    /**
+     * The exploration of a flow of an open ZFL document (FX-R7): `{flow, view?, members, semantics, result, notes?, starts, findings?}`.
+     * Params `{textDocument, flow?, semantics?, checks?}`: `flow` is required when the document has several, `semantics` maps
+     * switch names to values and `checks` lists the checks to run (all when absent). A -32602 error for an unknown flow, switch,
+     * value or check, and a -32803 error whose `data.kind` says why the document cannot answer.
+     */
+    @JsonRequest("zenwave/flowExploration")
+    fun flowExploration(request: FlowExplorationRequest): CompletableFuture<JsonElement>
+
     /** `{representations: [{id, title, format, content}], defaultRepresentationId}`, or a -32803 error. */
     @JsonRequest("zenwave/preview")
     fun preview(request: PreviewRequest): CompletableFuture<JsonElement>
@@ -138,6 +149,9 @@ interface ZenwaveCustomRequests {
 }
 
 /** The files the reference index follows on disk; the server drops what its own rules skip (dot-directories, node_modules, ...). */
+/** How long a ZFL waits after an edit before its links are checked again, so a burst of edits is checked once. */
+private const val LINK_DEBOUNCE_MS = 250L
+
 private const val WATCHED_FILES = "**/*.{zdl,zfl,zw,avsc,yml,yaml,json}"
 
 class ZenwaveLspServer(
@@ -254,6 +268,7 @@ class ZenwaveLspServer(
         publishDiagnosticsIfHandled(snapshot)
         publishImportDiagnostics(document.uri)
         publishLinkDiagnostics(document.uri)
+        publishLinkedDiagnostics(document.uri)
     }
 
     override fun didChange(params: DidChangeTextDocumentParams) {
@@ -273,7 +288,8 @@ class ZenwaveLspServer(
         logProcessingFailure(document.uri)
         publishDiagnosticsIfHandled(snapshot)
         publishImportDiagnostics(document.uri)
-        publishLinkDiagnostics(document.uri)
+        publishLinkDiagnostics(document.uri, document.version, LINK_DEBOUNCE_MS)
+        publishLinkedDiagnostics(document.uri)
     }
 
     override fun didClose(params: DidCloseTextDocumentParams) {
@@ -283,6 +299,7 @@ class ZenwaveLspServer(
         // A document an open `zenwave:` document still imports keeps the diagnostics found for it.
         client?.publishDiagnostics(DtoMapper.toPublishDiagnostics(uri, server.importedDiagnosticsFor(uri) ?: emptyList()))
         server.releaseImports(uri).forEach { client?.publishDiagnostics(DtoMapper.toPublishDiagnostics(it, emptyList())) }
+        publishLinkedDiagnostics(uri)
     }
 
     override fun didSave(params: DidSaveTextDocumentParams) {
@@ -431,6 +448,15 @@ class ZenwaveLspServer(
             JsonParser.parseString(VisualizationJson.eventFlowViews(views))
         }
 
+    override fun flowExploration(request: FlowExplorationRequest): CompletableFuture<JsonElement> =
+        answer {
+            val uri = requireTextDocumentUri(request.textDocument)
+            val flow = flowNameOrNull(request.flow)
+            val semantics = semanticsOrNull(request.semantics)
+            val checks = checksOrNull(request.checks)
+            JsonParser.parseString(runBlocking { server.flowExploration(uri, flow, semantics, checks) })
+        }
+
     override fun preview(request: PreviewRequest): CompletableFuture<JsonElement> =
         answer {
             val uri = requireTextDocumentUri(request.textDocument)
@@ -555,17 +581,27 @@ class ZenwaveLspServer(
         }
     }
 
-    /** NAV-R7: a link to a document that cannot be reached (a ZFL `@zdl`) gets a diagnostic once the server has tried to read it. */
-    private fun publishLinkDiagnostics(uri: String) {
+    /**
+     * NAV-R7: a link to a document that cannot be reached (a ZFL `@zdl`) gets a diagnostic once the server has tried to read it,
+     * and FV-R1, FX-R9: what the reachable ZDLs say about the flows. With a [debounceMs], the check runs after it and only when
+     * the document is still at [version], so a burst of edits is checked once.
+     */
+    private fun publishLinkDiagnostics(uri: String, version: Int? = null, debounceMs: Long = 0) {
         if (!uri.endsWith(".zfl")) return
-        CompletableFuture.runAsync {
+        val executor = if (debounceMs > 0) CompletableFuture.delayedExecutor(debounceMs, TimeUnit.MILLISECONDS) else ForkJoinPool.commonPool()
+        CompletableFuture.runAsync({
             try {
-                val diagnostics = runBlocking { server.diagnosticsWithLinks(uri) } ?: return@runAsync
+                val diagnostics = runBlocking { server.diagnosticsWithLinks(uri, version) } ?: return@runAsync
                 client?.publishDiagnostics(DtoMapper.toPublishDiagnostics(uri, diagnostics))
             } catch (failure: Exception) {
                 client?.logMessage(MessageParams(MessageType.Warning, "Could not check the links of $uri: ${failure.message}"))
             }
-        }
+        }, executor)
+    }
+
+    /** FV-R2: the open ZFLs that link [uri] are checked again when it opens, changes or closes. */
+    private fun publishLinkedDiagnostics(uri: String) {
+        server.openDocumentsLinking(uri).forEach { publishLinkDiagnostics(it, null, LINK_DEBOUNCE_MS) }
     }
 
     private fun publishDiagnosticsIfHandled(snapshot: DocumentSnapshot) {

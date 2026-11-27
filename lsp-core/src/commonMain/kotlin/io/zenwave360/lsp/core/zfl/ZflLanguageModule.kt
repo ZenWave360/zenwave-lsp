@@ -20,6 +20,9 @@ import io.zenwave360.lsp.core.contracts.KnownDocuments
 import io.zenwave360.lsp.core.contracts.RelatedDocuments
 import io.zenwave360.lsp.core.model.SemanticModel
 import io.zenwave360.lsp.core.parser.ZflParser
+import io.zenwave360.language.zfl.explore.ZflExploration
+import io.zenwave360.lsp.core.visualization.DocumentFailureKind
+import io.zenwave360.lsp.core.visualization.DocumentRequestException
 import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
 import io.zenwave360.lsp.core.xref.CrossReferenceContribution
 import io.zenwave360.language.zfl.semantic.Severity as DslSeverity
@@ -104,8 +107,33 @@ class ZflLanguageModule(
     override fun linkDependencies(snapshot: DocumentSnapshot, parsedArtifact: Any?): List<String> =
         declaredZdlLocations(snapshot.ref.uri, (parsedArtifact as SemanticModel).asZflMap()).values.flatten().distinct()
 
-    override fun linkDiagnostics(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<Diagnostic> =
-        ZflNavigation(snapshot.ref.uri, snapshot.text, (parsedArtifact as SemanticModel).asZflMap()).missingZdlDiagnostics(related)
+    /**
+     * The missing ZDLs (NAV-R7), then what the ZDLs found say about the flows: the cross-file lint, the walk and the explorer
+     * (FV-R1, FX-R9). A document with syntax errors is not checked.
+     */
+    override fun linkDiagnostics(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<Diagnostic> {
+        val semanticModel = parsedArtifact as SemanticModel
+        val data = semanticModel.asZflMap()
+        val missing = ZflNavigation(snapshot.ref.uri, snapshot.text, data).missingZdlDiagnostics(related)
+        if (data["problems"].asZflList().isNotEmpty()) return missing
+        val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) } ?: return missing
+        return missing + ZflFlowChecks(snapshot.ref.uri, snapshot.text, data, zflModel, related).diagnostics()
+    }
+
+    /** The exploration of a flow of an open document against the ZDLs in [related] (FX-R7). */
+    internal fun explore(
+        snapshot: DocumentSnapshot,
+        parsedArtifact: Any?,
+        related: RelatedDocuments,
+        flow: String?,
+        semantics: Map<String, String>?,
+        checks: List<String>?,
+    ): ZflExploration {
+        val semanticModel = parsedArtifact as SemanticModel
+        val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) }
+            ?: throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "${snapshot.ref.uri} could not be analysed")
+        return ZflFlowChecks.explore(snapshot.ref.uri, semanticModel.asZflMap(), zflModel, related, flow, semantics, checks)
+    }
 
     override fun definitionDependencies(snapshot: DocumentSnapshot, position: Position, parsedArtifact: Any?): List<String> {
         if (ZflRules(snapshot.ref.uri, snapshot.text).isRuleSite(position)) return emptyList()
@@ -219,18 +247,18 @@ class ZflLanguageModule(
             )
         }
     }
+}
 
-    /** The end of the name (qualified ones included) or quoted string that starts at [start] of [line]; one character when none does. */
-    private fun tokenEnd(line: String, start: Int): Int {
-        if (start >= line.length) return start
-        if (line[start] == '"' || line[start] == '\'') {
-            val close = line.indexOf(line[start], start + 1)
-            return if (close < 0) line.length else close + 1
-        }
-        var end = start
-        while (end < line.length && (line[end].isLetterOrDigit() || line[end] == '_' || line[end] == '-' || isQualifierDot(line, end))) end++
-        return if (end == start) start + 1 else end
+/** The end of the name (qualified ones included) or quoted string that starts at [start] of [line]; one character when none does. */
+internal fun tokenEnd(line: String, start: Int): Int {
+    if (start >= line.length) return start
+    if (line[start] == '"' || line[start] == '\'') {
+        val close = line.indexOf(line[start], start + 1)
+        return if (close < 0) line.length else close + 1
     }
+    var end = start
+    while (end < line.length && (line[end].isLetterOrDigit() || line[end] == '_' || line[end] == '-' || isQualifierDot(line, end))) end++
+    return if (end == start) start + 1 else end
 }
 
 /** A `.` inside the unquoted qualified rule name `Order.limit` (ZFL-R12): a letter follows it. */

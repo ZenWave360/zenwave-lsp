@@ -21,6 +21,7 @@ import io.zenwave360.lsp.core.visualization.ZenwaveErrorCodes
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.await
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.promise
 import io.zenwave360.lsp.core.resource.ResourceJson
 import io.zenwave360.lsp.core.resource.ResourceRequestException
@@ -32,6 +33,9 @@ import io.zenwave360.lsp.core.zdl.ZdlLanguageModule
 import io.zenwave360.lsp.core.zfl.ZflLanguageModule
 
 /** The files the reference index follows on disk; the server drops what its own rules skip (dot-directories, node_modules, ...). */
+/** How long a ZFL waits after an edit before its links are checked again, so a burst of edits is checked once. */
+private const val LINK_DEBOUNCE_MS = 250L
+
 private const val WATCHED_FILES = "**/*.{zdl,zfl,zw,avsc,yml,yaml,json}"
 
 /** The language modules the JS server serves; the same set as lsp-jvm's `defaultCoreLanguageServer()`. */
@@ -198,6 +202,18 @@ class ZenwaveJsLanguageServer(
         }
         registerCustomRequest(ZenwaveCustomRequests.INDEX_STATUS) {
             JSON.parse<dynamic>(IndexStatusJson.status(server.indexStatus()))
+        }
+        registerCustomRequest(ZenwaveCustomRequests.FLOW_EXPLORATION) { params ->
+            answer {
+                val uri = textDocumentUri(params)
+                val flow = params.flow
+                if (isPresent(flow) && jsTypeOf(flow) != "string") {
+                    throw InvalidRequestParamsException("flow must be a string")
+                }
+                val semantics = semanticsOrNull(params.semantics)
+                val checks = checksOrNull(params.checks)
+                JSON.parse<dynamic>(server.flowExploration(uri, stringOrNull(flow), semantics, checks))
+            }
         }
     }
 
@@ -410,6 +426,7 @@ class ZenwaveJsLanguageServer(
         publishDiagnosticsIfHandled(snapshot)
         publishImportDiagnostics(uri)
         publishLinkDiagnostics(uri)
+        publishLinkedDiagnostics(uri)
     }
 
     fun didChange(params: dynamic) {
@@ -424,7 +441,8 @@ class ZenwaveJsLanguageServer(
         logProcessingFailure(uri)
         publishDiagnosticsIfHandled(DocumentSnapshot(DocumentRef(uri, "", version), nextText))
         publishImportDiagnostics(uri)
-        publishLinkDiagnostics(uri)
+        publishLinkDiagnostics(uri, version, LINK_DEBOUNCE_MS)
+        publishLinkedDiagnostics(uri)
     }
 
     fun didClose(params: dynamic) {
@@ -435,6 +453,7 @@ class ZenwaveJsLanguageServer(
         val kept = server.importedDiagnosticsFor(uri)
         connection.sendDiagnostics(jsonObject("uri" to uri, "diagnostics" to (kept?.map(::diagnosticToJson) ?: emptyList()).toTypedArray()))
         server.releaseImports(uri).forEach { connection.sendDiagnostics(jsonObject("uri" to it, "diagnostics" to emptyArray<Any>())) }
+        publishLinkedDiagnostics(uri)
     }
 
     fun hover(params: dynamic): dynamic {
@@ -541,11 +560,17 @@ class ZenwaveJsLanguageServer(
         }
     }
 
-    /** NAV-R7: a link to a document that cannot be reached (a ZFL `@zdl`) gets a diagnostic once the server has tried to read it. */
-    private fun publishLinkDiagnostics(uri: String) {
+    /**
+     * NAV-R7: a link to a document that cannot be reached (a ZFL `@zdl`) gets a diagnostic once the server has tried to read it,
+     * and FV-R1, FX-R9: what the reachable ZDLs say about the flows. With a [debounceMs], the check runs after it and only when
+     * the document is still at [version], so a burst of edits is checked once.
+     */
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun publishLinkDiagnostics(uri: String, version: Int? = null, debounceMs: Long = 0) {
         if (!uri.endsWith(".zfl")) return
         val publishing: Promise<Unit> = GlobalScope.promise {
-            server.diagnosticsWithLinks(uri)?.let { diagnostics ->
+            if (debounceMs > 0) delay(debounceMs)
+            server.diagnosticsWithLinks(uri, version)?.let { diagnostics ->
                 connection.sendDiagnostics(jsonObject("uri" to uri, "diagnostics" to diagnostics.map(::diagnosticToJson).toTypedArray()))
             }
         }
@@ -554,6 +579,11 @@ class ZenwaveJsLanguageServer(
             val console = connection.console
             if (isPresent(console)) console.warn("Could not check the links of $uri: ${error?.message ?: error}")
         }
+    }
+
+    /** FV-R2: the open ZFLs that link [uri] are checked again when it opens, changes or closes. */
+    private fun publishLinkedDiagnostics(uri: String) {
+        server.openDocumentsLinking(uri).forEach { publishLinkDiagnostics(it, null, LINK_DEBOUNCE_MS) }
     }
 
     private fun publishDiagnosticsIfHandled(snapshot: DocumentSnapshot) {

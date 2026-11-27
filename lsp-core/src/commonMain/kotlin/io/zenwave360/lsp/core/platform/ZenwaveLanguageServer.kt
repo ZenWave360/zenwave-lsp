@@ -305,24 +305,64 @@ class ZenwaveLanguageServer(
     }
 
     /**
-     * The diagnostics of an open document with those for its links to documents that cannot be reached (a ZFL `@zdl`
-     * naming a missing ZDL, NAV-R7), or null when there are none or the document changed while the links were read.
+     * The diagnostics of an open document with those for its links to other documents: a ZFL `@zdl` naming a missing ZDL
+     * (NAV-R7) and what the reachable ZDLs say about its flows, from the cross-file linter, the walk and the explorer
+     * (FV-R1, FX-R9). Null when the links add nothing, or when the document changed while they were read, or is not at
+     * [version] when one is given (a check scheduled for an edit that has since been replaced).
      * Reading is why this is apart from [diagnostics], which answers at once.
      */
-    suspend fun diagnosticsWithLinks(uri: String): List<Diagnostic>? {
+    suspend fun diagnosticsWithLinks(uri: String, version: Int? = null): List<Diagnostic>? {
         val snapshot = sessionStore.get(uri) ?: return null
+        if (version != null && snapshot.ref.version != version) return null
         val entry = getOrBuildCacheEntry(snapshot)
         val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return null
-        val dependencies = module.linkDependencies(snapshot, entry.parsedArtifact).distinct().filter { it != uri }
-        if (dependencies.isEmpty()) return null
-        val related = dependencies.mapNotNull { dependency ->
+        val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact)) ?: return null
+        val links = module.linkDiagnostics(snapshot, entry.parsedArtifact, related)
+        if (links.isEmpty() || sessionStore.get(uri)?.ref?.version != snapshot.ref.version) return null
+        return entry.diagnostics + links
+    }
+
+    /** The documents [dependencies] name, from the editor when open and otherwise read; null when there are none other than [uri]. */
+    private suspend fun relatedDocuments(uri: String, dependencies: List<String>): RelatedDocuments? {
+        val others = dependencies.distinct().filter { it != uri }
+        if (others.isEmpty()) return null
+        return RelatedDocuments(others.mapNotNull { dependency ->
             val document = sessionStore.get(dependency)
                 ?: readUnopened(dependency)?.let { DocumentSnapshot(DocumentRef(dependency, "", UNOPENED_VERSION), it) }
             document?.let { dependency to it }
-        }.toMap()
-        val links = module.linkDiagnostics(snapshot, entry.parsedArtifact, RelatedDocuments(related))
-        if (links.isEmpty() || sessionStore.get(uri)?.ref?.version != snapshot.ref.version) return null
-        return entry.diagnostics + links
+        }.toMap())
+    }
+
+    /**
+     * The open documents that list [uri] among their links (a ZFL whose `@zdl` names it), which are to be checked again
+     * when it opens, changes or closes (FV-R2). Closed documents are not.
+     */
+    fun openDocumentsLinking(uri: String): List<String> =
+        linkLock.read { linkedBy[FileUris.key(uri)]?.toList().orEmpty() }.filter { it != uri && sessionStore.get(it) != null }
+
+    /**
+     * The exploration of a flow of an open ZFL document as the JSON of FX-R7 (`zenwave/flowExploration`): [flow] is the one to explore (the
+     * only flow of the document when null), [semantics] the switches to change from their defaults, by name and spec value
+     * (FX-R3), and [checks] the checks to run: all when null, none when empty. The ZDLs are those the document's systems
+     * win (NAV-R9), from the editor when open and otherwise read.
+     *
+     * @throws DocumentRequestException when the document is not open, not ZFL, or cannot be read
+     * @throws InvalidRequestParamsException for an unknown flow, switch, value or check
+     */
+    suspend fun flowExploration(uri: String, flow: String? = null, semantics: Map<String, String>? = null, checks: List<String>? = null): String {
+        val snapshot = sessionStore.get(uri)
+            ?: throw DocumentRequestException(DocumentFailureKind.DOCUMENT_NOT_FOUND, "$uri is not open")
+        val entry = getOrBuildCacheEntry(snapshot)
+        entry.processingFailure?.let { failure ->
+            throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "$uri could not be processed: $failure", entry.diagnostics)
+        }
+        val module = entry.module as? io.zenwave360.lsp.core.zfl.ZflLanguageModule
+            ?: throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri is not a ZFL document")
+        if (entry.diagnostics.any { it.severity == io.zenwave360.lsp.core.contracts.DiagnosticSeverity.ERROR }) {
+            throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "$uri has errors", entry.diagnostics)
+        }
+        val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact)) ?: RelatedDocuments.NONE
+        return module.explore(snapshot, entry.parsedArtifact, related, flow, semantics, checks).toJson()
     }
 
     fun completion(uri: String, position: Position): List<CompletionItem> =

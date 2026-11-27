@@ -22,6 +22,7 @@ object ZenwaveCustomRequests {
     const val STAT_RESOURCE = "zenwave/statResource"
     const val READ_RESOURCE = "zenwave/readResource"
     const val INDEX_STATUS = "zenwave/indexStatus"
+    const val FLOW_EXPLORATION = "zenwave/flowExploration"
 
     val ALL: List<String> = listOf(
         HIERARCHY,
@@ -34,6 +35,7 @@ object ZenwaveCustomRequests {
         STAT_RESOURCE,
         READ_RESOURCE,
         INDEX_STATUS,
+        FLOW_EXPLORATION,
     )
 }
 
