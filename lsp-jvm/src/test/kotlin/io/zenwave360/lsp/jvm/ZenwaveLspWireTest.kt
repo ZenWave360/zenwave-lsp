@@ -621,6 +621,20 @@ class ZenwaveLspWireTest {
     }
 
     @Test
+    fun anExplorerFindingWithASubjectCarriesItInDataAndInTheMessage() {
+        val (dir, _, zflUri) = shopOnDisk("flow-subject")
+        java.nio.file.Files.writeString(java.nio.file.Path.of(dir, "shop.zdl"), SHOP_ZDL.replace("enum PaymentStatus { AUTHORIZED, DECLINED, CAPTURED }", "enum PaymentStatus { AUTHORIZED, DECLINED, CAPTURED, VOIDED }"))
+        initialize()
+        open(zflUri, "zfl", SHOP_FLOW)
+
+        val diagnostics = awaitDiagnostics(zflUri) { list -> list.any { it["code"]?.asString == "zfl.explore.E6" } }
+
+        val e6 = diagnostics.first { it["code"]?.asString == "zfl.explore.E6" }
+        assertEquals("state:Payment.VOIDED", e6["data"].asJsonObject["subject"].asString)
+        assertTrue(e6["message"].asString.endsWith("(E6, flow OrderFlow, subject state:Payment.VOIDED)"), e6["message"].asString)
+    }
+
+    @Test
     fun aChangeInALinkedZdlChecksTheOpenFlowAgain() {
         val (_, zdlUri, zflUri) = shopOnDisk("flow-relint")
         initialize()

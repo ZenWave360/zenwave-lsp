@@ -1032,6 +1032,20 @@ flow CheckoutFlow {
     }
 
     @Test
+    fun anExplorerFindingWithASubjectCarriesItInDataAndInTheMessage(): Promise<Unit> {
+        val (server, recording) = listening()
+        val zdl = shopZdl.replace("enum PaymentStatus { AUTHORIZED, DECLINED, CAPTURED }", "enum PaymentStatus { AUTHORIZED, DECLINED, CAPTURED, VOIDED }")
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopZdlUri, "zdl", 1, zdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopFlowUri, "zfl", 1, shopFlow))
+
+        return server.linksPublishing!!.then {
+            val e6 = diagnosticsOf(recording, shopFlowUri).first { it.code == "zfl.explore.E6" }
+            assertEquals("state:Payment.VOIDED", e6.data.subject)
+            assertTrue((e6.message as String).endsWith("(E6, flow OrderFlow, subject state:Payment.VOIDED)"), e6.message)
+        }
+    }
+
+    @Test
     fun aChangeInALinkedZdlChecksTheOpenFlowAgain(): Promise<Unit> {
         val (server, recording) = listening()
         recording.call("onDidOpenTextDocument", textDocumentItem(shopFlowUri, "zfl", 1, shopFlow))

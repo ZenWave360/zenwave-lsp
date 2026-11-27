@@ -158,8 +158,12 @@ internal class ZflFlowChecks(
         val result = mutableListOf<Diagnostic>()
         val seen = mutableSetOf<Triple<String, Int?, String>>()
         (exploration.starts.flatMap { it.findings } + exploration.findings).forEach { finding ->
-            val message = "${finding.message} (${finding.check}, flow ${flow.name})"
-            val data = mapOf("language" to "zfl", "check" to finding.check, "flow" to flow.name)
+            // The subject is in the text too: a client may keep only the message of a diagnostic (a code action context drops `data`).
+            val message = "${finding.message} (${finding.check}, flow ${flow.name}${finding.subject?.let { ", subject $it" }.orEmpty()})"
+            val data = buildMap {
+                put("language", "zfl"); put("check", finding.check); put("flow", flow.name)
+                finding.subject?.let { put("subject", it) }
+            }
             if (finding.system != null) {
                 // About a ZDL element (E6): at the system's name here, with the element in the ZDL as related information.
                 if (!seen.add(Triple(finding.check, finding.line, finding.message))) return@forEach

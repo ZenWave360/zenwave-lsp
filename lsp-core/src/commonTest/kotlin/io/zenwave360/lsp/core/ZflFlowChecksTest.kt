@@ -580,6 +580,8 @@ class ZflFlowChecksTest {
 
         val e6 = diagnosticsOf(server, zfl).single { it.code == "zfl.explore.E6" && "VOIDED" in it.message }
 
+        assertEquals("state:Payment.VOIDED", e6.data["subject"])
+        assertTrue(e6.message.endsWith("(E6, flow OrderFlow, subject state:Payment.VOIDED)"), e6.message)
         assertEquals(DiagnosticSeverity.WARNING, e6.severity)
         assertEquals(lineOf(text, "Shop {"), e6.range.start.line)
         val related = e6.relatedInformation.single()
