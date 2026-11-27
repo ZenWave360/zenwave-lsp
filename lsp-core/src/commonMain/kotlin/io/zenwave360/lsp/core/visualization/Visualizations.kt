@@ -69,7 +69,12 @@ data class PreviewRepresentation(
     val group: String? = null,
     /** The end outcome of a ZFL sequence diagram, which a client groups its selector by (spec:zenwave-platform-vscode/model-preview#mp-r36). */
     val outcome: String? = null,
+    /** Problems of the diagram, for a list under it: the lifecycle warnings of a state machine (spec:dsl-kotlin/state-machines#fv-r7). */
+    val problems: List<PreviewProblem> = emptyList(),
 )
+
+/** One problem listed under a diagram: [state] is the state it is about, when it is about one. */
+data class PreviewProblem(val severity: String, val message: String, val state: String? = null)
 
 /** The ordered representations of a document and the one a client shows first. */
 data class PreviewResult(
