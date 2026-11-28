@@ -11,7 +11,7 @@ plugins {
 //   dist/node/zenwave-lsp-server.js    Node child process, speaking LSP over IPC (vscode-languageserver/node)
 //   dist/browser/zenwave-lsp-worker.js Web Worker, speaking LSP over postMessage (vscode-languageserver/browser)
 // Both entry points are verified over their real wire as part of `check`:
-//   nodeIpcTest    forks the Node entry point and talks to it over IPC (npm/test)
+//   nodeIpcTest    forks the Node entry point and talks to it over IPC, and runs the zenwave-flow command line (npm/test)
 //   jsBrowserTest  loads the worker entry point in a Web Worker in headless Chromium (src/jsTest)
 
 kotlin {
@@ -129,7 +129,7 @@ val nodeIpcTest by tasks.registering(Exec::class) {
     inputs.dir(npmProjectDir.dir("test"))
     outputs.upToDateWhen { false }
     environment("LSP_JS_PACKAGE_DIR", npmPackageDir.get().asFile.absolutePath)
-    commandLine("node", "--test", "--test-reporter=spec", "test/node-ipc.test.mjs")
+    commandLine("node", "--test", "--test-reporter=spec", "test/node-ipc.test.mjs", "test/cli.test.mjs")
 }
 
 val lspJsNpmPack by tasks.registering(Exec::class) {

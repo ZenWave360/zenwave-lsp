@@ -131,6 +131,31 @@ and the build fails if an elkjs upgrade changes it.
 
 Initialization options take the form `{ zenwave: { projectManifestUri? }, pluginCatalogue? }`.
 
+## Command line: `zenwave-flow`
+
+For agents outside the editor, the package has a `bin`, `zenwave-flow` (Node 18+, no Java). It runs the same
+flow explorer the `zenwave/flowExploration`, `zenwave/flowStateGraph` and `zenwave/flowTrace` requests run:
+it forks the server of this package and asks it. The ZDLs a ZFL `systems` block links (`@zdl("...")`) are
+resolved relative to the ZFL file and read from disk.
+
+```sh
+npx -p @zenwave360/lsp-js zenwave-flow explore place-order-flow.zfl [--flow F] [--start X] [--semantics delivery=atLeastOnce] [--checks E1,E3] [--json]
+npx -p @zenwave360/lsp-js zenwave-flow graph   place-order-flow.zfl --start X          # state graph, JSON
+npx -p @zenwave360/lsp-js zenwave-flow trace   place-order-flow.zfl --finding E3:351   # Mermaid sequence diagram
+npx -p @zenwave360/lsp-js zenwave-flow trace   place-order-flow.zfl --state <id> [--json]
+```
+
+`--finding` is `CHECK:LINE[:SUBJECT]`, the check and line of a finding in the `explore` output. `--semantics
+name=value` switches the semantics and may be repeated; `--checks` limits the checks (an empty value runs none).
+`explore` prints a summary with each finding and its trace, or the full JSON with `--json`; `graph` always
+prints JSON; `trace` prints Mermaid, or `{ mermaid, start, trace }` with `--json`.
+
+Exit codes: `0` no violation, `1` violations, `2` usage error, `3` incomplete exploration, `4` failure (unreadable
+file, errors in the document, unknown flow, switch or check, the server exiting or not answering in time). With
+`--start` the code comes from the selected start and the flow-wide findings; `graph` takes it from the exploration
+like `explore`; `trace --finding` exits `1` (`3` when its start is incomplete). A request is bounded by 120 s, or
+`ZENWAVE_FLOW_TIMEOUT_MS`.
+
 ## Building
 
 This package is built by the zenwave-lsp Gradle build (`./gradlew :lsp-js:lspJsBundle`, or

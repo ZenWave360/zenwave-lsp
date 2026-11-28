@@ -75,6 +75,20 @@ await build({
   target: 'node18',
 });
 
+// The command line of FX-R14: forks the server bundle next to it and asks it the explorer requests.
+await build({
+  entryPoints: [join(here, 'src/cli.js')],
+  bundle: true,
+  logLevel: 'warning',
+  legalComments: 'none',
+  nodePaths: [join(here, 'node_modules')],
+  outfile: join(outDir, 'dist/node/zenwave-flow.js'),
+  platform: 'node',
+  format: 'cjs',
+  target: 'node18',
+  banner: { js: `#!/usr/bin/env node\n/* @zenwave360/lsp-js ${values.version} */` },
+});
+
 // platform 'browser' makes any Node built-in reaching the worker a build error (the browser check).
 await build({
   ...common,
@@ -97,6 +111,7 @@ const packageJson = {
   repository: { type: 'git', url: 'https://github.com/ZenWave360/zenwave-lsp' },
   license: 'MIT',
   main: './dist/node/zenwave-lsp-server.js',
+  bin: { 'zenwave-flow': './dist/node/zenwave-flow.js' },
   browser: './dist/browser/zenwave-lsp-worker.js',
   exports: {
     './node': './dist/node/zenwave-lsp-server.js',
