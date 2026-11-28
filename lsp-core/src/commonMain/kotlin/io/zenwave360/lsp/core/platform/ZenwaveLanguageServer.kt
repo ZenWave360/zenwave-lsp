@@ -226,8 +226,9 @@ class ZenwaveLanguageServer(
     /**
      * Files created, changed or deleted on disk, from `workspace/didChangeWatchedFiles`. An open document is never
      * re-read, but a deletion is remembered so its references leave the index when it is closed.
+     * Returns the open documents that link a changed file, whose link diagnostics are to be published again.
      */
-    fun workspaceFilesChanged(changes: List<WatchedFileChange>) {
+    fun workspaceFilesChanged(changes: List<WatchedFileChange>): List<String> {
         for (change in changes) {
             when (change.kind) {
                 WatchedFileChangeKind.DELETED -> indexer.deletedOnDisk(change.uri)
@@ -235,6 +236,8 @@ class ZenwaveLanguageServer(
             }
             if (change.kind != WatchedFileChangeKind.CHANGED) refreshLinkedTo(change.uri)
         }
+        // FV-R2: what a file on disk says changed, so the open documents that link it are to be checked again (an open file is not re-read)
+        return changes.filter { sessionStore.get(it.uri) == null }.flatMap { openDocumentsLinking(it.uri) }.distinct()
     }
 
     /** Whether the reference index is still being built, and whether it is partial (`zenwave/indexStatus`). */
@@ -405,10 +408,10 @@ class ZenwaveLanguageServer(
 
     /**
      * The walk of a flow of an open ZFL as the JSON of FV-R8 and FV-R9 (`zenwave/flowWalk`): its variants, with their findings, and what
-     * each `end` line's members reach. [flow] is required when the document has several; the ZDLs are those of [flowExploration].
+     * each `end` line's members reach. [flow] is the first one of the document when null, the one the EventFlow views show; the ZDLs are those of [flowExploration].
      *
      * @throws DocumentRequestException when the document is not open, not ZFL, or cannot be read
-     * @throws InvalidRequestParamsException for an unknown flow, or none given when the document has several
+     * @throws InvalidRequestParamsException for an unknown flow
      */
     suspend fun flowWalk(uri: String, flow: String? = null): String {
         val inputs = zflForFlowRequest(uri)

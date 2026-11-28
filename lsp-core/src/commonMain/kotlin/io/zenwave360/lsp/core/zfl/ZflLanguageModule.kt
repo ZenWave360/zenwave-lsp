@@ -123,7 +123,7 @@ class ZflLanguageModule(
         val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) } ?: return missing
         val uri = snapshot.ref.uri
         return missing + ZflFlowChecks(uri, snapshot.text, data, zflModel, related) { flow, zdls ->
-            explorations.getOrPut(ZflExplorationCache.key(uri, snapshot.ref.version, related, flow.name, null, null)) { ZflFlowExplorer().explore(flow, zdls) }
+            explorations.getOrPut(ZflExplorationCache.key(uri, snapshot.ref.version, snapshot.text, related, flow.name, null, null)) { ZflFlowExplorer().explore(flow, zdls) }
         }.diagnostics()
     }
 
@@ -139,7 +139,7 @@ class ZflLanguageModule(
         val semanticModel = parsedArtifact as SemanticModel
         val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) }
             ?: throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "${snapshot.ref.uri} could not be analysed")
-        return ZflFlowChecks.explore(snapshot.ref.uri, semanticModel.asZflMap(), zflModel, related, flow, semantics, checks, snapshot.ref.version, explorations)
+        return ZflFlowChecks.explore(snapshot.ref.uri, semanticModel.asZflMap(), zflModel, related, flow, semantics, checks, snapshot.ref.version, snapshot.text, explorations)
     }
 
     /** The walk of a flow of an open document against the ZDLs in [related] (FV-R4, FV-R5). */
@@ -147,7 +147,7 @@ class ZflLanguageModule(
         val semanticModel = parsedArtifact as SemanticModel
         val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) }
             ?: throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "${snapshot.ref.uri} could not be analysed")
-        return ZflFlowChecks.walk(snapshot.ref.uri, semanticModel.asZflMap(), zflModel, related, flow, snapshot.ref.version, explorations)
+        return ZflFlowChecks.walk(snapshot.ref.uri, semanticModel.asZflMap(), zflModel, related, flow, snapshot.ref.version, snapshot.text, explorations)
     }
 
     override fun definitionDependencies(snapshot: DocumentSnapshot, position: Position, parsedArtifact: Any?): List<String> {

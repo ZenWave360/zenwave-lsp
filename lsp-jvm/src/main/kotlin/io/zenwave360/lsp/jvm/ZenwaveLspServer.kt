@@ -554,7 +554,7 @@ class ZenwaveLspServer(
     }
 
     override fun didChangeWatchedFiles(params: DidChangeWatchedFilesParams) {
-        server.workspaceFilesChanged(
+        val linking = server.workspaceFilesChanged(
             params.changes.map { change ->
                 WatchedFileChange(
                     change.uri,
@@ -566,6 +566,8 @@ class ZenwaveLspServer(
                 )
             },
         )
+        // FV-R2: a ZDL changed on disk is read again by the open flows that link it
+        linking.forEach { publishLinkDiagnostics(it, LINK_DEBOUNCE_MS) }
     }
 
     override fun indexStatus(): CompletableFuture<JsonElement> =

@@ -289,6 +289,7 @@ internal class ZflFlowChecks(
             semantics: Map<String, String>?,
             checks: List<String>?,
             version: Int,
+            text: String,
             cache: ZflExplorationCache,
         ): ZflExplored {
             val configured = try {
@@ -302,16 +303,16 @@ internal class ZflFlowChecks(
                 }
             }
             val flow = selectFlow(zflModel, flowName)
-            val key = ZflExplorationCache.key(uri, version, related, flow.name, semantics, checks)
+            val key = ZflExplorationCache.key(uri, version, text, related, flow.name, semantics, checks)
             return ZflExplored(flow, cache.getOrPut(key) {
                 ZflFlowExplorer(configured, enabled = checks?.toSet() ?: ZflExplorationChecks.ALL).explore(flow, winningZdls(uri, model, related))
             })
         }
 
         /**
-         * The walk of [flowName] (the only flow when null) over the winning ZDLs (spec:dsl-kotlin/state-machines#fv-r4, #fv-r5), with no
+         * The walk of [flowName] (the first flow when null, the one the EventFlow views show) over the winning ZDLs (spec:dsl-kotlin/state-machines#fv-r4, #fv-r5), with no
          * walk when the flow has no view.
-         * @throws InvalidRequestParamsException for an unknown flow, or none given when the document has several
+         * @throws InvalidRequestParamsException for an unknown flow
          */
         fun walk(
             uri: String,
@@ -320,10 +321,14 @@ internal class ZflFlowChecks(
             related: RelatedDocuments,
             flowName: String?,
             version: Int,
+            text: String,
             cache: ZflExplorationCache,
         ): ZflWalked {
-            val flow = selectFlow(zflModel, flowName)
-            val key = ZflExplorationCache.key(uri, version, related, flow.name, null, null)
+            val flow = if (flowName == null) {
+                // The flow the EventFlow views show, so that the variant ids match (EF-R25)
+                zflModel.flows.firstOrNull() ?: throw InvalidRequestParamsException("the document declares no flow")
+            } else selectFlow(zflModel, flowName)
+            val key = ZflExplorationCache.key(uri, version, text, related, flow.name, null, null)
             return ZflWalked(flow, cache.getOrPutWalk(key) { ZflLifecycleWalker().walk(flow, winningZdls(uri, model, related)) })
         }
 

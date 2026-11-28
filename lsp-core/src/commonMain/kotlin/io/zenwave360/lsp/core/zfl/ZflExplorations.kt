@@ -14,7 +14,6 @@ import io.zenwave360.lsp.core.visualization.FlowFindingRef
 import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -30,7 +29,7 @@ internal class ZflExplored(val flow: ZflFlow, val exploration: ZflExploration)
 
 /**
  * The explorations of the documents last checked, kept so that a request, or the next diagnostics, with the same inputs does not
- * explore again. The key is the document, its version, the ZDLs it was read against, the flow, the semantics and the checks.
+ * explore again. The key is the document, its version and text (a reopened document may differ at the same version), the ZDLs it was read against, the flow, the semantics and the checks.
  */
 internal class ZflExplorationCache(private val capacity: Int = 16) {
     private val lock = PlatformReadWriteLock()
@@ -61,9 +60,9 @@ internal class ZflExplorationCache(private val capacity: Int = 16) {
     private class Holder(val value: ZflFlowWalk?)
 
     companion object {
-        fun key(uri: String, version: Int, related: RelatedDocuments, flow: String, semantics: Map<String, String>?, checks: List<String>?): String =
+        fun key(uri: String, version: Int, text: String, related: RelatedDocuments, flow: String, semantics: Map<String, String>?, checks: List<String>?): String =
             listOf(
-                uri, version.toString(), flow,
+                uri, version.toString(), "${text.length}:${text.hashCode()}", flow,
                 semantics.orEmpty().entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" },
                 checks?.sorted()?.joinToString(",") ?: "*",
                 related.uris.sorted().joinToString(",") { "$it#${related.get(it)?.text?.length}:${related.get(it)?.text?.hashCode()}" },
@@ -179,9 +178,9 @@ internal object ZflWalkViews {
         put("check", finding.check.name.lowercase().replace('_', '-'))
         put("severity", finding.severity.name.lowercase())
         put("message", finding.message)
-        put("line", finding.sourceRef?.line?.let { JsonPrimitive(it) } ?: JsonNull)
-        put("member", finding.member?.let { JsonPrimitive(it) } ?: JsonNull)
-        put("command", finding.command?.let { JsonPrimitive(it) } ?: JsonNull)
+        finding.sourceRef?.line?.let { put("line", it) }
+        finding.member?.let { put("member", it) }
+        finding.command?.let { put("command", it) }
         putJsonArray("states") { finding.states.forEach { add(it) } }
     }
 }

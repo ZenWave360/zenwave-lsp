@@ -391,7 +391,7 @@ class ZenwaveJsLanguageServer(
 
     fun didChangeWatchedFiles(params: dynamic) {
         val changes = params.changes.unsafeCast<Array<dynamic>>()
-        server.workspaceFilesChanged(
+        val linking = server.workspaceFilesChanged(
             changes.map { change ->
                 WatchedFileChange(
                     change.uri as String,
@@ -403,6 +403,8 @@ class ZenwaveJsLanguageServer(
                 )
             },
         )
+        // FV-R2: a ZDL changed on disk is read again by the open flows that link it
+        linking.forEach { publishLinkDiagnostics(it, LINK_DEBOUNCE_MS) }
     }
 
     @OptIn(DelicateCoroutinesApi::class)
