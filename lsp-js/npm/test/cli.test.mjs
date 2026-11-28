@@ -13,7 +13,11 @@ const cli = join(packageDir, packageJson.bin['zenwave-flow']);
 const flow = new URL('./fixtures/arcadia/business-flows/place-order-flow.experimental.zfl', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 
 function run(...args) {
-  const done = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 120_000 });
+  return runWith({}, ...args);
+}
+
+function runWith(env, ...args) {
+  const done = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 120_000, env: { ...process.env, ...env } });
   return { status: done.status, stdout: done.stdout, stderr: done.stderr };
 }
 
@@ -51,7 +55,8 @@ describe('zenwave-flow', { timeout: 300_000 }, () => {
   test('graph prints the state graph of a start', () => {
     const start = exploration.starts[0].start;
     const done = run('graph', flow, '--start', start);
-    assert.equal(done.status, 0, done.stderr);
+    const expected = exploration.starts[0].result === 'violations' || (exploration.findings ?? []).length ? 1 : exploration.starts[0].result === 'incomplete' ? 3 : 0;
+    assert.equal(done.status, expected, done.stderr);
     const graph = JSON.parse(done.stdout);
     assert.equal(graph.start, start);
     assert.ok(graph.nodes.length > 1 && graph.edges.length > 0);
@@ -63,7 +68,7 @@ describe('zenwave-flow', { timeout: 300_000 }, () => {
     const finding = start.findings[0];
     const id = `${finding.check}:${finding.range.line}${finding.subject ? `:${finding.subject}` : ''}`;
     const done = run('trace', flow, '--finding', id);
-    assert.equal(done.status, 0, done.stderr);
+    assert.equal(done.status, start.result === 'incomplete' ? 3 : 1, done.stderr);
     assert.ok(done.stdout.startsWith('sequenceDiagram'), done.stdout);
     const json = JSON.parse(run('trace', flow, '--finding', id, '--json').stdout);
     assert.equal(json.start, start.start);
@@ -79,11 +84,38 @@ describe('zenwave-flow', { timeout: 300_000 }, () => {
     assert.ok(done.stdout.startsWith('sequenceDiagram'), done.stdout);
   });
 
+  test('--start recomputes the result and exit code from the selected start and flow-wide findings', () => {
+    for (const start of exploration.starts) {
+      const done = run('explore', flow, '--json', '--start', start.start);
+      const selected = JSON.parse(done.stdout);
+      assert.deepEqual(selected.starts.map((s) => s.start), [start.start]);
+      assert.deepEqual(selected.findings ?? [], exploration.findings ?? []);
+      const flowWide = (exploration.findings ?? []).length > 0;
+      const expected = flowWide || start.result === 'violations' || (start.findings ?? []).length ? 1 : start.result === 'incomplete' ? 3 : 0;
+      assert.equal(done.status, expected, `${start.start}: ${selected.result}`);
+    }
+  });
+
+  test('explore prints the flow-wide findings in text', () => {
+    // E6 is flow-wide: whatever top-level findings the JSON has must be in the text.
+    const json = JSON.parse(run('explore', flow, '--json').stdout);
+    const text = run('explore', flow).stdout;
+    for (const finding of json.findings ?? []) assert.ok(text.includes(finding.message), finding.message);
+  });
+
+  test('a server that does not answer in time fails with exit 4', () => {
+    const done = runWith({ ZENWAVE_FLOW_TIMEOUT_MS: '1' }, 'explore', flow);
+    assert.equal(done.status, 4);
+    assert.match(done.stderr, /timed out/);
+  });
+
   test('usage and failures use their own exit codes', () => {
     assert.equal(run().status, 2);
     assert.equal(run('explore').status, 2);
     assert.equal(run('trace', flow).status, 2);
     assert.equal(run('explore', flow, '--semantics', 'delivery').status, 2);
+    assert.equal(run('explore', flow, '--semantics', ' =x').status, 2);
+    assert.equal(run('explore', flow, '--semantics', 'delivery= ').status, 2);
     const missing = run('explore', join(packageDir, 'nope.zfl'));
     assert.equal(missing.status, 4);
     assert.match(missing.stderr, /cannot read/);

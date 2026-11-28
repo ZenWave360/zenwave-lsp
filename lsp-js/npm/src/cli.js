@@ -61,7 +61,10 @@ function semanticsOf(entries) {
   for (const entry of entries.flatMap((e) => e.split(','))) {
     const at = entry.indexOf('=');
     if (at <= 0 || at === entry.length - 1) throw new UsageError(`--semantics expects name=value, got "${entry}"`);
-    semantics[entry.slice(0, at).trim()] = entry.slice(at + 1).trim();
+    const name = entry.slice(0, at).trim();
+    const value = entry.slice(at + 1).trim();
+    if (name === '' || value === '') throw new UsageError(`--semantics expects name=value, got "${entry}"`);
+    semantics[name] = value;
   }
   return semantics;
 }
@@ -81,7 +84,27 @@ function startServer() {
   connection.onNotification(() => {});
   connection.onRequest(() => null);
   connection.listen();
-  return { child, connection, stderr: () => stderr };
+  // The server ending (or failing to start) rejects every request in flight and the ones to come.
+  const gone = new Promise((_, reject) => {
+    child.once('error', (error) => reject(new Failure(`the server failed: ${error.message}`)));
+    child.once('exit', (code, signal) => reject(new Failure(`the server exited (${signal ?? `code ${code}`}) before answering`)));
+  });
+  gone.catch(() => {});
+  return { child, connection, gone, stderr: () => stderr };
+}
+
+function timeoutMs() {
+  const value = Number(process.env.ZENWAVE_FLOW_TIMEOUT_MS ?? 120_000);
+  return Number.isFinite(value) && value > 0 ? value : 120_000;
+}
+
+// A request bounded by the time limit and by the server's exit; the one that comes first settles it.
+function bounded(server, what, promise) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Failure(`${what} timed out after ${timeoutMs()} ms`)), timeoutMs());
+  });
+  return Promise.race([promise, server.gone, timeout]).finally(() => clearTimeout(timer));
 }
 
 function describe(error, stderr) {
@@ -105,7 +128,8 @@ async function withServer(file, action) {
   const uri = pathToFileURL(path).href;
   const server = startServer();
   try {
-    await server.connection.sendRequest('initialize', {
+    const request = (method, params) => bounded(server, method, server.connection.sendRequest(method, params));
+    await request('initialize', {
       processId: process.pid,
       rootUri: pathToFileURL(dirname(path)).href,
       capabilities: {},
@@ -113,13 +137,15 @@ async function withServer(file, action) {
     });
     await server.connection.sendNotification('initialized', {});
     await server.connection.sendNotification('textDocument/didOpen', { textDocument: { uri, languageId: 'zfl', version: 1, text } });
-    return await action(server.connection, uri);
+    return await action({ sendRequest: request }, uri);
   } catch (error) {
     if (error instanceof Failure || error instanceof UsageError) throw error;
     throw new Failure(describe(error, server.stderr()));
   } finally {
     try { server.connection.dispose(); } catch { /* already closed */ }
+    const closed = new Promise((done) => (server.child.exitCode !== null || server.child.signalCode !== null ? done() : server.child.once('close', done)));
     server.child.kill();
+    await Promise.race([closed, new Promise((done) => setTimeout(done, 5_000).unref())]);
   }
 }
 
@@ -139,6 +165,14 @@ function exitFor(result) {
   return EXIT_OK;
 }
 
+// The result of an exploration restricted to the given starts: the flow-wide findings count with any start's.
+function resultOf(exploration, starts) {
+  const results = starts.map((s) => s.result);
+  if ((exploration.findings ?? []).length > 0 || starts.some((s) => (s.findings ?? []).length > 0) || results.includes('violations')) return 'violations';
+  if (results.includes('incomplete')) return 'incomplete';
+  return starts.length === 0 ? exploration.result : 'ok';
+}
+
 function writeJson(value) {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
@@ -150,19 +184,24 @@ function stepText(step) {
   return `${name}${step.line === undefined ? '' : ` (line ${step.line})`}${diff ? ` -> ${diff}` : ''}${emits}`;
 }
 
+function findingLines(finding, indent) {
+  const id = `${finding.check}:${finding.range?.line ?? '?'}${finding.subject ? `:${finding.subject}` : ''}`;
+  return [
+    `${indent}${id} ${finding.message}`,
+    ...(finding.trace ?? []).map((step, index) => `${indent}  ${index + 1}. ${stepText(step)}`),
+  ];
+}
+
 function summaryText(exploration) {
   const lines = [`flow ${exploration.flow}: ${exploration.result}`];
   const switches = Object.entries(exploration.semantics ?? {}).map(([k, v]) => `${k}=${v}`).join(' ');
   if (switches) lines.push(`semantics: ${switches}`);
   for (const note of exploration.notes ?? []) lines.push(`note: ${typeof note === 'string' ? note : JSON.stringify(note)}`);
+  for (const finding of exploration.findings ?? []) lines.push(...findingLines(finding, ''));
   for (const start of exploration.starts ?? []) {
     const s = start.summary ?? {};
     lines.push(`start ${start.start}: ${start.result ?? ''} states=${s.states ?? '?'} transitions=${s.transitions ?? '?'} atRest=${s.atRest ?? '?'} bad=${s.bad ?? '?'}`);
-    for (const finding of start.findings ?? []) {
-      const id = `${finding.check}:${finding.range?.line ?? '?'}${finding.subject ? `:${finding.subject}` : ''}`;
-      lines.push(`  ${id} ${finding.message}`);
-      (finding.trace ?? []).forEach((step, index) => lines.push(`    ${index + 1}. ${stepText(step)}`));
-    }
+    for (const finding of start.findings ?? []) lines.push(...findingLines(finding, '  '));
   }
   return `${lines.join('\n')}\n`;
 }
@@ -173,7 +212,7 @@ async function explore(file, values) {
     if (values.start !== undefined) {
       exploration.starts = (exploration.starts ?? []).filter((s) => s.start === values.start);
       if (exploration.starts.length === 0) throw new UsageError(`flow ${exploration.flow} has no start ${values.start}`);
-      if (exploration.findings) exploration.findings = exploration.starts.flatMap((s) => s.findings ?? []);
+      exploration.result = resultOf(exploration, exploration.starts);
     }
     if (values.json) writeJson(exploration); else process.stdout.write(summaryText(exploration));
     return exitFor(exploration.result);
@@ -184,7 +223,9 @@ async function graph(file, values) {
   return withServer(file, async (connection, uri) => {
     const start = values.start === undefined ? {} : { start: values.start };
     writeJson(await connection.sendRequest('zenwave/flowStateGraph', { ...baseParams(uri, values), ...start }));
-    return EXIT_OK;
+    const exploration = await connection.sendRequest('zenwave/flowExploration', baseParams(uri, values));
+    const selected = values.start === undefined ? (exploration.starts ?? []) : (exploration.starts ?? []).filter((s) => s.start === values.start);
+    return exitFor(resultOf(exploration, selected));
   });
 }
 
@@ -194,13 +235,15 @@ async function trace(file, values) {
   return withServer(file, async (connection, uri) => {
     const params = baseParams(uri, values);
     let start = values.start;
-    if (finding !== undefined && start === undefined) {
+    let incomplete = false;
+    if (finding !== undefined) {
       // flowTrace needs the start when the flow has several: the one whose exploration holds the finding.
       const exploration = await connection.sendRequest('zenwave/flowExploration', params);
-      const holder = (exploration.starts ?? []).find((s) => (s.findings ?? []).some((f) =>
+      const holder = (exploration.starts ?? []).find((s) => (start === undefined || s.start === start) && (s.findings ?? []).some((f) =>
         f.check === finding.check && f.range?.line === finding.line && (finding.subject === undefined || f.subject === finding.subject)));
       if (holder === undefined) throw new UsageError(`no finding ${values.finding} in flow ${exploration.flow}`);
       start = holder.start;
+      incomplete = holder.result === 'incomplete';
     }
     const result = await connection.sendRequest('zenwave/flowTrace', {
       ...params,
@@ -208,7 +251,9 @@ async function trace(file, values) {
       ...(finding === undefined ? { stateId: values.state } : { finding }),
     });
     if (values.json) writeJson(result); else process.stdout.write(`${result.mermaid.replace(/\n$/, '')}\n`);
-    return EXIT_OK;
+    // A finding is a violation (3 when its start is incomplete); a state trace is an explanation and exits 0.
+    if (finding === undefined) return EXIT_OK;
+    return incomplete ? EXIT_INCOMPLETE : EXIT_VIOLATIONS;
   });
 }
 

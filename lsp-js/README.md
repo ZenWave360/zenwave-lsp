@@ -150,7 +150,10 @@ name=value` switches the semantics and may be repeated; `--checks` limits the ch
 prints JSON; `trace` prints Mermaid, or `{ mermaid, start, trace }` with `--json`.
 
 Exit codes: `0` no violation, `1` violations, `2` usage error, `3` incomplete exploration, `4` failure (unreadable
-file, errors in the document, unknown flow, switch or check).
+file, errors in the document, unknown flow, switch or check, the server exiting or not answering in time). With
+`--start` the code comes from the selected start and the flow-wide findings; `graph` takes it from the exploration
+like `explore`; `trace --finding` exits `1` (`3` when its start is incomplete). A request is bounded by 120 s, or
+`ZENWAVE_FLOW_TIMEOUT_MS`.
 
 ## Building
 
