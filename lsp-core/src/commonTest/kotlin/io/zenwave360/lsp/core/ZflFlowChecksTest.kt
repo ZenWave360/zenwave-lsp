@@ -686,4 +686,103 @@ class ZflFlowChecksTest {
         assertEquals(key(checks = listOf("E1", "E2")), key(checks = listOf("E2", "E1")))
         assertTrue(key(semantics = mapOf("a" to "1")) != key() && key(checks = emptyList()) != key())
     }
+
+    // ---- zenwave/flowWalk
+
+    private val wrongEnd = "completed: PaymentCaptured { Order: CONFIRMED, Payment: AUTHORIZED }\ncancelled: OrderCancelled { Order: CANCELLED, Payment: DECLINED }"
+
+    @Test
+    fun theWalkOfAFlowHasItsVariantsAndWhatEachEndLineReaches() = runTest {
+        val text = flow(happy, wrongEnd)
+        val zdl = writeTestFile("flowchecks/walk/shop.zdl", shopZdl)
+        val zfl = writeTestFile("flowchecks/walk/order.zfl", text)
+        val server = server().opened(zfl, text) // the ZDL is not open: the server reads it
+
+        val walk = json(server.flowWalk(zfl))
+
+        assertEquals("OrderFlow", walk["flow"]!!.jsonPrimitive.content)
+        val variants = walk["variants"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(2, variants.size)
+        val failing = variants.single { it["failing"]!!.jsonPrimitive.content == "true" }
+        assertEquals("false", failing["boundReached"]!!.jsonPrimitive.content)
+        val finding = failing["findings"]!!.jsonArray.map { it.jsonObject }.single { it["check"]!!.jsonPrimitive.content == "end-state-not-expected" }
+        assertEquals("Payment", finding["member"]!!.jsonPrimitive.content)
+        assertEquals(lineOf(text, "completed: PaymentCaptured") + 1, finding["line"]!!.jsonPrimitive.content.toInt())
+        assertEquals("false", variants.single { it !== failing }["failing"]!!.jsonPrimitive.content)
+
+        val completed = walk["endLines"]!!.jsonArray.map { it.jsonObject }.single { it["outcome"]!!.jsonPrimitive.content == "completed" }
+        assertEquals(lineOf(text, "completed: PaymentCaptured") + 1, completed["line"]!!.jsonPrimitive.content.toInt())
+        val members = completed["members"]!!.jsonArray.map { it.jsonObject }.associateBy { it["member"]!!.jsonPrimitive.content }
+        assertEquals(setOf("Order", "Payment"), members.keys)
+        val payment = members.getValue("Payment")
+        assertEquals(listOf("AUTHORIZED"), payment["expected"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(listOf("CAPTURED"), payment["atRest"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("false", payment["reachesExpected"]!!.jsonPrimitive.content)
+        assertEquals(listOf(failing["variantId"]!!.jsonPrimitive.content), payment["failingVariants"]!!.jsonArray.map { it.jsonPrimitive.content })
+        val order = members.getValue("Order")
+        assertEquals("true", order["reachesExpected"]!!.jsonPrimitive.content)
+        assertEquals(emptyList(), order["failingVariants"]!!.jsonArray.toList())
+        assertNotNull(zdl)
+    }
+
+    @Test
+    fun theVariantIdsOfTheWalkAreThoseOfTheEventFlowVariants() = runTest {
+        val text = flow(happy, wrongEnd)
+        writeTestFile("flowchecks/walkids/shop.zdl", shopZdl)
+        val zfl = writeTestFile("flowchecks/walkids/order.zfl", text)
+        val server = server().opened(zfl, text)
+
+        val walkIds = json(server.flowWalk(zfl))["variants"]!!.jsonArray.map { it.jsonObject["variantId"]!!.jsonPrimitive.content }
+        val viewIds = server.eventFlowViews(zfl).variants.map { it.id }
+
+        assertEquals(viewIds.sorted(), walkIds.sorted())
+        val titles = json(server.flowWalk(zfl))["variants"]!!.jsonArray.associate { it.jsonObject["variantId"]!!.jsonPrimitive.content to it.jsonObject["title"]!!.jsonPrimitive.content }
+        assertEquals(server.eventFlowViews(zfl).variants.associate { it.id to it.title }, titles)
+    }
+
+    @Test
+    fun aFlowThatIsRightHasNoFailingVariantAndEndLinesThatReachWhatTheyExpect() = runTest {
+        val text = flow(happy, happyEnd)
+        writeTestFile("flowchecks/walkright/shop.zdl", shopZdl)
+        val zfl = writeTestFile("flowchecks/walkright/order.zfl", text)
+        val server = server().opened(zfl, text)
+
+        val walk = json(server.flowWalk(zfl))
+
+        assertEquals(emptyList(), walk["variants"]!!.jsonArray.filter { it.jsonObject["failing"]!!.jsonPrimitive.content == "true" })
+        val members = walk["endLines"]!!.jsonArray.flatMap { it.jsonObject["members"]!!.jsonArray }.map { it.jsonObject }
+        assertTrue(members.isNotEmpty() && members.all { it["reachesExpected"]!!.jsonPrimitive.content == "true" })
+    }
+
+    @Test
+    fun theWalkAnswersFromTheLastCheckAndFollowsTheDocumentVersion() = runTest {
+        val text = flow(happy, wrongEnd)
+        writeTestFile("flowchecks/walkcache/shop.zdl", shopZdl)
+        val zfl = writeTestFile("flowchecks/walkcache/order.zfl", text)
+        val server = server().opened(zfl, text)
+
+        assertEquals(server.flowWalk(zfl), server.flowWalk(zfl))
+        server.opened(zfl, flow(happy, happyEnd), version = 2)
+        val fixed = json(server.flowWalk(zfl))
+
+        assertEquals(emptyList(), fixed["variants"]!!.jsonArray.filter { it.jsonObject["failing"]!!.jsonPrimitive.content == "true" })
+    }
+
+    @Test
+    fun theWalkRejectsWhatTheExplorationRejects() = runTest {
+        val text = flow(happy, happyEnd)
+        val zdl = writeTestFile("flowchecks/walkerrors/shop.zdl", shopZdl)
+        val zfl = writeTestFile("flowchecks/walkerrors/order.zfl", text)
+        val two = text + "\n\n" + text.substringAfter("flow OrderFlow").let { "flow SecondFlow$it" }
+        val twoZfl = writeTestFile("flowchecks/walkerrors/two.zfl", two)
+        val server = server().opened(zfl, text).opened(twoZfl, two)
+
+        val unknown = assertFailsWith<InvalidRequestParamsException> { server.flowWalk(zfl, flow = "OtherFlow") }
+        assertEquals(assertFailsWith<InvalidRequestParamsException> { server.flowExploration(zfl, flow = "OtherFlow") }.message, unknown.message)
+        val ambiguous = assertFailsWith<InvalidRequestParamsException> { server.flowWalk(twoZfl) }
+        assertEquals(assertFailsWith<InvalidRequestParamsException> { server.flowExploration(twoZfl) }.message, ambiguous.message)
+        assertEquals("SecondFlow", json(server.flowWalk(twoZfl, flow = "SecondFlow"))["flow"]!!.jsonPrimitive.content)
+        assertEquals(DocumentFailureKind.DOCUMENT_NOT_FOUND, assertFailsWith<DocumentRequestException> { server.flowWalk("file:///nope.zfl") }.kind)
+        assertEquals(DocumentFailureKind.UNSUPPORTED_DOCUMENT, assertFailsWith<DocumentRequestException> { server.opened(zdl, shopZdl).flowWalk(zdl) }.kind)
+    }
 }

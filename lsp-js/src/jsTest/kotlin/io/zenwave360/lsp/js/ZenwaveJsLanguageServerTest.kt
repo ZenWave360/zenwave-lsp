@@ -294,7 +294,7 @@ class ZenwaveJsLanguageServerTest {
             listOf(
                 "zenwave/hierarchy", "zenwave/forwardReferences", "zenwave/reverseReferences", "zenwave/organizeZflServices",
                 "zenwave/eventFlowViews", "zenwave/preview", "zenwave/symbolAt", "zenwave/statResource", "zenwave/readResource",
-                "zenwave/indexStatus", "zenwave/flowExploration", "zenwave/flowStateGraph", "zenwave/flowTrace",
+                "zenwave/indexStatus", "zenwave/flowExploration", "zenwave/flowStateGraph", "zenwave/flowTrace", "zenwave/flowWalk",
             ),
             advertised,
         )
@@ -1165,6 +1165,59 @@ flow CheckoutFlow {
                     "-32602 flow must be a string",
                     "-32602 textDocument.uri is required",
                     "-32803 file:///workspace/nope.zfl is not open",
+                ),
+                created,
+            )
+        }
+    }
+
+    @Test
+    fun flowWalkAnswersTheVariantsAndEndLinesOfAFlowAndValidatesItsParams(): Promise<Unit> {
+        val created = mutableListOf<String>()
+        val recording = RecordingConnection()
+        ZenwaveJsLanguageServer(defaultCoreLanguageServer(), recording.connection, "1.2.3-test") { code, message, _ ->
+            created += "$code $message"
+            jsonObject("responseError" to code)
+        }.listen()
+        val text = shopFlow.replace("Payment: CAPTURED", "Payment: AUTHORIZED")
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopZdlUri, "zdl", 1, shopZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem(shopFlowUri, "zfl", 1, text))
+        fun call(method: String, extra: dynamic): Promise<dynamic> {
+            val params = jsonObject("textDocument" to jsonObject("uri" to shopFlowUri))
+            js("Object.assign")(params, extra)
+            return recording.call(method, params) as Promise<dynamic>
+        }
+        var walk: dynamic = null
+
+        return call("zenwave/flowWalk", js("({})")).then { result: dynamic ->
+            walk = result
+            assertEquals("OrderFlow", result.flow)
+            val variants = (result.variants as Array<dynamic>).toList()
+            val failing = variants.single { it.failing == true }
+            assertEquals(false, failing.boundReached)
+            assertEquals("end-state-not-expected", failing.findings[0].check)
+            val endLine = (result.endLines as Array<dynamic>).single()
+            assertEquals(text.lines().indexOfFirst { "completed: PaymentCaptured" in it } + 1, endLine.line)
+            assertEquals("completed", endLine.outcome)
+            val payment = (endLine.members as Array<dynamic>).first { it.member == "Payment" }
+            assertEquals(false, payment.reachesExpected)
+            assertEquals(listOf(failing.variantId as String), (payment.failingVariants as Array<String>).toList())
+            assertEquals(listOf("CAPTURED"), (payment.atRest as Array<String>).toList())
+            call("zenwave/eventFlowViews", js("({})"))
+        }.then { views: dynamic ->
+            val ids = (views.variants as Array<dynamic>).map { it.id as String }.sorted()
+            assertEquals(ids, (walk.variants as Array<dynamic>).map { it.variantId as String }.sorted())
+            rejection(call("zenwave/flowWalk", js("({flow: 'Other'})")))
+        }.then { _: dynamic ->
+            rejection(call("zenwave/flowWalk", js("({flow: 7})")))
+        }.then { _: dynamic ->
+            rejection(recording.call("zenwave/flowWalk", jsonObject()) as Promise<dynamic>)
+        }.then { _: dynamic ->
+            assertEquals(
+                listOf(
+                    "-32602 unknown flow 'Other', the document has OrderFlow",
+                    "-32602 flow must be a string",
+                    "-32602 textDocument.uri is required",
                 ),
                 created,
             )

@@ -25,6 +25,7 @@ object ZenwaveCustomRequests {
     const val FLOW_EXPLORATION = "zenwave/flowExploration"
     const val FLOW_STATE_GRAPH = "zenwave/flowStateGraph"
     const val FLOW_TRACE = "zenwave/flowTrace"
+    const val FLOW_WALK = "zenwave/flowWalk"
 
     val ALL: List<String> = listOf(
         HIERARCHY,
@@ -40,6 +41,7 @@ object ZenwaveCustomRequests {
         FLOW_EXPLORATION,
         FLOW_STATE_GRAPH,
         FLOW_TRACE,
+        FLOW_WALK,
     )
 }
 

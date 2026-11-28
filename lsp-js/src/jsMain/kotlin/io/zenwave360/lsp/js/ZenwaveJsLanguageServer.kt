@@ -237,6 +237,13 @@ class ZenwaveJsLanguageServer(
                 JSON.parse<dynamic>(server.flowTrace(uri, flow, start, finding, stateId, semantics, checks))
             }
         }
+        registerCustomRequest(ZenwaveCustomRequests.FLOW_WALK) { params ->
+            answer {
+                val uri = textDocumentUri(params)
+                val flow = optionalString(params.flow, "flow")
+                JSON.parse<dynamic>(server.flowWalk(uri, flow))
+            }
+        }
     }
 
     private fun resourceUri(params: dynamic): String =

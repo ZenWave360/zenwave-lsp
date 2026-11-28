@@ -738,6 +738,43 @@ class ZenwaveLspWireTest {
     }
 
     @Test
+    fun flowWalkAnswersTheVariantsAndEndLinesOfAFlowAndValidatesItsParams() {
+        val (_, _, zflUri) = shopOnDisk("flow-walk")
+        val text = SHOP_FLOW.replace("Payment: CAPTURED", "Payment: AUTHORIZED")
+        initialize()
+        open(zflUri, "zfl", text)
+        val uri = """"textDocument":{"uri":"$zflUri"}"""
+
+        val walk = request("zenwave/flowWalk", """{$uri}""").asJsonObject
+        assertEquals("OrderFlow", walk["flow"].asString)
+        val variants = walk["variants"].asJsonArray.map { it.asJsonObject }
+        val failing = variants.single { it["failing"].asBoolean }
+        assertFalse(failing["boundReached"].asBoolean)
+        assertEquals("end-state-not-expected", failing["findings"].asJsonArray[0].asJsonObject["check"].asString)
+        val ids = request("zenwave/eventFlowViews", """{$uri}""").asJsonObject["variants"].asJsonArray.map { it.asJsonObject["id"].asString }
+        assertEquals(ids.sorted(), variants.map { it["variantId"].asString }.sorted())
+        val endLine = walk["endLines"].asJsonArray.single().asJsonObject
+        assertEquals(text.lines().indexOfFirst { "completed: PaymentCaptured" in it } + 1, endLine["line"].asInt)
+        assertEquals("completed", endLine["outcome"].asString)
+        val payment = endLine["members"].asJsonArray.map { it.asJsonObject }.single { it["member"].asString == "Payment" }
+        assertFalse(payment["reachesExpected"].asBoolean)
+        assertEquals(listOf(failing["variantId"].asString), payment["failingVariants"].asJsonArray.map { it.asString })
+        assertEquals(listOf("CAPTURED"), payment["atRest"].asJsonArray.map { it.asString })
+
+        fun invalid(params: String, message: String) {
+            val error = errorOf("zenwave/flowWalk", params)
+            assertEquals(-32602, error["code"].asInt, params)
+            assertEquals(message, error["message"].asString, params)
+        }
+        invalid("""{$uri,"flow":"Other"}""", "unknown flow 'Other', the document has OrderFlow")
+        invalid("""{$uri,"flow":7}""", "flow must be a string")
+        invalid("""{}""", "textDocument.uri is required")
+        val (code, data) = requestError("zenwave/flowWalk", """{"textDocument":{"uri":"file:///workspace/nope.zfl"}}""")
+        assertEquals(-32803, code)
+        assertEquals("documentNotFound", data!!.asJsonObject["kind"].asString)
+    }
+
+    @Test
     fun definitionToAnApiDocumentWithNoRangeReachesTheClientAtTheStartOfTheFile() {
         initialize()
         val uri = "file:///workspace/models/orders.zdl"

@@ -6,6 +6,8 @@ import io.zenwave360.language.zfl.explore.ZflExplorationFinding
 import io.zenwave360.language.zfl.explore.ZflStartExploration
 import io.zenwave360.language.zfl.explore.ZflTraceStep
 import io.zenwave360.language.zfl.semantic.ZflFlow
+import io.zenwave360.language.zfl.walk.ZflFlowWalk
+import io.zenwave360.language.zfl.walk.ZflWalkFinding
 import io.zenwave360.lsp.core.contracts.RelatedDocuments
 import io.zenwave360.lsp.core.platform.PlatformReadWriteLock
 import io.zenwave360.lsp.core.visualization.FlowFindingRef
@@ -20,6 +22,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 
+/** A flow and its walk over the lifecycles of its view; the walk is null when the flow has no view. */
+internal class ZflWalked(val flow: ZflFlow, val walk: ZflFlowWalk?)
+
 /** A flow and what the explorer found for it. */
 internal class ZflExplored(val flow: ZflFlow, val exploration: ZflExploration)
 
@@ -30,6 +35,7 @@ internal class ZflExplored(val flow: ZflFlow, val exploration: ZflExploration)
 internal class ZflExplorationCache(private val capacity: Int = 16) {
     private val lock = PlatformReadWriteLock()
     private val entries = linkedMapOf<String, ZflExploration>()
+    private val walks = linkedMapOf<String, ZflFlowWalk?>()
 
     fun getOrPut(key: String, compute: () -> ZflExploration): ZflExploration {
         lock.write { entries.remove(key)?.also { entries[key] = it } }?.let { return it }
@@ -40,6 +46,19 @@ internal class ZflExplorationCache(private val capacity: Int = 16) {
         }
         return computed
     }
+
+    /** The walk of a flow, kept as the explorations are (null: the flow has no view). Same key as [getOrPut]. */
+    fun getOrPutWalk(key: String, compute: () -> ZflFlowWalk?): ZflFlowWalk? {
+        lock.write { if (walks.containsKey(key)) Holder(walks.remove(key).also { walks[key] = it }) else null }?.let { return it.value }
+        val computed = compute()
+        lock.write {
+            walks[key] = computed
+            while (walks.size > capacity) walks.remove(walks.keys.first())
+        }
+        return computed
+    }
+
+    private class Holder(val value: ZflFlowWalk?)
 
     companion object {
         fun key(uri: String, version: Int, related: RelatedDocuments, flow: String, semantics: Map<String, String>?, checks: List<String>?): String =
@@ -107,5 +126,62 @@ internal object ZflExplorationViews {
         if (step.assumed.isNotEmpty()) putJsonArray("assumed") { step.assumed.forEach { add(it) } }
         putJsonArray("flowNodes") { step.flowNodes.forEach { add(it) } }
         putJsonArray("flowEdges") { step.flowEdges.forEach { add(it) } }
+    }
+}
+
+/**
+ * `zenwave/flowWalk`: the walk of a flow as JSON (spec:dsl-kotlin/state-machines#fv-r8, #fv-r9). `variantId` is that of the EventFlow
+ * variant tree (EF-R25), `line` is 1-based. A flow without a view has no variants and no end lines.
+ */
+internal object ZflWalkViews {
+
+    fun toJson(walked: ZflWalked): String = Json.encodeToString(JsonObject.serializer(), build(walked))
+
+    fun build(walked: ZflWalked): JsonObject {
+        val walk = walked.walk
+        return buildJsonObject {
+            put("flow", walked.flow.name)
+            putJsonArray("variants") {
+                walk?.variants.orEmpty().forEach { variant ->
+                    add(buildJsonObject {
+                        put("variantId", variant.variantId)
+                        put("title", variant.title)
+                        put("failing", variant.failing)
+                        putJsonArray("findings") { variant.findings.forEach { add(finding(it)) } }
+                        put("boundReached", variant.boundReached)
+                    })
+                }
+            }
+            putJsonArray("endLines") {
+                walk?.endLines.orEmpty().forEach { line ->
+                    add(buildJsonObject {
+                        put("line", line.sourceRef.line)
+                        put("outcome", line.outcome)
+                        putJsonArray("members") {
+                            line.members.forEach { member ->
+                                add(buildJsonObject {
+                                    put("member", member.member)
+                                    putJsonArray("expected") { member.expected.forEach { add(it) } }
+                                    putJsonArray("atRest") { member.reached.forEach { add(it) } }
+                                    // derived: the walk gives the variants that end in an unexpected state, not a flag
+                                    put("reachesExpected", member.failingVariants.isEmpty())
+                                    putJsonArray("failingVariants") { member.failingVariants.forEach { add(it) } }
+                                })
+                            }
+                        }
+                    })
+                }
+            }
+        }
+    }
+
+    private fun finding(finding: ZflWalkFinding): JsonObject = buildJsonObject {
+        put("check", finding.check.name.lowercase().replace('_', '-'))
+        put("severity", finding.severity.name.lowercase())
+        put("message", finding.message)
+        put("line", finding.sourceRef?.line?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("member", finding.member?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("command", finding.command?.let { JsonPrimitive(it) } ?: JsonNull)
+        putJsonArray("states") { finding.states.forEach { add(it) } }
     }
 }

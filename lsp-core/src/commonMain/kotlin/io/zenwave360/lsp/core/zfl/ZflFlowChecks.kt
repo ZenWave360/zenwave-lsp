@@ -18,6 +18,7 @@ import io.zenwave360.language.zfl.semantic.ZflFlow
 import io.zenwave360.language.zfl.semantic.ZflSemanticAnalyzer
 import io.zenwave360.language.zfl.semantic.ZflSemanticDiagnostic
 import io.zenwave360.language.zfl.semantic.ZflSemanticModel
+import io.zenwave360.language.zfl.walk.ZflLifecycleWalker
 import io.zenwave360.language.zfl.walk.zflWalkDiagnostics
 import io.zenwave360.lsp.core.contracts.Diagnostic
 import io.zenwave360.lsp.core.contracts.DiagnosticSeverity
@@ -300,18 +301,41 @@ internal class ZflFlowChecks(
                     throw InvalidRequestParamsException("unknown check '$it', the checks are ${ZflExplorationChecks.ALL.sorted().joinToString(", ")}")
                 }
             }
+            val flow = selectFlow(zflModel, flowName)
+            val key = ZflExplorationCache.key(uri, version, related, flow.name, semantics, checks)
+            return ZflExplored(flow, cache.getOrPut(key) {
+                ZflFlowExplorer(configured, enabled = checks?.toSet() ?: ZflExplorationChecks.ALL).explore(flow, winningZdls(uri, model, related))
+            })
+        }
+
+        /**
+         * The walk of [flowName] (the only flow when null) over the winning ZDLs (spec:dsl-kotlin/state-machines#fv-r4, #fv-r5), with no
+         * walk when the flow has no view.
+         * @throws InvalidRequestParamsException for an unknown flow, or none given when the document has several
+         */
+        fun walk(
+            uri: String,
+            model: Map<String, Any?>,
+            zflModel: ZflSemanticModel,
+            related: RelatedDocuments,
+            flowName: String?,
+            version: Int,
+            cache: ZflExplorationCache,
+        ): ZflWalked {
+            val flow = selectFlow(zflModel, flowName)
+            val key = ZflExplorationCache.key(uri, version, related, flow.name, null, null)
+            return ZflWalked(flow, cache.getOrPutWalk(key) { ZflLifecycleWalker().walk(flow, winningZdls(uri, model, related)) })
+        }
+
+        private fun selectFlow(zflModel: ZflSemanticModel, flowName: String?): ZflFlow {
             val names = zflModel.flows.map { it.name }
-            val flow = when {
+            return when {
                 flowName != null -> zflModel.flows.firstOrNull { it.name == flowName }
                     ?: throw InvalidRequestParamsException("unknown flow '$flowName', the document has ${names.joinToString(", ").ifEmpty { "none" }}")
                 names.size == 1 -> zflModel.flows.single()
                 names.isEmpty() -> throw InvalidRequestParamsException("the document declares no flow")
                 else -> throw InvalidRequestParamsException("flow is required, the document has ${names.joinToString(", ")}")
             }
-            val key = ZflExplorationCache.key(uri, version, related, flow.name, semantics, checks)
-            return ZflExplored(flow, cache.getOrPut(key) {
-                ZflFlowExplorer(configured, enabled = checks?.toSet() ?: ZflExplorationChecks.ALL).explore(flow, winningZdls(uri, model, related))
-            })
         }
 
         private inline fun <T> guarded(block: () -> T): T? =

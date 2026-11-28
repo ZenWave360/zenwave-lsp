@@ -142,6 +142,14 @@ class ZflLanguageModule(
         return ZflFlowChecks.explore(snapshot.ref.uri, semanticModel.asZflMap(), zflModel, related, flow, semantics, checks, snapshot.ref.version, explorations)
     }
 
+    /** The walk of a flow of an open document against the ZDLs in [related] (FV-R4, FV-R5). */
+    internal fun walk(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments, flow: String?): ZflWalked {
+        val semanticModel = parsedArtifact as SemanticModel
+        val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) }
+            ?: throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "${snapshot.ref.uri} could not be analysed")
+        return ZflFlowChecks.walk(snapshot.ref.uri, semanticModel.asZflMap(), zflModel, related, flow, snapshot.ref.version, explorations)
+    }
+
     override fun definitionDependencies(snapshot: DocumentSnapshot, position: Position, parsedArtifact: Any?): List<String> {
         if (ZflRules(snapshot.ref.uri, snapshot.text).isRuleSite(position)) return emptyList()
         return ZflNavigation(snapshot.ref.uri, snapshot.text, (parsedArtifact as SemanticModel).asZflMap()).dependencies(position)
