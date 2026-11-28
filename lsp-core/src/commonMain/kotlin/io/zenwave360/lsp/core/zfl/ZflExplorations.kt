@@ -4,6 +4,7 @@ import io.zenwave360.language.eventflow.view.ZflTraceToMermaidTransformer
 import io.zenwave360.language.zfl.explore.ZflExploration
 import io.zenwave360.language.zfl.explore.ZflExplorationFinding
 import io.zenwave360.language.zfl.explore.ZflStartExploration
+import io.zenwave360.language.zfl.explore.ZflStepKind
 import io.zenwave360.language.zfl.explore.ZflTraceStep
 import io.zenwave360.language.zfl.semantic.ZflFlow
 import io.zenwave360.language.zfl.walk.ZflFlowWalk
@@ -117,7 +118,7 @@ internal object ZflExplorationViews {
         val step = trace.step
         put("state", trace.state)
         put("kind", step.kind.label)
-        if (step.kind.label == "timer") (step.timer ?: step.command)?.let { put("timer", it) } else step.command?.let { put("command", it) }
+        if (step.kind == ZflStepKind.TIMER) (step.timer ?: step.command)?.let { put("timer", it) } else step.command?.let { put("command", it) }
         step.trigger?.let { put("trigger", it) }
         step.line?.let { put("line", it) }
         putJsonArray("emits") { step.emits.forEach { add(it) } }

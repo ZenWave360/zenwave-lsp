@@ -229,7 +229,11 @@ internal class ZflFlowChecks(
 
     private fun traceInformation(trace: ZflTraceStep, fallback: Range): RelatedInformation {
         val step = trace.step
-        val what = if (step.kind == ZflStepKind.TIMER) "timer ${step.timer ?: step.command}" else step.command ?: step.trigger ?: step.kind.label
+        val what = when (step.kind) {
+            ZflStepKind.TIMER -> "timer ${step.timer ?: step.command}"
+            ZflStepKind.CONTINUATION -> "continuation of ${step.command ?: step.trigger ?: "-"}"
+            else -> step.command ?: step.trigger ?: step.kind.label
+        }
         val change = step.diff.entries.joinToString(", ") { "${it.key} ${it.value}" }.ifEmpty { "no state change" }
         return RelatedInformation(
             uri = uri,
