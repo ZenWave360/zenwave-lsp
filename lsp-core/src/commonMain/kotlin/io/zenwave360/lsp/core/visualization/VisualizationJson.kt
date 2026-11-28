@@ -91,6 +91,22 @@ object VisualizationJson {
                                 put("content", representation.content)
                                 representation.group?.let { put("group", it) }
                                 representation.outcome?.let { put("outcome", it) }
+                                if (representation.problems.isNotEmpty()) {
+                                    put(
+                                        "problems",
+                                        buildJsonArray {
+                                            representation.problems.forEach { problem ->
+                                                add(
+                                                    buildJsonObject {
+                                                        put("severity", problem.severity)
+                                                        put("message", problem.message)
+                                                        problem.state?.let { put("state", it) }
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    )
+                                }
                             }
                         )
                     }

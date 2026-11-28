@@ -29,6 +29,7 @@ const EXPECTED_CUSTOM_REQUESTS = [
   'zenwave/flowExploration',
   'zenwave/flowStateGraph',
   'zenwave/flowTrace',
+  'zenwave/flowWalk',
 ];
 
 const checkoutUri = 'file:///workspace/checkout.zfl';
@@ -595,6 +596,11 @@ describe('Node IPC entry point', { timeout: 120_000 }, () => {
     assert.equal(trace.trace.length, finding.trace.length);
     assert.equal((await requestFailure(server, 'zenwave/flowTrace', { textDocument: { uri: zflUri } })).code, INVALID_PARAMS);
     assert.equal((await requestFailure(server, 'zenwave/flowStateGraph', { textDocument: { uri: zflUri }, start: 'Nope' })).code, INVALID_PARAMS);
+
+    const walk = await server.connection.sendRequest('zenwave/flowWalk', { textDocument: { uri: zflUri } });
+    assert.equal(walk.flow, 'OrderFlow');
+    assert.ok(walk.variants.length > 0 && walk.variants.every((v) => typeof v.variantId === 'string' && typeof v.failing === 'boolean'));
+    assert.equal((await requestFailure(server, 'zenwave/flowWalk', { textDocument: { uri: zflUri }, flow: 'Other' })).code, INVALID_PARAMS);
   });
 
   test('an unregistered request is answered with MethodNotFound', async () => {

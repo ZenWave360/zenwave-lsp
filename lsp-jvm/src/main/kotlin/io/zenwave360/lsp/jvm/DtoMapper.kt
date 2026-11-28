@@ -212,6 +212,12 @@ data class FlowTraceRequest(
     val checks: com.google.gson.JsonElement? = null,
 )
 
+/** Params of `zenwave/flowWalk`. Nullable: Gson leaves absent properties null. */
+data class FlowWalkRequest(
+    val textDocument: org.eclipse.lsp4j.TextDocumentIdentifier?,
+    val flow: com.google.gson.JsonElement? = null,
+)
+
 /** Params of `zenwave/preview`; `mode` is docs (default) or diagrams for ZDL. */
 data class PreviewRequest(
     val textDocument: org.eclipse.lsp4j.TextDocumentIdentifier?,

@@ -137,6 +137,14 @@ interface ZenwaveCustomRequests {
     @JsonRequest("zenwave/flowTrace")
     fun flowTrace(request: FlowTraceRequest): CompletableFuture<JsonElement>
 
+    /**
+     * The walk of a flow over the lifecycles of its view (FV-R4, FV-R5) for the variant tree and the `end` line hints (FV-R8, FV-R9):
+     * `{flow, variants: [{variantId, title, failing, findings, boundReached}], endLines: [{line, outcome, members}]}`. Params
+     * `{textDocument, flow?}`; `flow` is required when the document has several. Errors as `zenwave/flowExploration`.
+     */
+    @JsonRequest("zenwave/flowWalk")
+    fun flowWalk(request: FlowWalkRequest): CompletableFuture<JsonElement>
+
     /** `{representations: [{id, title, format, content}], defaultRepresentationId}`, or a -32803 error. */
     @JsonRequest("zenwave/preview")
     fun preview(request: PreviewRequest): CompletableFuture<JsonElement>
@@ -495,6 +503,13 @@ class ZenwaveLspServer(
             JsonParser.parseString(runBlocking { server.flowTrace(uri, flow, start, finding, stateId, semantics, checks) })
         }
 
+    override fun flowWalk(request: FlowWalkRequest): CompletableFuture<JsonElement> =
+        answer {
+            val uri = requireTextDocumentUri(request.textDocument)
+            val flow = flowNameOrNull(request.flow)
+            JsonParser.parseString(runBlocking { server.flowWalk(uri, flow) })
+        }
+
     override fun preview(request: PreviewRequest): CompletableFuture<JsonElement> =
         answer {
             val uri = requireTextDocumentUri(request.textDocument)
@@ -539,7 +554,7 @@ class ZenwaveLspServer(
     }
 
     override fun didChangeWatchedFiles(params: DidChangeWatchedFilesParams) {
-        server.workspaceFilesChanged(
+        val linking = server.workspaceFilesChanged(
             params.changes.map { change ->
                 WatchedFileChange(
                     change.uri,
@@ -551,6 +566,8 @@ class ZenwaveLspServer(
                 )
             },
         )
+        // FV-R2: a ZDL changed on disk is read again by the open flows that link it
+        linking.forEach { publishLinkDiagnostics(it, LINK_DEBOUNCE_MS) }
     }
 
     override fun indexStatus(): CompletableFuture<JsonElement> =

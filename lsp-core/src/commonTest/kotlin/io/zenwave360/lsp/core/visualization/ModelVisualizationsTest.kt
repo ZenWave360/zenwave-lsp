@@ -105,6 +105,37 @@ internal val DIAGRAMS_ZDL = """
     }
 """.trimIndent()
 
+internal val LIFECYCLE_ZDL = """
+    @aggregate
+    @lifecycle(field: status, initial: OPEN)
+    entity Ticket {
+        status TicketStatus
+    }
+
+    enum TicketStatus {
+        OPEN, CLOSED, CANCELLED
+    }
+
+    input OpenInput {
+        name String
+    }
+
+    event TicketOpened {
+        id String
+    }
+
+    event TicketClosed {
+        id String
+    }
+
+    service Tickets for (Ticket) {
+        @transition(to: OPEN)
+        open(OpenInput) Ticket withEvents TicketOpened
+        @transition(from: OPEN, to: CLOSED)
+        close(id) Ticket withEvents TicketClosed
+    }
+""".trimIndent()
+
 /** A ZDL syntax error (a stray token) that dsl-kotlin's parser survives. */
 internal val BROKEN_ZDL = "entity Customer {\n    name String required\n    ) ) )\n}\n"
 
@@ -591,6 +622,29 @@ class ModelVisualizationsTest {
     }
 
     @Test
+    fun stateMachineDiagramIsStyledAndListsItsProblems() {
+        val server = server(Triple(ORDERS_ZDL_URI, "zdl", LIFECYCLE_ZDL))
+
+        val preview = server.preview(ORDERS_ZDL_URI, mode = "diagrams")
+
+        val machine = preview.representations.single { it.id == "state-machine:Ticket" }
+        assertEquals("State Machines", machine.group)
+        assertTrue(machine.content.contains("    class CANCELLED unreachable\n"), machine.content)
+        assertTrue(machine.content.contains("    OPEN --> CLOSED : close\n"), machine.content)
+        assertEquals(
+            listOf(PreviewProblem("warning", "State CANCELLED of Ticket cannot be reached from OPEN.", "CANCELLED")),
+            machine.problems,
+        )
+        val json = Json.parseToJsonElement(VisualizationJson.preview(preview)).jsonObject.getValue("representations").jsonArray
+        val problems = json.map { it.jsonObject }.single { it.getValue("id").jsonPrimitive.content == "state-machine:Ticket" }
+            .getValue("problems").jsonArray.single().jsonObject
+        assertEquals("warning", problems.getValue("severity").jsonPrimitive.content)
+        assertEquals("CANCELLED", problems.getValue("state").jsonPrimitive.content)
+        // other diagrams carry no problems field
+        assertFalse(json.map { it.jsonObject }.filter { it.getValue("id").jsonPrimitive.content != "state-machine:Ticket" }.any { "problems" in it })
+    }
+
+    @Test
     fun failureDataNamesTheKindAndCarriesDiagnosticsWhenUnreadable() {
         val server = server(Triple(ORDERS_ZDL_URI, "zdl", BROKEN_ZDL))
         val unreadable = assertFailsWith<DocumentRequestException> { server.preview(ORDERS_ZDL_URI) }
@@ -625,6 +679,7 @@ class ModelVisualizationsTest {
                 "zenwave/flowExploration",
                 "zenwave/flowStateGraph",
                 "zenwave/flowTrace",
+                "zenwave/flowWalk",
             ),
             ZenwaveCustomRequests.ALL,
         )

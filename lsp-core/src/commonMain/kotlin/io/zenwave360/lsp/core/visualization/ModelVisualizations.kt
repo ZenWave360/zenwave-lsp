@@ -122,7 +122,8 @@ class ModelVisualizations(private val pluginCatalogues: PluginCatalogues = Plugi
     private fun zdlDiagramsPreview(document: VisualizedDocument): PreviewResult {
         requireReadable(document)
         val representations = generating(document) {
-            val domain = ZdlDomain(ZdlParser().parseModel(document.snapshot.text))
+            val model = ZdlParser().parseModel(document.snapshot.text)
+            val domain = ZdlDomain(model)
             buildList {
                 var others: String? = null
                 ZdlServiceToEventStormingTransformer().transform(domain).forEach { diagram ->
@@ -136,8 +137,11 @@ class ModelVisualizations(private val pluginCatalogues: PluginCatalogues = Plugi
                     }
                     others = diagrams.unused
                 }
-                ZdlLifecycleToMermaidStateDiagramTransformer().transform(domain).forEach { diagram ->
-                    add(diagram("state-machine:${diagram.aggregate}", diagram.aggregate, GROUP_STATE_MACHINES, diagram.mermaid))
+                ZdlLifecycleToMermaidStateDiagramTransformer().transform(model).forEach { diagram ->
+                    add(
+                        diagram("state-machine:${diagram.aggregate}", diagram.aggregate, GROUP_STATE_MACHINES, diagram.styledMermaid)
+                            .copy(problems = diagram.problems.map { PreviewProblem("warning", it.message, it.state) })
+                    )
                 }
                 ZdlEventToMermaidClassDiagramTransformer().transform(domain)?.let { mermaid ->
                     add(diagram(EVENTS_ID, "Events", GROUP_EVENTS, mermaid))
