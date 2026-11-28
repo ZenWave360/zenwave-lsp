@@ -4,6 +4,7 @@ import io.zenwave360.language.eventflow.view.ZflTraceToMermaidTransformer
 import io.zenwave360.language.zfl.explore.ZflExploration
 import io.zenwave360.language.zfl.explore.ZflExplorationFinding
 import io.zenwave360.language.zfl.explore.ZflStartExploration
+import io.zenwave360.language.zfl.explore.ZflStepKind
 import io.zenwave360.language.zfl.explore.ZflTraceStep
 import io.zenwave360.language.zfl.semantic.ZflFlow
 import io.zenwave360.language.zfl.walk.ZflFlowWalk
@@ -60,13 +61,14 @@ internal class ZflExplorationCache(private val capacity: Int = 16) {
     private class Holder(val value: ZflFlowWalk?)
 
     companion object {
+        /** The exact texts are in the key, not a hash of them, so two contents never share an entry; the maps are small. */
         fun key(uri: String, version: Int, text: String, related: RelatedDocuments, flow: String, semantics: Map<String, String>?, checks: List<String>?): String =
             listOf(
-                uri, version.toString(), "${text.length}:${text.hashCode()}", flow,
+                uri, version.toString(), text, flow,
                 semantics.orEmpty().entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" },
                 checks?.sorted()?.joinToString(",") ?: "*",
-                related.uris.sorted().joinToString(",") { "$it#${related.get(it)?.text?.length}:${related.get(it)?.text?.hashCode()}" },
-            ).joinToString("|")
+                related.uris.sorted().joinToString("\u0000") { "$it#${related.get(it)?.text}" },
+            ).joinToString("\u0000")
     }
 }
 
@@ -117,7 +119,7 @@ internal object ZflExplorationViews {
         val step = trace.step
         put("state", trace.state)
         put("kind", step.kind.label)
-        if (step.kind.label == "timer") (step.timer ?: step.command)?.let { put("timer", it) } else step.command?.let { put("command", it) }
+        if (step.kind == ZflStepKind.TIMER) (step.timer ?: step.command)?.let { put("timer", it) } else step.command?.let { put("command", it) }
         step.trigger?.let { put("trigger", it) }
         step.line?.let { put("line", it) }
         putJsonArray("emits") { step.emits.forEach { add(it) } }

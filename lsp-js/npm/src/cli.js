@@ -29,7 +29,7 @@ graph    prints the JSON of the explored state graph of one start (--start is re
 trace    prints the trace as a Mermaid sequence diagram; --json prints { mermaid, start, trace }. --finding is the
          check, the line of the finding and, when two findings of a check share a line, its subject (E3:351:Payment).
 
---semantics switches the semantics (delivery=atLeastOnce, callDepth=4, ...); repeat it for several.
+--semantics switches the semantics (delivery=atLeastOnce, rowChaining=steps|alternatives|chained, callDepth=4, ...); repeat it for several.
 --checks limits the checks to run; absent runs E1 to E8, an empty value runs none.
 
 Exit codes: 0 ok, 1 violations found, 2 usage error, 3 incomplete exploration, 4 failure (unreadable file, errors in
@@ -165,12 +165,14 @@ function exitFor(result) {
   return EXIT_OK;
 }
 
-// The result of an exploration restricted to the given starts: the flow-wide findings count with any start's.
+// The result of an exploration restricted to the given starts, in the order the explorer uses (spec:dsl-kotlin/flow-explorer#fx-r7):
+// incomplete if any start is, else violations if any start or the flow has a finding, else ok, or explored when no check ran.
 function resultOf(exploration, starts) {
+  if (starts.length === 0) return exploration.result;
   const results = starts.map((s) => s.result);
-  if ((exploration.findings ?? []).length > 0 || starts.some((s) => (s.findings ?? []).length > 0) || results.includes('violations')) return 'violations';
   if (results.includes('incomplete')) return 'incomplete';
-  return starts.length === 0 ? exploration.result : 'ok';
+  if ((exploration.findings ?? []).length > 0 || starts.some((s) => (s.findings ?? []).length > 0) || results.includes('violations')) return 'violations';
+  return results.every((r) => r === 'ok') ? 'ok' : 'explored';
 }
 
 function writeJson(value) {
@@ -178,7 +180,9 @@ function writeJson(value) {
 }
 
 function stepText(step) {
-  const name = step.timer !== undefined ? `${step.timer} (timer)` : (step.command ?? step.trigger ?? step.kind ?? 'step');
+  const name = step.timer !== undefined ? `${step.timer} (timer)`
+    : step.kind === 'continuation' ? `continuation of ${step.command ?? step.trigger ?? '?'}`
+    : (step.command ?? step.trigger ?? step.kind ?? 'step');
   const diff = Object.entries(step.diff ?? {}).map(([member, change]) => `${member}: ${change}`).join(', ');
   const emits = step.emits?.length ? ` emits ${step.emits.join(', ')}` : '';
   return `${name}${step.line === undefined ? '' : ` (line ${step.line})`}${diff ? ` -> ${diff}` : ''}${emits}`;

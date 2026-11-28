@@ -17,7 +17,7 @@ function run(...args) {
 }
 
 function runWith(env, ...args) {
-  const done = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 120_000, env: { ...process.env, ...env } });
+  const done = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 120_000, maxBuffer: 256 * 1024 * 1024, env: { ...process.env, ...env } });
   return { status: done.status, stdout: done.stdout, stderr: done.stderr };
 }
 
@@ -52,6 +52,16 @@ describe('zenwave-flow', { timeout: 300_000 }, () => {
     assert.equal(none.status === 1, false, 'no check, no violation');
   });
 
+  test('rowChaining=steps shows the continuation of a chained row as its own step, alternatives does not (FX-G9)', () => {
+    const kinds = (json) => json.starts.flatMap((s) => s.findings.flatMap((f) => (f.trace ?? []).map((t) => t.kind)));
+    assert.ok(kinds(exploration).includes('continuation'));
+    const alternatives = JSON.parse(run('explore', flow, '--json', '--semantics', 'rowChaining=alternatives').stdout);
+    assert.equal(alternatives.semantics.rowChaining, 'alternatives');
+    assert.ok(!kinds(alternatives).includes('continuation'));
+    const text = run('explore', flow).stdout;
+    assert.match(text, /continuation of \w+/);
+  });
+
   test('graph prints the state graph of a start', () => {
     const start = exploration.starts[0].start;
     const done = run('graph', flow, '--start', start);
@@ -64,7 +74,7 @@ describe('zenwave-flow', { timeout: 300_000 }, () => {
 
   test('trace prints the Mermaid sequence of a finding, and of a state', () => {
     const start = exploration.starts.find((s) => s.findings?.length);
-    if (start === undefined) return; // Arcadia has no finding in this revision: the state form below still runs.
+    assert.ok(start, 'the Arcadia flow has findings with a trace since rowChaining=steps (FX-G9)');
     const finding = start.findings[0];
     const id = `${finding.check}:${finding.range.line}${finding.subject ? `:${finding.subject}` : ''}`;
     const done = run('trace', flow, '--finding', id);
