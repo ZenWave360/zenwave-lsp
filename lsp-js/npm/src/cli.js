@@ -165,12 +165,14 @@ function exitFor(result) {
   return EXIT_OK;
 }
 
-// The result of an exploration restricted to the given starts: the flow-wide findings count with any start's.
+// The result of an exploration restricted to the given starts, in the order the explorer uses (spec:dsl-kotlin/flow-explorer#fx-r7):
+// incomplete if any start is, else violations if any start or the flow has a finding, else ok, or explored when no check ran.
 function resultOf(exploration, starts) {
+  if (starts.length === 0) return exploration.result;
   const results = starts.map((s) => s.result);
-  if ((exploration.findings ?? []).length > 0 || starts.some((s) => (s.findings ?? []).length > 0) || results.includes('violations')) return 'violations';
   if (results.includes('incomplete')) return 'incomplete';
-  return starts.length === 0 ? exploration.result : 'ok';
+  if ((exploration.findings ?? []).length > 0 || starts.some((s) => (s.findings ?? []).length > 0) || results.includes('violations')) return 'violations';
+  return results.every((r) => r === 'ok') ? 'ok' : 'explored';
 }
 
 function writeJson(value) {

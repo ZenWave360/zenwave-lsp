@@ -61,13 +61,14 @@ internal class ZflExplorationCache(private val capacity: Int = 16) {
     private class Holder(val value: ZflFlowWalk?)
 
     companion object {
+        /** The exact texts are in the key, not a hash of them, so two contents never share an entry; the maps are small. */
         fun key(uri: String, version: Int, text: String, related: RelatedDocuments, flow: String, semantics: Map<String, String>?, checks: List<String>?): String =
             listOf(
-                uri, version.toString(), "${text.length}:${text.hashCode()}", flow,
+                uri, version.toString(), text, flow,
                 semantics.orEmpty().entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" },
                 checks?.sorted()?.joinToString(",") ?: "*",
-                related.uris.sorted().joinToString(",") { "$it#${related.get(it)?.text?.length}:${related.get(it)?.text?.hashCode()}" },
-            ).joinToString("|")
+                related.uris.sorted().joinToString("\u0000") { "$it#${related.get(it)?.text}" },
+            ).joinToString("\u0000")
     }
 }
 
