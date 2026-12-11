@@ -76,6 +76,7 @@ class ZdlLanguageModule(
 
     override fun hover(snapshot: DocumentSnapshot, position: Position, parsedArtifact: Any?): HoverResult? {
         ZdlRules(snapshot.ref.uri, snapshot.text).let { rules -> if (rules.isRuleSite(position)) return rules.hover(position) }
+        ZdlOutcomes(snapshot.ref.uri, snapshot.text, null).hover(position)?.let { return it }
         val semanticModel = parsedArtifact as SemanticModel
         val path = resolvePathAtPosition(snapshot, semanticModel, position) ?: return null
         val model = semanticModel.asZdlMap()
@@ -141,7 +142,9 @@ class ZdlLanguageModule(
             listOfNotNull(ZdlRules(snapshot.ref.uri, snapshot.text).hierarchy())
 
     override fun completion(snapshot: DocumentSnapshot, position: Position, parsedArtifact: Any?): List<CompletionItem> =
-        ZdlRules(snapshot.ref.uri, snapshot.text).completion(position)
+        ZdlRules(snapshot.ref.uri, snapshot.text).completion(position).ifEmpty {
+            ZdlOutcomes(snapshot.ref.uri, snapshot.text, (parsedArtifact as? SemanticModel)?.asZdlMap()).completion(position)
+        }
 
     override fun codeActions(snapshot: DocumentSnapshot, diagnostics: List<Diagnostic>, parsedArtifact: Any?): List<CodeAction> =
         ZdlRules(snapshot.ref.uri, snapshot.text).codeActions(diagnostics)
