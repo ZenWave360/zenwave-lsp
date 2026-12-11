@@ -62,7 +62,7 @@ internal class ZdlOutcomes(private val uri: String, private val text: String, pr
     private fun methodBelow(offset: Int): Method? {
         val lineEnd = text.indexOf('\n', offset).let { if (it < 0) text.length else it }
         val rest = text.substring(lineEnd)
-        val signature = Regex("""(?m)^[ \t]*(\w+)[ \t]*\(([^)\n]*)\)[ \t]*([^\n{]*)""").find(rest) ?: return null
+        val signature = Regex("""^[ \t]*(\w+)[ \t]*\(([^)\n]*)\)[ \t]*([^\n{]*)""", RegexOption.MULTILINE).find(rest) ?: return null
         val annotations = rest.substring(0, signature.range.first)
         val tail = signature.groupValues[3].substringBefore("//")
         val union = tail.substringBefore("withEvents").split('|').map { it.trim().removeSuffix("[]").removeSuffix("?") }
@@ -79,7 +79,7 @@ internal class ZdlOutcomes(private val uri: String, private val text: String, pr
     }
 
     private fun states(transition: String, key: String): List<String> {
-        val value = Regex("""\b$key\s*:\s*(\[[^\]]*]|\w+)""").find(transition)?.groupValues?.get(1) ?: return emptyList()
+        val value = Regex("""\b$key\s*:\s*(\[[^\]]*\]|\w+)""").find(transition)?.groupValues?.get(1) ?: return emptyList()
         return Regex("""\w+""").findAll(value).map { it.value }.toList()
     }
 
