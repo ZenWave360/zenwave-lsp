@@ -3,7 +3,7 @@ package io.zenwave360.lsp.jvm
 import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.DocumentSymbolRef
-import io.zenwave360.lsp.core.architecture.ArchitectureConceptRef
+import io.zenwave360.lsp.core.architecture.ArchitectureRequestsJson
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
 import io.zenwave360.lsp.core.index.IndexStatusJson
@@ -96,10 +96,10 @@ interface ZenwaveCustomRequests {
     fun organizeZflServices(request: OrganizeZflServicesRequest): CompletableFuture<String?>
 
     @JsonRequest("zenwave/conceptAt")
-    fun conceptAt(request: ConceptAtRequest): CompletableFuture<List<ArchitectureConceptRef>>
+    fun conceptAt(request: ConceptAtRequest): CompletableFuture<JsonElement>
 
     @JsonRequest("zenwave/workspaceStatus")
-    fun workspaceStatus(): CompletableFuture<WorkspaceStatusDto>
+    fun workspaceStatus(): CompletableFuture<JsonElement>
 
     /**
      * Whether the background reference index (NAV-R20) is still being built: `{state: "idle" | "indexing" | "ready",
@@ -447,27 +447,17 @@ class ZenwaveLspServer(
             server.organizeZflServices(request.uri, modeOrNull(request.mode))
         }
 
-    override fun conceptAt(request: ConceptAtRequest): CompletableFuture<List<ArchitectureConceptRef>> =
+    override fun conceptAt(request: ConceptAtRequest): CompletableFuture<JsonElement> =
         CompletableFuture.supplyAsync {
             runBlocking {
-                when {
-                    request.semanticPath != null -> server.conceptsAt(
-                        DocumentSymbolRef(
-                            uri = request.uri,
-                            semanticPath = request.semanticPath,
-                        ),
-                    )
-                    request.position != null -> server.conceptsAt(
-                        request.uri,
-                        DtoMapper.toPosition(request.position),
-                    )
-                    else -> emptyList()
-                }
+                val position = request.position?.let { DtoMapper.toPosition(it) }
+                JsonParser.parseString(ArchitectureRequestsJson.conceptAt(server.conceptAt(request.uri, request.semanticPath, position)))
             }
         }
 
-    override fun workspaceStatus(): CompletableFuture<WorkspaceStatusDto> =
-        CompletableFuture.completedFuture(server.workspaceStatus().toDto())
+    override fun workspaceStatus(): CompletableFuture<JsonElement> =
+        CompletableFuture.completedFuture(JsonParser.parseString(ArchitectureRequestsJson.workspaceStatus(server.workspaceStatus())))
+
     override fun eventFlowViews(request: TextDocumentRequest): CompletableFuture<JsonElement> =
         answer {
             val uri = requireTextDocumentUri(request.textDocument)
@@ -618,7 +608,7 @@ class ZenwaveLspServer(
                         extensions = it.extensions
                     )
                 },
-                "customRequests" to (CustomRequestMethods.ALL + listOf("zenwave/conceptAt", "zenwave/workspaceStatus")),
+                "customRequests" to CustomRequestMethods.ALL,
                 "customNotifications" to ZenwaveCustomNotifications.ALL,
                 "previewModes" to true,
                 "organizeModes" to true,

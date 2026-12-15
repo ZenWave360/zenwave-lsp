@@ -13,6 +13,7 @@ import io.zenwave360.lsp.core.contracts.Position
 import io.zenwave360.lsp.core.contracts.DocumentSymbolRef
 import io.zenwave360.lsp.core.contracts.Diagnostic
 import io.zenwave360.lsp.core.architecture.ArchitectureConceptRef
+import io.zenwave360.lsp.core.architecture.ArchitectureConceptSearchResult
 import io.zenwave360.lsp.core.architecture.WorkspaceArchitecturePlane
 import io.zenwave360.lsp.core.resource.AbsoluteHttpFetch
 import io.zenwave360.lsp.core.resource.AbsoluteHttpReads
@@ -1053,10 +1054,28 @@ class ZenwaveLanguageServer(
     }
 
     suspend fun conceptsAt(documentSymbol: DocumentSymbolRef): List<ArchitectureConceptRef> =
-        lock.read { architecturePlane }?.conceptsAt(documentSymbol)?.elements.orEmpty()
+        conceptSearch(documentSymbol).elements
 
     suspend fun conceptsAt(uri: String, position: Position): List<ArchitectureConceptRef> =
-        hover(uri, position)?.documentSymbol?.let { conceptsAt(it) }.orEmpty()
+        conceptAt(uri, null, position).concepts
+
+    private suspend fun conceptSearch(documentSymbol: DocumentSymbolRef): ArchitectureConceptSearchResult =
+        lock.read { architecturePlane }?.conceptsAt(documentSymbol) ?: ArchitectureConceptSearchResult(emptyList(), false)
+
+    /**
+     * `zenwave/conceptAt`: the concepts of the resolved architecture at a semantic path or a position, whether the
+     * list was cut by the limit, and whether an architecture is resolved at all (spec:flows/lsp-visualization-requests).
+     */
+    suspend fun conceptAt(uri: String, semanticPath: String?, position: Position?): ConceptAtResult {
+        val resolved = lock.read { architecturePlane } != null
+        val symbol = when {
+            semanticPath != null -> DocumentSymbolRef(uri = uri, semanticPath = semanticPath)
+            position != null -> hover(uri, position)?.documentSymbol
+            else -> null
+        }
+        val search = symbol?.let { conceptSearch(it) } ?: ArchitectureConceptSearchResult(emptyList(), false)
+        return ConceptAtResult(search.elements, search.truncated, resolved)
+    }
 
     private fun rebuildCache(uri: String) {
         val snapshot = sessionStore.get(uri) ?: return
@@ -1199,6 +1218,13 @@ enum class WatchedFileChangeKind { CREATED, CHANGED, DELETED }
 data class WatchedFileChange(val uri: String, val kind: WatchedFileChangeKind)
 
 enum class WorkspaceState { NONE, BUILDING, READY, STALE, FAILED }
+
+/** The answer of `zenwave/conceptAt`. */
+data class ConceptAtResult(
+    val concepts: List<ArchitectureConceptRef>,
+    val truncated: Boolean,
+    val architectureResolved: Boolean,
+)
 
 data class WorkspaceStatus(
     val state: WorkspaceState,
