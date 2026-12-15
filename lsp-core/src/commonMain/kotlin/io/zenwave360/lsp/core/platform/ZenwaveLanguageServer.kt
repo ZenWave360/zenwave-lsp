@@ -995,6 +995,37 @@ class ZenwaveLanguageServer(
         return asked == opened
     }
 
+    /**
+     * The manifest address to open again when one of [changes] touches the project manifest in use, else null.
+     * A manifest at an `http(s)` address is never touched by a file change.
+     */
+    fun manifestTouchedBy(changes: List<WatchedFileChange>): String? {
+        val manifest = lock.read { workspaceStatus.manifestUri } ?: return null
+        if (!manifest.startsWith("file:")) return null
+        return manifest.takeIf { changes.any { isProjectManifest(it.uri, manifest) } }
+    }
+
+    /**
+     * Builds the architecture again from [manifestUri], or from the manifest in use when null, the way `initialize`
+     * does: the status goes BUILDING, then READY or FAILED. Returns the open documents, whose diagnostics are to be
+     * published again. Does nothing when there is no manifest to open.
+     */
+    suspend fun reloadWorkspace(manifestUri: String? = null): List<DocumentSnapshot> {
+        val target = manifestUri ?: lock.read { workspaceStatus.manifestUri } ?: return emptyList()
+        openWorkspace(target)
+        return sessionStore.getAll()
+    }
+
+    /**
+     * `workspace/didChangeConfiguration`: the manifest address the settings carry, when it is new, else null.
+     * The caller then calls [reloadWorkspace] with it.
+     */
+    fun manifestSwitchedBy(settingsManifestUri: String?): String? {
+        val wanted = settingsManifestUri?.takeIf { it.isNotBlank() } ?: return null
+        val current = lock.read { workspaceStatus.manifestUri }
+        return wanted.takeUnless { current != null && isProjectManifest(wanted, current) }
+    }
+
     fun workspaceStatus(): WorkspaceStatus = lock.read { workspaceStatus }
 
     /** `zenwave/statResource` (AR-R4). With no manifest open, nothing is declared, so every address is refused. */

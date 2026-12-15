@@ -32,7 +32,7 @@ internal class RecordingConnection {
             "onInitialize", "onShutdown", "onDidOpenTextDocument", "onDidChangeTextDocument",
             "onDidCloseTextDocument", "onHover", "onDefinition", "onReferences", "onDocumentSymbol",
             "onDocumentFormatting", "onCompletion", "onCodeAction",
-            "onDidChangeWatchedFiles", "onInitialized",
+            "onDidChangeWatchedFiles", "onDidChangeConfiguration", "onInitialized",
         ).forEach { name ->
             connection[name] = { handler: dynamic -> handlers[name] = handler }
         }
