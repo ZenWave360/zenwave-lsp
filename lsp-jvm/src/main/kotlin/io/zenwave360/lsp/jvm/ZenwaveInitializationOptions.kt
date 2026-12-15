@@ -24,6 +24,8 @@ data class ZenwaveInitializationOptions(
     val remoteManifestName: String = DEFAULT_REMOTE_MANIFEST_NAME,
     val allowedDomains: List<String> = emptyList(),
     val remoteManifestNameWarning: String? = null,
+    val manifestSource: String? = null,
+    val manifestSourceFallback: Boolean = true,
 )
 
 internal fun parseZenwaveInitializationOptions(initializationOptions: Any?): ZenwaveInitializationOptions? {
@@ -32,7 +34,11 @@ internal fun parseZenwaveInitializationOptions(initializationOptions: Any?): Zen
     val projectManifestUri = zenwave["projectManifestUri"].asStringOrNull()
     val requestedName = zenwave["remoteManifestName"].asStringOrNull()
     val allowedDomains = zenwave["allowedDomains"].asStringListOrNull()
-    if (projectManifestUri == null && requestedName == null && allowedDomains == null) {
+    val manifestSource = zenwave["manifestSource"].asStringOrNull()?.takeIf { it.isNotBlank() }
+    val manifestSourceFallback = zenwave["manifestSourceFallback"].asBooleanOrNull()
+    if (projectManifestUri == null && requestedName == null && allowedDomains == null &&
+        manifestSource == null && manifestSourceFallback == null
+    ) {
         return null
     }
     val name = resolveRemoteManifestName(requestedName)
@@ -41,6 +47,8 @@ internal fun parseZenwaveInitializationOptions(initializationOptions: Any?): Zen
         remoteManifestName = name.name,
         allowedDomains = allowedDomains.orEmpty(),
         remoteManifestNameWarning = name.warning,
+        manifestSource = manifestSource,
+        manifestSourceFallback = manifestSourceFallback ?: true,
     )
 }
 
@@ -66,3 +74,6 @@ private fun JsonElement?.asStringListOrNull(): List<String>? {
     if (!isJsonArray) return null
     return asJsonArray.mapNotNull { it.asStringOrNull() }
 }
+
+private fun JsonElement?.asBooleanOrNull(): Boolean? =
+    this?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean

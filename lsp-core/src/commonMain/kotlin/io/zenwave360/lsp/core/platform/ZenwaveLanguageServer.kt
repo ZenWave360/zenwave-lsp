@@ -13,6 +13,7 @@ import io.zenwave360.lsp.core.contracts.Position
 import io.zenwave360.lsp.core.contracts.DocumentSymbolRef
 import io.zenwave360.lsp.core.contracts.Diagnostic
 import io.zenwave360.lsp.core.architecture.ArchitectureConceptRef
+import io.zenwave360.lsp.core.architecture.ArchitectureConceptSearchResult
 import io.zenwave360.lsp.core.architecture.WorkspaceArchitecturePlane
 import io.zenwave360.lsp.core.resource.AbsoluteHttpFetch
 import io.zenwave360.lsp.core.resource.AbsoluteHttpReads
@@ -98,6 +99,10 @@ class ZenwaveLanguageServer(
      * Hierarchy of that URI waits on this while the manifest is still loading.
      */
     private var manifestOpening: CompletableDeferred<String?>? = null
+    /** The newest open that was asked for. An open that finishes and is no longer this one is stale and is dropped. */
+    private var openRevision = 0L
+    /** True while the newest revision came from [expectProjectManifest] and no [openWorkspace] has claimed it yet. */
+    private var revisionUnclaimed = false
     /** The documents each open `zenwave:` document imports, and the diagnostics last found for them (AR-R9). */
     private val importedBy = mutableMapOf<String, Set<String>>()
     private val importedDiagnostics = mutableMapOf<String, List<Diagnostic>>()
@@ -925,17 +930,31 @@ class ZenwaveLanguageServer(
      * `initialize` starts the open and returns without waiting, and `zenwave/hierarchy` of that same address
      * can arrive while the fetch is still in flight. The hierarchy waits for the text the open produces.
      */
-    fun expectProjectManifest(manifestUri: String) {
+    fun expectProjectManifest(manifestUri: String): Long =
         lock.write {
             workspaceStatus = WorkspaceStatus(WorkspaceState.BUILDING, manifestUri)
             val opening = manifestOpening
             if (opening == null || opening.isCompleted) manifestOpening = CompletableDeferred()
+            revisionUnclaimed = true
+            ++openRevision
         }
-    }
 
-    suspend fun openWorkspace(manifestUri: String): WorkspaceStatus {
+    /**
+     * Opens the project manifest. Opens are revision-gated: the latest one asked for wins, and an open that
+     * finishes after a newer one was asked for changes nothing and returns the status as it stands.
+     * [revision] is what [expectProjectManifest] returned; without it, the open claims the revision a pending
+     * expectation made, or asks for a new one.
+     */
+    suspend fun openWorkspace(manifestUri: String, revision: Long? = null): WorkspaceStatus {
         val settings = resourceSettings
+        var mine = 0L
         val opening = lock.write {
+            mine = when {
+                revision != null -> revision
+                revisionUnclaimed -> openRevision
+                else -> ++openRevision
+            }
+            if (mine == openRevision) revisionUnclaimed = false
             workspaceStatus = WorkspaceStatus(WorkspaceState.BUILDING, manifestUri)
             val current = manifestOpening
             if (current != null && !current.isCompleted) current
@@ -944,13 +963,15 @@ class ZenwaveLanguageServer(
         return try {
             val workspace = workspaceOpener(manifestUri, settings)
             val text = workspace.resources?.openedManifestText(manifestUri)
-            lock.write {
+            val installed = lock.write {
+                if (mine != openRevision) return@write null
                 architecturePlane = workspace
                 workspaceStatus = WorkspaceStatus(WorkspaceState.READY, manifestUri)
                 workspaceStatus
-            }.also { opening.complete(text) }
+            }
+            if (installed == null) lock.read { workspaceStatus } else installed.also { opening.complete(text) }
         } catch (error: CancellationException) {
-            opening.complete(null)
+            if (lock.read { mine == openRevision }) opening.complete(null)
             throw error
         } catch (error: Throwable) {
             // Throwable: a failed fetch in JavaScript is not an Exception, and must not leave the status BUILDING.
@@ -959,6 +980,7 @@ class ZenwaveLanguageServer(
                 error.message ?: error::class.simpleName ?: "the workspace could not be opened",
             )
             val status = lock.write {
+                if (mine != openRevision) return@write null
                 architecturePlane = null
                 workspaceStatus = WorkspaceStatus(
                     state = WorkspaceState.FAILED,
@@ -967,9 +989,13 @@ class ZenwaveLanguageServer(
                 )
                 workspaceStatus
             }
-            opening.complete(null)
-            log("Could not open the workspace manifest: $reason")
-            status
+            if (status == null) {
+                lock.read { workspaceStatus }
+            } else {
+                opening.complete(null)
+                log("Could not open the workspace manifest: $reason")
+                status
+            }
         }
     }
 
@@ -993,6 +1019,39 @@ class ZenwaveLanguageServer(
         val asked = AbsoluteUriPolicy.identity(uri) ?: return false
         val opened = AbsoluteUriPolicy.identity(manifest) ?: return false
         return asked == opened
+    }
+
+    /**
+     * The manifest address to open again when one of [changes] touches the project manifest in use, else null.
+     * A manifest at an `http(s)` address is never touched by a file change.
+     */
+    fun manifestTouchedBy(changes: List<WatchedFileChange>): String? {
+        val manifest = lock.read { workspaceStatus.manifestUri } ?: return null
+        if (!manifest.startsWith("file:")) return null
+        return manifest.takeIf { changes.any { isProjectManifest(it.uri, manifest) } }
+    }
+
+    /**
+     * Builds the architecture again from [manifestUri], or from the manifest in use when null, the way `initialize`
+     * does: the status goes BUILDING, then READY or FAILED. Returns the open documents, whose diagnostics are to be
+     * published again. Does nothing when there is no manifest to open.
+     */
+    suspend fun reloadWorkspace(manifestUri: String? = null, revision: Long? = null): List<DocumentSnapshot> {
+        val target = manifestUri ?: lock.read { workspaceStatus.manifestUri } ?: return emptyList()
+        // A newer reload was asked for while this one waited: it publishes the diagnostics, this one is dropped.
+        if (revision != null && lock.read { revision != openRevision }) return emptyList()
+        openWorkspace(target, revision)
+        return if (revision != null && lock.read { revision != openRevision }) emptyList() else sessionStore.getAll()
+    }
+
+    /**
+     * `workspace/didChangeConfiguration`: the manifest address the settings carry, when it is new, else null.
+     * The caller then calls [reloadWorkspace] with it.
+     */
+    fun manifestSwitchedBy(settingsManifestUri: String?): String? {
+        val wanted = settingsManifestUri?.takeIf { it.isNotBlank() } ?: return null
+        val current = lock.read { workspaceStatus.manifestUri }
+        return wanted.takeUnless { current != null && isProjectManifest(wanted, current) }
     }
 
     fun workspaceStatus(): WorkspaceStatus = lock.read { workspaceStatus }
@@ -1022,10 +1081,29 @@ class ZenwaveLanguageServer(
     }
 
     suspend fun conceptsAt(documentSymbol: DocumentSymbolRef): List<ArchitectureConceptRef> =
-        lock.read { architecturePlane }?.conceptsAt(documentSymbol)?.elements.orEmpty()
+        conceptSearch(documentSymbol).elements
 
     suspend fun conceptsAt(uri: String, position: Position): List<ArchitectureConceptRef> =
-        hover(uri, position)?.documentSymbol?.let { conceptsAt(it) }.orEmpty()
+        conceptAt(uri, null, position).concepts
+
+    private suspend fun conceptSearch(documentSymbol: DocumentSymbolRef): ArchitectureConceptSearchResult =
+        lock.read { architecturePlane }?.conceptsAt(documentSymbol) ?: ArchitectureConceptSearchResult(emptyList(), false)
+
+    /**
+     * `zenwave/conceptAt`: the concepts of the resolved architecture at a semantic path or a position, whether the
+     * list was cut by the limit, and whether an architecture is resolved at all (spec:flows/lsp-visualization-requests).
+     */
+    suspend fun conceptAt(uri: String, semanticPath: String?, position: Position?): ConceptAtResult {
+        val plane = lock.read { architecturePlane }
+        val resolved = plane != null
+        val symbol = when {
+            semanticPath != null -> DocumentSymbolRef(uri = uri, semanticPath = semanticPath)
+            position != null -> hover(uri, position)?.documentSymbol
+            else -> null
+        }
+        val search = symbol?.let { plane?.conceptsAt(it) } ?: ArchitectureConceptSearchResult(emptyList(), false)
+        return ConceptAtResult(search.elements, search.truncated, resolved)
+    }
 
     private fun rebuildCache(uri: String) {
         val snapshot = sessionStore.get(uri) ?: return
@@ -1168,6 +1246,13 @@ enum class WatchedFileChangeKind { CREATED, CHANGED, DELETED }
 data class WatchedFileChange(val uri: String, val kind: WatchedFileChangeKind)
 
 enum class WorkspaceState { NONE, BUILDING, READY, STALE, FAILED }
+
+/** The answer of `zenwave/conceptAt`. */
+data class ConceptAtResult(
+    val concepts: List<ArchitectureConceptRef>,
+    val truncated: Boolean,
+    val architectureResolved: Boolean,
+)
 
 data class WorkspaceStatus(
     val state: WorkspaceState,

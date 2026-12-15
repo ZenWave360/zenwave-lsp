@@ -5,6 +5,7 @@ import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.Range
 import io.zenwave360.lsp.core.manifest.ArchitectureManifestLanguageModule
+import io.zenwave360.lsp.core.architecture.ArchitectureRequestsJson
 import io.zenwave360.lsp.core.index.IndexStatusJson
 import io.zenwave360.lsp.core.platform.InMemoryDocumentSessionStore
 import io.zenwave360.lsp.core.platform.WatchedFileChange
@@ -60,6 +61,8 @@ data class ZenwaveInitializationOptions(
     val allowedDomains: List<String> = emptyList(),
     /** Set when [remoteManifestName] was rejected and replaced by the default. The server logs it. */
     val remoteManifestNameWarning: String? = null,
+    val manifestSource: String? = null,
+    val manifestSourceFallback: Boolean = true,
 )
 
 /**
@@ -189,14 +192,14 @@ class ZenwaveJsLanguageServer(
         registerCustomRequest(ZenwaveCustomRequests.STAT_RESOURCE) { params ->
             answer {
                 val uri = resourceUri(params)
-                workspaceOpening?.await()
+                awaitWorkspaceOpening()
                 JSON.parse<dynamic>(ResourceJson.stat(server.statResource(uri)))
             }
         }
         registerCustomRequest(ZenwaveCustomRequests.READ_RESOURCE) { params ->
             answer {
                 val uri = resourceUri(params)
-                workspaceOpening?.await()
+                awaitWorkspaceOpening()
                 JSON.parse<dynamic>(ResourceJson.content(server.readResource(uri)))
             }
         }
@@ -243,6 +246,39 @@ class ZenwaveJsLanguageServer(
                 val flow = optionalString(params.flow, "flow")
                 JSON.parse<dynamic>(server.flowWalk(uri, flow))
             }
+        }
+        registerCustomRequest(ZenwaveCustomRequests.CONCEPT_AT) { params ->
+            answer {
+                val uri = stringOrNull(if (isPresent(params)) params.uri else null)
+                    ?: throw InvalidRequestParamsException("uri is required")
+                val semanticPath = params.semanticPath
+                if (isPresent(semanticPath) && jsTypeOf(semanticPath) != "string") {
+                    throw InvalidRequestParamsException("semanticPath must be a string")
+                }
+                val position = params.position
+                if (isPresent(position) && (jsTypeOf(position.line) != "number" || jsTypeOf(position.character) != "number")) {
+                    throw InvalidRequestParamsException("position must have a line and a character")
+                }
+                awaitWorkspaceOpening()
+                val result = server.conceptAt(
+                    uri,
+                    stringOrNull(semanticPath),
+                    if (isPresent(position)) positionFromJson(position) else null,
+                )
+                JSON.parse<dynamic>(ArchitectureRequestsJson.conceptAt(result))
+            }
+        }
+        registerCustomRequest(ZenwaveCustomRequests.WORKSPACE_STATUS) {
+            JSON.parse<dynamic>(ArchitectureRequestsJson.workspaceStatus(server.workspaceStatus()))
+        }
+    }
+
+    /** Waits for the workspace open, and again when a reload replaced it while waiting. */
+    private suspend fun awaitWorkspaceOpening() {
+        while (true) {
+            val awaited = workspaceOpening ?: return
+            awaited.await()
+            if (workspaceOpening === awaited) return
         }
     }
 
@@ -318,6 +354,9 @@ class ZenwaveJsLanguageServer(
         if (isPresent(connection.onDidChangeWatchedFiles)) {
             connection.onDidChangeWatchedFiles { params: dynamic -> didChangeWatchedFiles(params) }
         }
+        if (isPresent(connection.onDidChangeConfiguration)) {
+            connection.onDidChangeConfiguration { params: dynamic -> didChangeConfiguration(params) }
+        }
         if (isPresent(connection.onInitialized)) {
             connection.onInitialized { registerFileWatchers() }
         }
@@ -334,6 +373,8 @@ class ZenwaveJsLanguageServer(
                 ZenwaveResourceSettings(
                     remoteManifestName = options.remoteManifestName,
                     allowedDomains = options.allowedDomains,
+                    manifestSource = options.manifestSource,
+                    manifestSourceFallback = options.manifestSourceFallback,
                 )
             )
             options.remoteManifestNameWarning?.let { warning ->
@@ -342,8 +383,7 @@ class ZenwaveJsLanguageServer(
             }
         }
         initializationOptions?.projectManifestUri?.let { manifestUri ->
-            server.expectProjectManifest(manifestUri)
-            openWorkspace(manifestUri)
+            openWorkspace(manifestUri, server.expectProjectManifest(manifestUri))
         }
         watchesFilesDynamically = isPresent(params) &&
             params.capabilities?.workspace?.didChangeWatchedFiles?.dynamicRegistration == true
@@ -390,28 +430,52 @@ class ZenwaveJsLanguageServer(
     }
 
     fun didChangeWatchedFiles(params: dynamic) {
-        val changes = params.changes.unsafeCast<Array<dynamic>>()
-        val linking = server.workspaceFilesChanged(
-            changes.map { change ->
-                WatchedFileChange(
-                    change.uri as String,
-                    when ((change.type as Number).toInt()) {
-                        1 -> WatchedFileChangeKind.CREATED
-                        3 -> WatchedFileChangeKind.DELETED
-                        else -> WatchedFileChangeKind.CHANGED
-                    },
-                )
-            },
-        )
+        val changes = params.changes.unsafeCast<Array<dynamic>>().map { change ->
+            WatchedFileChange(
+                change.uri as String,
+                when ((change.type as Number).toInt()) {
+                    1 -> WatchedFileChangeKind.CREATED
+                    3 -> WatchedFileChangeKind.DELETED
+                    else -> WatchedFileChangeKind.CHANGED
+                },
+            )
+        }
+        server.manifestTouchedBy(changes)?.let(::reloadWorkspace)
+        val linking = server.workspaceFilesChanged(changes)
         // FV-R2: a ZDL changed on disk is read again by the open flows that link it
         linking.forEach { publishLinkDiagnostics(it, LINK_DEBOUNCE_MS) }
     }
 
+    /** A settings change that carries a new `zenwave.projectManifestUri` switches to it; anything else is ignored. */
+    fun didChangeConfiguration(params: dynamic) {
+        val settings = if (isPresent(params)) params.settings else null
+        val zenwave = if (isPresent(settings)) settings.zenwave else null
+        val wanted = if (isPresent(zenwave)) stringOrNull(zenwave.projectManifestUri) else null
+        server.manifestSwitchedBy(wanted)?.let(::reloadWorkspace)
+    }
+
+    /** Builds the architecture again, then publishes the diagnostics of the open documents again. */
     @OptIn(DelicateCoroutinesApi::class)
-    private fun openWorkspace(manifestUri: String) {
+    private fun reloadWorkspace(manifestUri: String) {
+        val revision = server.expectProjectManifest(manifestUri)
+        val previous = workspaceOpening
         workspaceOpening = GlobalScope.promise {
             try {
-                server.openWorkspace(manifestUri)
+                previous?.await()
+                server.reloadWorkspace(manifestUri, revision).forEach(::publishDiagnosticsIfHandled)
+            } catch (error: Throwable) {
+                val console = connection.console
+                if (isPresent(console)) console.warn("Could not reload the workspace manifest: ${error.message}")
+            }
+            Unit
+        }
+    }
+
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun openWorkspace(manifestUri: String, revision: Long? = null) {
+        workspaceOpening = GlobalScope.promise {
+            try {
+                server.openWorkspace(manifestUri, revision)
             } catch (error: Throwable) {
                 // openWorkspace records a failure itself; anything else must not become an unhandled rejection.
                 val console = connection.console
@@ -668,15 +732,26 @@ internal fun parseInitializationOptions(initializationOptions: dynamic): Zenwave
     val projectManifestUri = stringOrNull(zenwave.projectManifestUri)
     val requestedName = stringOrNull(zenwave.remoteManifestName)
     val allowedDomains = stringListOrNull(zenwave.allowedDomains)
-    if (projectManifestUri == null && requestedName == null && allowedDomains == null) return null
+    val manifestSource = stringOrNull(zenwave.manifestSource)?.takeIf { it.isNotBlank() }
+    val manifestSourceFallback = booleanOrNull(zenwave.manifestSourceFallback)
+    if (projectManifestUri == null && requestedName == null && allowedDomains == null &&
+        manifestSource == null && manifestSourceFallback == null
+    ) {
+        return null
+    }
     val name = resolveRemoteManifestName(requestedName)
     return ZenwaveInitializationOptions(
         projectManifestUri = projectManifestUri,
         remoteManifestName = name.name,
         allowedDomains = allowedDomains.orEmpty(),
         remoteManifestNameWarning = name.warning,
+        manifestSource = manifestSource,
+        manifestSourceFallback = manifestSourceFallback ?: true,
     )
 }
+
+private fun booleanOrNull(value: dynamic): Boolean? =
+    if (isPresent(value) && jsTypeOf(value) == "boolean") value as Boolean else null
 
 /** A JSON array of strings, or null when the field is absent or not an array. Entries that are not strings are dropped. */
 private fun stringListOrNull(value: dynamic): List<String>? {

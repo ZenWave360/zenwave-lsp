@@ -32,7 +32,7 @@ internal class RecordingConnection {
             "onInitialize", "onShutdown", "onDidOpenTextDocument", "onDidChangeTextDocument",
             "onDidCloseTextDocument", "onHover", "onDefinition", "onReferences", "onDocumentSymbol",
             "onDocumentFormatting", "onCompletion", "onCodeAction",
-            "onDidChangeWatchedFiles", "onInitialized",
+            "onDidChangeWatchedFiles", "onDidChangeConfiguration", "onInitialized",
         ).forEach { name ->
             connection[name] = { handler: dynamic -> handlers[name] = handler }
         }
@@ -295,6 +295,7 @@ class ZenwaveJsLanguageServerTest {
                 "zenwave/hierarchy", "zenwave/forwardReferences", "zenwave/reverseReferences", "zenwave/organizeZflServices",
                 "zenwave/eventFlowViews", "zenwave/preview", "zenwave/symbolAt", "zenwave/statResource", "zenwave/readResource",
                 "zenwave/indexStatus", "zenwave/flowExploration", "zenwave/flowStateGraph", "zenwave/flowTrace", "zenwave/flowWalk",
+                "zenwave/conceptAt", "zenwave/workspaceStatus",
             ),
             advertised,
         )
@@ -325,6 +326,21 @@ class ZenwaveJsLanguageServerTest {
 
         assertEquals("file:///workspace/zenwave-architecture.yml", server.initializationOptions?.projectManifestUri)
         assertNull(parseInitializationOptions(jsonObject("other" to 1)))
+    }
+
+    @Test
+    fun parsesManifestSourceAndFallbackAndDefaultsToToday() {
+        val options = parseInitializationOptions(
+            jsonObject("zenwave" to jsonObject("manifestSource" to "git", "manifestSourceFallback" to false))
+        )
+        assertEquals("git", options?.manifestSource)
+        assertEquals(false, options?.manifestSourceFallback)
+
+        val defaults = parseInitializationOptions(
+            jsonObject("zenwave" to jsonObject("projectManifestUri" to "file:///m.yml", "manifestSourceFallback" to "no"))
+        )
+        assertNull(defaults?.manifestSource)
+        assertEquals(true, defaults?.manifestSourceFallback)
     }
 
     @Test

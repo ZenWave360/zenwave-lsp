@@ -63,4 +63,21 @@ class ZenwaveInitializationOptionsTest {
         assertEquals(listOf("GitHub.com"), invalid?.allowedDomains)
         assertNotNull(invalid?.remoteManifestNameWarning)
     }
+
+    @Test
+    fun parsesManifestSourceAndFallbackAndDefaultsToToday() {
+        val options = parseZenwaveInitializationOptions(
+            com.google.gson.JsonParser.parseString(
+                """{"zenwave":{"manifestSource":"git","manifestSourceFallback":false}}"""
+            )
+        )
+        assertEquals("git", options?.manifestSource)
+        assertEquals(false, options?.manifestSourceFallback)
+
+        val defaults = parseZenwaveInitializationOptions(
+            mapOf("zenwave" to mapOf("projectManifestUri" to "file:///m.yml", "manifestSourceFallback" to "no"))
+        )
+        assertNull(defaults?.manifestSource)
+        assertEquals(true, defaults?.manifestSourceFallback)
+    }
 }

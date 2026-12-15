@@ -30,6 +30,8 @@ const EXPECTED_CUSTOM_REQUESTS = [
   'zenwave/flowStateGraph',
   'zenwave/flowTrace',
   'zenwave/flowWalk',
+  'zenwave/conceptAt',
+  'zenwave/workspaceStatus',
 ];
 
 const checkoutUri = 'file:///workspace/checkout.zfl';
@@ -284,6 +286,19 @@ describe('Node IPC entry point', { timeout: 120_000 }, () => {
 
     const organized = await server.connection.sendRequest('zenwave/organizeZflServices', { uri: checkoutUri });
     assert.ok(organized === null || typeof organized === 'string');
+  });
+
+  test('zenwave/workspaceStatus and zenwave/conceptAt answer when the manifest cannot be opened', async () => {
+    const status = await server.connection.sendRequest('zenwave/workspaceStatus', {});
+    assert.equal(status.state, 'failed', JSON.stringify(status));
+    assert.equal(status.manifestUri, 'file:///workspace/zenwave-architecture.yml');
+    assert.equal(typeof status.message, 'string');
+    const concepts = await server.connection.sendRequest('zenwave/conceptAt', {
+      uri: checkoutUri,
+      position: { line: 0, character: 0 },
+    });
+    assert.deepEqual(concepts, { concepts: [], truncated: false, architectureResolved: false });
+    await assert.rejects(server.connection.sendRequest('zenwave/conceptAt', {}), /uri is required/);
   });
 
   test('zenwave/eventFlowViews returns the laid-out flow and service view models', async () => {

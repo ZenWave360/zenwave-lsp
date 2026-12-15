@@ -3,7 +3,7 @@ package io.zenwave360.lsp.jvm
 import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.DocumentSymbolRef
-import io.zenwave360.lsp.core.architecture.ArchitectureConceptRef
+import io.zenwave360.lsp.core.architecture.ArchitectureRequestsJson
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
 import io.zenwave360.lsp.core.index.IndexStatusJson
@@ -28,6 +28,7 @@ import org.eclipse.lsp4j.CompletionList
 import org.eclipse.lsp4j.CompletionOptions
 import org.eclipse.lsp4j.CompletionParams
 import org.eclipse.lsp4j.DefinitionParams
+import com.google.gson.JsonObject
 import org.eclipse.lsp4j.DidChangeConfigurationParams
 import org.eclipse.lsp4j.DidChangeTextDocumentParams
 import org.eclipse.lsp4j.DidChangeWatchedFilesParams
@@ -95,10 +96,10 @@ interface ZenwaveCustomRequests {
     fun organizeZflServices(request: OrganizeZflServicesRequest): CompletableFuture<String?>
 
     @JsonRequest("zenwave/conceptAt")
-    fun conceptAt(request: ConceptAtRequest): CompletableFuture<List<ArchitectureConceptRef>>
+    fun conceptAt(request: ConceptAtRequest): CompletableFuture<JsonElement>
 
     @JsonRequest("zenwave/workspaceStatus")
-    fun workspaceStatus(): CompletableFuture<WorkspaceStatusDto>
+    fun workspaceStatus(): CompletableFuture<JsonElement>
 
     /**
      * Whether the background reference index (NAV-R20) is still being built: `{state: "idle" | "indexing" | "ready",
@@ -203,6 +204,8 @@ class ZenwaveLspServer(
                     ZenwaveResourceSettings(
                         remoteManifestName = options.remoteManifestName,
                         allowedDomains = options.allowedDomains,
+                        manifestSource = options.manifestSource,
+                        manifestSourceFallback = options.manifestSourceFallback,
                     )
                 )
                 options.remoteManifestNameWarning?.let { warning ->
@@ -212,8 +215,8 @@ class ZenwaveLspServer(
             watchesFilesDynamically = params.capabilities?.workspace?.didChangeWatchedFiles?.dynamicRegistration == true
             pluginCatalogueFrom(params.initializationOptions)?.let(::replacePluginCatalogue)
             initializationOptions?.projectManifestUri?.let { manifestUri ->
-                server.expectProjectManifest(manifestUri)
-                runBlocking { server.openWorkspace(manifestUri) }
+                val revision = server.expectProjectManifest(manifestUri)
+                runBlocking { server.openWorkspace(manifestUri, revision) }
             }
             // Not awaited: the first pass of the reference index runs behind the requests that follow (NAV-R20).
             server.startBackgroundIndex(workspaceFolderUris(params))
@@ -444,27 +447,17 @@ class ZenwaveLspServer(
             server.organizeZflServices(request.uri, modeOrNull(request.mode))
         }
 
-    override fun conceptAt(request: ConceptAtRequest): CompletableFuture<List<ArchitectureConceptRef>> =
+    override fun conceptAt(request: ConceptAtRequest): CompletableFuture<JsonElement> =
         CompletableFuture.supplyAsync {
             runBlocking {
-                when {
-                    request.semanticPath != null -> server.conceptsAt(
-                        DocumentSymbolRef(
-                            uri = request.uri,
-                            semanticPath = request.semanticPath,
-                        ),
-                    )
-                    request.position != null -> server.conceptsAt(
-                        request.uri,
-                        DtoMapper.toPosition(request.position),
-                    )
-                    else -> emptyList()
-                }
+                val position = request.position?.let { DtoMapper.toPosition(it) }
+                JsonParser.parseString(ArchitectureRequestsJson.conceptAt(server.conceptAt(request.uri, request.semanticPath, position)))
             }
         }
 
-    override fun workspaceStatus(): CompletableFuture<WorkspaceStatusDto> =
-        CompletableFuture.completedFuture(server.workspaceStatus().toDto())
+    override fun workspaceStatus(): CompletableFuture<JsonElement> =
+        CompletableFuture.completedFuture(JsonParser.parseString(ArchitectureRequestsJson.workspaceStatus(server.workspaceStatus())))
+
     override fun eventFlowViews(request: TextDocumentRequest): CompletableFuture<JsonElement> =
         answer {
             val uri = requireTextDocumentUri(request.textDocument)
@@ -550,22 +543,45 @@ class ZenwaveLspServer(
     private fun requireTextDocumentUri(textDocument: TextDocumentIdentifier?): String =
         textDocument?.uri ?: throw InvalidRequestParamsException("textDocument.uri is required")
 
+    /** A settings change that carries a new `zenwave.projectManifestUri` switches to it; anything else is ignored. */
     override fun didChangeConfiguration(params: DidChangeConfigurationParams) {
+        val settings = params.settings as? JsonObject ?: return
+        val wanted = settings.getAsJsonObject("zenwave")?.get("projectManifestUri")
+            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+        server.manifestSwitchedBy(wanted)?.let(::reloadWorkspace)
     }
 
+    /** Builds the architecture again, then publishes the diagnostics of the open documents again. */
+    private fun reloadWorkspace(manifestUri: String) {
+        val revision = server.expectProjectManifest(manifestUri)
+        // One reload at a time, in the order asked. A reload that a newer one overtook is dropped by the revision.
+        synchronized(reloadLock) {
+            reloadChain = reloadChain.thenRunAsync {
+                try {
+                    runBlocking { server.reloadWorkspace(manifestUri, revision) }.forEach(::publishDiagnosticsIfHandled)
+                } catch (failure: Exception) {
+                    client?.logMessage(MessageParams(MessageType.Warning, "Could not reload the workspace manifest: ${failure.message}"))
+                }
+            }
+        }
+    }
+
+    private val reloadLock = Any()
+    private var reloadChain: CompletableFuture<Void?> = CompletableFuture.completedFuture(null)
+
     override fun didChangeWatchedFiles(params: DidChangeWatchedFilesParams) {
-        val linking = server.workspaceFilesChanged(
-            params.changes.map { change ->
-                WatchedFileChange(
-                    change.uri,
-                    when (change.type) {
-                        FileChangeType.Created -> WatchedFileChangeKind.CREATED
-                        FileChangeType.Deleted -> WatchedFileChangeKind.DELETED
-                        else -> WatchedFileChangeKind.CHANGED
-                    },
-                )
-            },
-        )
+        val changes = params.changes.map { change ->
+            WatchedFileChange(
+                change.uri,
+                when (change.type) {
+                    FileChangeType.Created -> WatchedFileChangeKind.CREATED
+                    FileChangeType.Deleted -> WatchedFileChangeKind.DELETED
+                    else -> WatchedFileChangeKind.CHANGED
+                },
+            )
+        }
+        server.manifestTouchedBy(changes)?.let(::reloadWorkspace)
+        val linking = server.workspaceFilesChanged(changes)
         // FV-R2: a ZDL changed on disk is read again by the open flows that link it
         linking.forEach { publishLinkDiagnostics(it, LINK_DEBOUNCE_MS) }
     }
@@ -598,7 +614,7 @@ class ZenwaveLspServer(
                         extensions = it.extensions
                     )
                 },
-                "customRequests" to (CustomRequestMethods.ALL + listOf("zenwave/conceptAt", "zenwave/workspaceStatus")),
+                "customRequests" to CustomRequestMethods.ALL,
                 "customNotifications" to ZenwaveCustomNotifications.ALL,
                 "previewModes" to true,
                 "organizeModes" to true,
