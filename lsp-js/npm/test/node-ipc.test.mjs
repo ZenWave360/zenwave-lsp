@@ -814,6 +814,202 @@ describe('zenwave/statResource and zenwave/readResource (AR-R4, AR-R5, AR-R6, AR
   });
 });
 
+describe('zenwave/credential (AR-R7, decision 0008)', { timeout: 120_000 }, () => {
+  const TOKEN = 'tok-7f3a91c2';
+  let http;
+  let elsewhere;
+  let origin;
+  let elsewhereOrigin;
+  let manifestUri;
+  let server;
+  let plainServer;
+  const contentRequests = [];
+  const elsewhereHeaders = [];
+  const asked = [];
+  let answer;
+
+  const manifest = (base) => [
+    'config:',
+    '  contentResolution: [git]',
+    '  sources:',
+    '    git:',
+    '      provider: generic',
+    `      server: ${base}`,
+    '      contentUrlExpression: "${server}/${owner.id}/raw/${content.path}"',
+    'domains:',
+    '  sales:',
+    '    services:',
+    '      orders:',
+    '        id: orders',
+    '        version: 1.0.0',
+    '        artifacts:',
+    '          - { type: openapi, path: openapi.yml, version: 0.1.0 }',
+    '          - { type: openapi, path: moved.yml, version: 0.1.0 }',
+    '',
+  ].join('\n');
+
+  async function start(capability) {
+    const started = startServer(['--node-ipc']);
+    started.connection.onRequest('zenwave/credential', (params) => {
+      asked.push({ capability, params });
+      return answer(params);
+    });
+    await started.connection.sendRequest('initialize', {
+      processId: process.pid,
+      rootUri: null,
+      capabilities: {},
+      initializationOptions: {
+        zenwave: { projectManifestUri: manifestUri, ...(capability ? { clientCapabilities: { credentialRequest: true } } : {}) },
+      },
+    });
+    await started.connection.sendNotification('initialized', {});
+    return started;
+  }
+
+  before(async () => {
+    elsewhere = createServer((request, response) => {
+      elsewhereHeaders.push({ ...request.headers });
+      response.writeHead(200, { 'content-type': 'text/plain' });
+      response.end('moved: true\n');
+    });
+    await new Promise((resolve) => elsewhere.listen(0, '127.0.0.1', resolve));
+    elsewhereOrigin = `http://127.0.0.1:${elsewhere.address().port}`;
+    http = createServer((request, response) => {
+      if (request.url === '/arch/.zenwave-manifest.yml') {
+        response.writeHead(200);
+        response.end(manifest(origin));
+        return;
+      }
+      contentRequests.push({ url: request.url, key: request.headers['x-test-key'] ?? null });
+      if (request.headers['x-test-key'] !== TOKEN) {
+        response.writeHead(401);
+        response.end('unauthorised');
+      } else if (request.url === '/orders/raw/moved.yml') {
+        response.writeHead(302, { location: `${elsewhereOrigin}/landing.yml` });
+        response.end();
+      } else {
+        response.writeHead(200);
+        response.end('openapi: 3.0.0\n');
+      }
+    });
+    await new Promise((resolve) => http.listen(0, '127.0.0.1', resolve));
+    origin = `http://127.0.0.1:${http.address().port}`;
+    manifestUri = `${origin}/arch/.zenwave-manifest.yml`;
+    server = await start(true);
+    plainServer = await start(false);
+  });
+
+  after(() => {
+    for (const started of [server, plainServer]) if (started && started.child.exitCode === null) started.child.kill();
+    http.close();
+    elsewhere.close();
+  });
+
+  const read = (started, uri) => started.connection.sendRequest('zenwave/readResource', { uri });
+
+  test('without the capability nothing is asked and the refusal stands', async () => {
+    answer = () => ({ type: 'HEADER', key: 'x-test-key', value: TOKEN });
+    await assert.rejects(read(plainServer, 'zenwave:/orders/0.1.0/openapi.yml'), (error) => error.data.kind === 'resourceUnresolved');
+    assert.deepEqual(asked, []);
+    assert.ok(contentRequests.every((request) => request.key === null));
+  });
+
+  test('a refusal is asked once, retried once with the answer, and the content is returned', async () => {
+    answer = () => ({ type: 'HEADER', key: 'x-test-key', value: TOKEN });
+    contentRequests.length = 0;
+    const content = await read(server, 'zenwave:/orders/0.1.0/openapi.yml');
+    assert.equal(content.content, 'openapi: 3.0.0\n');
+    assert.deepEqual(asked.map((entry) => entry.params), [
+      { uri: `${origin}/orders/raw/openapi.yml`, origin, attempt: 'initial', status: 401 },
+    ]);
+    const forThis = contentRequests.filter((request) => request.url === '/orders/raw/openapi.yml');
+    assert.deepEqual(forThis.map((request) => request.key), [null, TOKEN]);
+    // The session keeps the content, not the question.
+    await read(server, 'zenwave:/orders/0.1.0/openapi.yml');
+    assert.equal(asked.length, 1);
+  });
+
+  test('a redirect to another origin does not carry the credential', async () => {
+    asked.length = 0;
+    answer = () => ({ type: 'HEADER', key: 'x-test-key', value: TOKEN });
+    const content = await read(server, 'zenwave:/orders/0.1.0/moved.yml');
+    assert.equal(content.content, 'moved: true\n');
+    assert.equal(elsewhereHeaders.length, 1);
+    assert.equal(elsewhereHeaders[0]['x-test-key'], undefined);
+    assert.deepEqual(asked.map((entry) => entry.params.origin), [origin]);
+  });
+});
+
+describe('zenwave/credential declined or refused (AR-R6, AR-R7)', { timeout: 120_000 }, () => {
+  const TOKEN = 'tok-b41d0e55';
+  let http;
+  let origin;
+  let server;
+  const asked = [];
+  let answer = () => null;
+
+  before(async () => {
+    http = createServer((request, response) => {
+      if (request.url === '/arch/.zenwave-manifest.yml') {
+        response.writeHead(200);
+        response.end([
+          'config:', '  contentResolution: [git]', '  sources:', '    git:', '      provider: generic',
+          `      server: ${origin}`, '      contentUrlExpression: "${server}/${owner.id}/raw/${content.path}?private_token=' + TOKEN + '"',
+          'domains:', '  sales:', '    services:', '      orders:', '        id: orders', '        version: 1.0.0',
+          '        artifacts:', '          - { type: openapi, path: openapi.yml, version: 0.1.0 }', '',
+        ].join('\n'));
+        return;
+      }
+      response.writeHead(403);
+      response.end(`forbidden ${request.url}`);
+    });
+    await new Promise((resolve) => http.listen(0, '127.0.0.1', resolve));
+    origin = `http://127.0.0.1:${http.address().port}`;
+    server = startServer(['--node-ipc']);
+    server.connection.onRequest('zenwave/credential', (params) => {
+      asked.push(params);
+      return answer(params);
+    });
+    await server.connection.sendRequest('initialize', {
+      processId: process.pid,
+      rootUri: null,
+      capabilities: {},
+      initializationOptions: { zenwave: { projectManifestUri: `${origin}/arch/.zenwave-manifest.yml`, clientCapabilities: { credentialRequest: true } } },
+    });
+    await server.connection.sendNotification('initialized', {});
+  });
+
+  after(() => {
+    if (server.child.exitCode === null) server.child.kill();
+    http.close();
+  });
+
+  const read = () => server.connection.sendRequest('zenwave/readResource', { uri: 'zenwave:/orders/0.1.0/openapi.yml' });
+
+  test('a null answer lists the candidate as refused, without a credential in the error', async () => {
+    answer = () => null;
+    await assert.rejects(read(), (error) => {
+      assert.equal(error.data.kind, 'resourceUnresolved');
+      assert.match(error.data.candidates[0].message, /^refused/);
+      assert.ok(!JSON.stringify(error).includes(TOKEN), JSON.stringify(error));
+      return true;
+    });
+    assert.deepEqual(asked.map((params) => params.attempt), ['initial']);
+  });
+
+  test('a credential that is refused again is asked about once more with attempt rejected', async () => {
+    asked.length = 0;
+    const secret = 'wrong-91ab77c0';
+    answer = () => ({ type: 'QUERY', key: 'access', value: secret });
+    await assert.rejects(read(), (error) => {
+      assert.ok(!JSON.stringify(error).includes(secret), JSON.stringify(error));
+      return true;
+    });
+    assert.deepEqual(asked.map((params) => params.attempt), ['initial', 'rejected']);
+    assert.equal(asked[1].status, 403);
+  });
+});
+
 describe('A workspace-resolved entry answers with its file: URI (AR-R4)', { timeout: 120_000 }, () => {
   let server;
   let dir;

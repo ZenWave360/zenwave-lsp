@@ -63,6 +63,8 @@ data class ZenwaveInitializationOptions(
     val remoteManifestNameWarning: String? = null,
     val manifestSource: String? = null,
     val manifestSourceFallback: Boolean = true,
+    /** `clientCapabilities.credentialRequest`: the client answers `zenwave/credential` (AR-R7). */
+    val credentialRequest: Boolean = false,
 )
 
 /**
@@ -359,6 +361,10 @@ class ZenwaveJsLanguageServer(
 
     fun initialize(params: dynamic): dynamic {
         initializationOptions = parseInitializationOptions(if (isPresent(params)) params.initializationOptions else null)
+        // AR-R7: asked only when the client opted in.
+        if (initializationOptions?.credentialRequest == true && isPresent(connection.sendRequest)) {
+            server.credentials.delegate = ConnectionCredentialProvider(connection)
+        }
         initializationOptions?.let { options ->
             server.applyResourceSettings(
                 ZenwaveResourceSettings(
@@ -726,8 +732,14 @@ internal fun parseInitializationOptions(initializationOptions: dynamic): Zenwave
     val allowedDomains = stringListOrNull(zenwave.allowedDomains)
     val manifestSource = stringOrNull(zenwave.manifestSource)?.takeIf { it.isNotBlank() }
     val manifestSourceFallback = booleanOrNull(zenwave.manifestSourceFallback)
+    val capabilities = zenwave.clientCapabilities
+    val credentialRequest = if (isPresent(capabilities) && jsTypeOf(capabilities) == "object") {
+        booleanOrNull(capabilities.credentialRequest)
+    } else {
+        null
+    }
     if (projectManifestUri == null && requestedName == null && allowedDomains == null &&
-        manifestSource == null && manifestSourceFallback == null
+        manifestSource == null && manifestSourceFallback == null && credentialRequest == null
     ) {
         return null
     }
@@ -739,6 +751,7 @@ internal fun parseInitializationOptions(initializationOptions: dynamic): Zenwave
         remoteManifestNameWarning = name.warning,
         manifestSource = manifestSource,
         manifestSourceFallback = manifestSourceFallback ?: true,
+        credentialRequest = credentialRequest == true,
     )
 }
 

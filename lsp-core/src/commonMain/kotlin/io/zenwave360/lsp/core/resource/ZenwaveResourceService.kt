@@ -3,6 +3,7 @@ package io.zenwave360.lsp.core.resource
 import io.zenwave360.architecture.manifest.ManifestResourceLoadResult
 import io.zenwave360.architecture.manifest.ZenWaveManifest
 import io.zenwave360.architecture.manifest.ZenWaveManifestLoader
+import io.zenwave360.jsonrefparser.model.AuthenticationValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
@@ -62,6 +63,12 @@ class ZenwaveResourceService(
     private val settings: ZenwaveResourceSettings = ZenwaveResourceSettings(),
     /** Absolute `http(s)` reads. Does not follow redirects; [AbsoluteHttpReads] checks each hop. */
     private val absoluteHttp: AbsoluteHttpFetch = platformAbsoluteHttpFetch(),
+    /** AR-R7: asked for a credential when a source refuses a fetch. Null, or not [CredentialProvider.enabled], never asks. */
+    private val credentials: CredentialProvider? = null,
+    /** The loader for one credentialed retry. It is built for that fetch and dropped with it. */
+    private val credentialLoader: (List<AuthenticationValue>) -> ZenWaveManifestLoader = {
+        ZenWaveManifestLoader(credentialedLoaders(it), archiveEntryLoader = null)
+    },
 ) {
     private class Served(val address: String, val content: String, val source: ResourceSource)
 
@@ -182,9 +189,84 @@ class ZenwaveResourceService(
         if (isRemoteManifest(key)) return fetchManifest(key)
         absoluteEntry(key)?.let { return fetchAbsolute(it) }
         val allowed = preAuthorized ?: authorize(key)
-        val result = ZenwaveResources.load(loader, manifest, allowed, settings.loadOptions)
-        return servedFrom(allowed.address.address, result, rememberReference = allowed.declared == null)
+        val first = ZenwaveResources.load(loader, manifest, allowed, settings.loadOptions)
+        val provider = credentials?.takeIf { it.enabled }
+        if (first.content != null || provider == null) {
+            return servedFrom(allowed.address.address, first, rememberReference = allowed.declared == null)
+        }
+        val attempt = withCredentials(provider, allowed, first)
+        return servedFrom(
+            allowed.address.address,
+            attempt.result,
+            rememberReference = allowed.declared == null,
+            declined = attempt.declined,
+            secrets = attempt.secrets,
+        )
     }
+
+    private class CredentialedLoad(val result: ManifestResourceLoadResult, val declined: Set<Int>, val secrets: List<String>)
+
+    private class Refusal(val index: Int, val origin: String, val uri: String, val status: Int)
+
+    /**
+     * AR-R7. The sources that refused [first] with 401, 403 or (a Git source) 404 are each asked once for the credential of
+     * their origin. The load is retried once with the answers, each matching its own origin only. An origin that refuses
+     * again is asked once more with `attempt: "rejected"`, and the load is retried once if that gave a credential.
+     * Nothing answered is stored: the loaders built here and the answers go out of scope when this returns.
+     */
+    private suspend fun withCredentials(
+        provider: CredentialProvider,
+        allowed: ResourceCheck.Allowed,
+        first: ManifestResourceLoadResult,
+    ): CredentialedLoad {
+        val granted = linkedMapOf<String, Credential>()
+        val declined = mutableSetOf<String>()
+        val secrets = mutableListOf<String>()
+        var result = first
+        var refusals = refusalsOf(first)
+        for (attempt in CredentialAttempt.entries) {
+            val pending = refusals.filter { it.origin !in declined }
+                .filter { if (attempt == CredentialAttempt.INITIAL) it.origin !in granted else it.origin in granted }
+                .distinctBy { it.origin }
+            if (pending.isEmpty()) break
+            var changed = false
+            for (refusal in pending) {
+                val answer = provider.ask(CredentialRequest(redact(refusal.uri), refusal.origin, attempt, refusal.status))
+                if (answer == null) {
+                    declined += refusal.origin
+                    changed = changed || granted.remove(refusal.origin) != null
+                } else {
+                    granted[refusal.origin] = answer
+                    secrets += answer.value
+                    changed = true
+                }
+            }
+            if (!changed || granted.isEmpty()) break
+            val loaderWith = credentialLoader(granted.map { (origin, credential) -> CredentialOrigins.authentication(origin, credential) })
+            result = try {
+                ZenwaveResources.load(loaderWith, manifest, allowed, settings.loadOptions)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                val detail = scrub(error.message ?: error::class.simpleName.orEmpty(), secrets)
+                throw ResourceRequestException(ResourceFailureKind.UNRESOLVED, redact("Cannot read ${allowed.address.address}: $detail"))
+            }
+            if (result.content != null) break
+            refusals = refusalsOf(result)
+        }
+        val declinedIndexes = refusalsOf(result).filter { it.origin in declined }.map { it.index }.toSet()
+        return CredentialedLoad(result, declinedIndexes, secrets)
+    }
+
+    /** The candidates refused with 401 or 403, or with 404 when the candidate is a Git source (GitHub and GitLab answer 404 for private content). */
+    private fun refusalsOf(result: ManifestResourceLoadResult): List<Refusal> =
+        result.candidates.mapIndexedNotNull { index, candidate ->
+            val message = result.candidateErrors.getOrNull(index) ?: return@mapIndexedNotNull null
+            val status = HTTP_STATUS.find(message)?.groupValues?.get(1)?.toIntOrNull() ?: return@mapIndexedNotNull null
+            val refused = status == 401 || status == 403 || (status == 404 && candidate.source == "git")
+            val origin = CredentialOrigins.of(candidate.uri)
+            if (refused && origin != null) Refusal(index, origin, candidate.referenceUri(), status) else null
+        }
 
     /** AR-Q4. The domain check inside [ZenwaveResources.loadAbsolute] runs before the fetch, so a refusal requests nothing. */
     private suspend fun fetchAbsolute(entry: DeclaredResource): Served {
@@ -199,22 +281,35 @@ class ZenwaveResourceService(
         return servedFrom(entry.path, result, rememberReference = false)
     }
 
-    private suspend fun servedFrom(address: String, result: ManifestResourceLoadResult, rememberReference: Boolean): Served {
+    private suspend fun servedFrom(
+        address: String,
+        result: ManifestResourceLoadResult,
+        rememberReference: Boolean,
+        /** Candidates whose credential the client declined (AR-R6: listed as refused). */
+        declined: Set<Int> = emptySet(),
+        /** Credential values to remove from every text, in case a loader echoed one. */
+        secrets: List<String> = emptyList(),
+    ): Served {
         val content = result.content
         if (content == null) {
             val candidates = result.candidates.mapIndexed { index, candidate ->
+                val detail = (
+                    result.candidateErrors.getOrNull(index)
+                        ?: if (index == result.candidates.lastIndex) result.finalError else null
+                    )?.let { redact(scrub(it, secrets)) }
                 ResourceCandidate(
                     source = candidate.source,
-                    url = redact(candidate.referenceUri()),
-                    message = (
-                        result.candidateErrors.getOrNull(index)
-                            ?: if (index == result.candidates.lastIndex) result.finalError else null
-                        )?.let(::redact),
+                    url = redact(scrub(candidate.referenceUri(), secrets)),
+                    message = if (index in declined) {
+                        "refused: no credential was supplied" + (detail?.let { " ($it)" } ?: "")
+                    } else {
+                        detail
+                    },
                 )
             }
             throw ResourceRequestException(
                 ResourceFailureKind.UNRESOLVED,
-                redact("Cannot read $address: ${result.errorMessage ?: "no source produced the content"}"),
+                redact(scrub("Cannot read $address: ${result.errorMessage ?: "no source produced the content"}", secrets)),
                 candidates,
             )
         }
@@ -268,6 +363,23 @@ class ZenwaveResourceService(
         ResourceRequestException(ResourceFailureKind.NOT_DECLARED, "The address is not served: $reason")
 
     internal companion object {
+        private val HTTP_STATUS = Regex("""\bHTTP (\d{3})\b""")
+
+        /** Removes each credential value, as written, percent-encoded, and without a scheme word (`Bearer x`), from [text]. */
+        fun scrub(text: String, secrets: List<String>): String =
+            secrets.flatMap { listOf(it, it.substringAfterLast(' ')) }.filter { it.length >= 4 }.distinct()
+                .sortedByDescending { it.length }.fold(text) { acc, secret ->
+                acc.replace(secret, "<redacted>").replace(percentEncode(secret), "<redacted>")
+            }
+
+        private fun percentEncode(value: String): String = buildString {
+            for (byte in value.encodeToByteArray()) {
+                val c = byte.toInt() and 0xff
+                if (c.toChar().isLetterOrDigit() && c < 128 || c.toChar() in "-._~") append(c.toChar())
+                else append('%').append(c.toString(16).uppercase().padStart(2, '0'))
+            }
+        }
+
         private val REF_VALUE = Regex("""\${'$'}ref["']?\s*:\s*(?:"([^"]*)"|'([^']*)'|([^\s,}"']+))""")
         private val LINK_TARGET = Regex("""\]\(\s*<?([^)\s>]+)""")
 

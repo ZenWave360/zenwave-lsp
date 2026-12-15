@@ -26,6 +26,8 @@ data class ZenwaveInitializationOptions(
     val remoteManifestNameWarning: String? = null,
     val manifestSource: String? = null,
     val manifestSourceFallback: Boolean = true,
+    /** `clientCapabilities.credentialRequest`: the client answers `zenwave/credential` (AR-R7). */
+    val credentialRequest: Boolean = false,
 )
 
 internal fun parseZenwaveInitializationOptions(initializationOptions: Any?): ZenwaveInitializationOptions? {
@@ -36,8 +38,9 @@ internal fun parseZenwaveInitializationOptions(initializationOptions: Any?): Zen
     val allowedDomains = zenwave["allowedDomains"].asStringListOrNull()
     val manifestSource = zenwave["manifestSource"].asStringOrNull()?.takeIf { it.isNotBlank() }
     val manifestSourceFallback = zenwave["manifestSourceFallback"].asBooleanOrNull()
+    val credentialRequest = zenwave["clientCapabilities"].asJsonObject()?.get("credentialRequest").asBooleanOrNull()
     if (projectManifestUri == null && requestedName == null && allowedDomains == null &&
-        manifestSource == null && manifestSourceFallback == null
+        manifestSource == null && manifestSourceFallback == null && credentialRequest == null
     ) {
         return null
     }
@@ -49,6 +52,7 @@ internal fun parseZenwaveInitializationOptions(initializationOptions: Any?): Zen
         remoteManifestNameWarning = name.warning,
         manifestSource = manifestSource,
         manifestSourceFallback = manifestSourceFallback ?: true,
+        credentialRequest = credentialRequest == true,
     )
 }
 

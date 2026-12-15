@@ -1507,4 +1507,62 @@ flow CheckoutFlow {
             assertTrue(loaded.none { it.endsWith("openapi.yml") }, "$loaded")
         }
     }
+
+    /** AR-R7: `zenwave/credential` is asked over the connection only when the client opted in. */
+    @Test
+    fun theCredentialRequestIsSentOnlyWhenTheClientOptedIn(): Promise<Unit> {
+        fun connectionAnswering(sent: MutableList<dynamic>, answer: dynamic): RecordingConnection {
+            val recording = RecordingConnection()
+            recording.connection["sendRequest"] = { method: String, params: dynamic ->
+                sent.add(jsonObject("method" to method, "params" to params))
+                val promise: dynamic = js("Promise")
+                promise.resolve(answer)
+            }
+            return recording
+        }
+        val request = io.zenwave360.lsp.core.resource.CredentialRequest(
+            "https://git.example.org/a/openapi.yml", "https://git.example.org",
+            io.zenwave360.lsp.core.resource.CredentialAttempt.REJECTED, 403,
+        )
+        return GlobalScope.promise {
+            val sent = mutableListOf<dynamic>()
+            val on = connectionAnswering(sent, jsonObject("type" to "HEADER", "key" to "X-Key", "value" to "v-1234567"))
+            val core = defaultCoreLanguageServer()
+            ZenwaveJsLanguageServer(core, on.connection, "1.2.3-test").initialize(
+                jsonObject("initializationOptions" to jsonObject("zenwave" to jsonObject("clientCapabilities" to jsonObject("credentialRequest" to true)))),
+            )
+            assertTrue(core.credentials.enabled)
+            val credential = core.credentials.ask(request)
+            assertEquals("X-Key", credential?.key)
+            assertEquals(io.zenwave360.lsp.core.resource.CredentialType.HEADER, credential?.type)
+            assertEquals("zenwave/credential", sent.single().method)
+            assertEquals("rejected", sent.single().params.attempt)
+            assertEquals(403, sent.single().params.status)
+            assertEquals("https://git.example.org", sent.single().params.origin)
+
+            val offCore = defaultCoreLanguageServer()
+            ZenwaveJsLanguageServer(offCore, on.connection, "1.2.3-test").initialize(
+                jsonObject("initializationOptions" to jsonObject("zenwave" to jsonObject("remoteManifestName" to "m.yml"))),
+            )
+            assertEquals(false, offCore.credentials.enabled)
+
+            val declined = defaultCoreLanguageServer()
+            ZenwaveJsLanguageServer(declined, connectionAnswering(mutableListOf(), null).connection, "1.2.3-test").initialize(
+                jsonObject("initializationOptions" to jsonObject("zenwave" to jsonObject("clientCapabilities" to jsonObject("credentialRequest" to true)))),
+            )
+            assertNull(declined.credentials.ask(request))
+        }
+    }
+
+    @Test
+    fun parsesTheCredentialRequestCapability() {
+        assertEquals(
+            true,
+            parseInitializationOptions(jsonObject("zenwave" to jsonObject("clientCapabilities" to jsonObject("credentialRequest" to true))))?.credentialRequest,
+        )
+        assertEquals(
+            false,
+            parseInitializationOptions(jsonObject("zenwave" to jsonObject("projectManifestUri" to "file:///a.yml")))?.credentialRequest,
+        )
+    }
 }

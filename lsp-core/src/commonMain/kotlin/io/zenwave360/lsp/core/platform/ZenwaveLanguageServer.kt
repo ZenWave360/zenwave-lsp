@@ -38,6 +38,7 @@ import kotlinx.coroutines.CompletableDeferred
 import io.zenwave360.lsp.core.visualization.SavedPoint
 import io.zenwave360.lsp.core.visualization.DocumentFailureKind
 import io.zenwave360.lsp.core.visualization.DocumentRequestException
+import io.zenwave360.lsp.core.resource.CredentialRelay
 import io.zenwave360.language.eventflow.view.FlowLanes
 import io.zenwave360.lsp.core.visualization.EventFlowViews
 import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
@@ -66,8 +67,10 @@ class ZenwaveLanguageServer(
     private val sessionStore: DocumentSessionStore,
     private val crossReferenceIndex: CrossReferenceIndex,
     architecturePlane: WorkspaceArchitecturePlane? = null,
+    /** AR-R7: filled by the transport when the client opts in to `zenwave/credential`; empty, nothing is ever asked. */
+    val credentials: CredentialRelay = CredentialRelay(),
     private val workspaceOpener: suspend (String, ZenwaveResourceSettings) -> WorkspaceArchitecturePlane = { manifestUri, settings ->
-        WorkspaceArchitecturePlane.open(manifestUri, resourceSettings = settings)
+        WorkspaceArchitecturePlane.open(manifestUri, resourceSettings = settings, credentials = credentials)
     },
     /** Reads documents that are not open, for conceptualHierarchy. Absolute `http(s)` URIs do not use this. */
     private val documentReader: DocumentReader = LoaderDocumentReader(),

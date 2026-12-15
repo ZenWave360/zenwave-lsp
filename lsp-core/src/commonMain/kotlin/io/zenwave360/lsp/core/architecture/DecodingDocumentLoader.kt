@@ -2,6 +2,7 @@ package io.zenwave360.lsp.core.architecture
 
 import io.zenwave360.jsonrefparser.io.DocumentLoader
 import io.zenwave360.jsonrefparser.io.defaultLoaders
+import io.zenwave360.jsonrefparser.model.AuthenticationValue
 import io.zenwave360.lsp.core.platform.LoaderDocumentReader
 import io.zenwave360.lsp.core.resource.ZenwaveResourceService
 
@@ -162,4 +163,5 @@ internal class DecodingDocumentLoader(
 }
 
 /** The platform loaders, each decoding a `file:` URI once before it reads. */
-internal fun decodingLoaders(): List<DocumentLoader> = defaultLoaders().map(::DecodingDocumentLoader)
+internal fun decodingLoaders(auth: List<AuthenticationValue> = emptyList()): List<DocumentLoader> =
+    defaultLoaders(auth).map(::DecodingDocumentLoader)

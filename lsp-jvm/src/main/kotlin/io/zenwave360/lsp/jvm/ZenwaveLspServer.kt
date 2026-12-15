@@ -188,17 +188,23 @@ class ZenwaveLspServer(
     private var client: LanguageClient? = null
     private var shutdownRequested = false
     private var watchesFilesDynamically = false
+    private var pendingCredentialRequests: ZenwaveLanguageClient? = null
     internal var initializationOptions: ZenwaveInitializationOptions? = null
         private set
 
     override fun connect(client: LanguageClient) {
         this.client = client
+        pendingCredentialRequests = (client as? ZenwaveLanguageClient)
         server.log = { message -> client.logMessage(MessageParams(MessageType.Warning, message)) }
     }
 
     override fun initialize(params: InitializeParams): CompletableFuture<InitializeResult> =
         CompletableFuture.supplyAsync {
             initializationOptions = parseZenwaveInitializationOptions(params.initializationOptions)
+            // AR-R7: asked only when the client opted in, and only over a connection that can carry the request.
+            if (initializationOptions?.credentialRequest == true) {
+                pendingCredentialRequests?.let { server.credentials.delegate = ClientCredentialProvider(it) }
+            }
             initializationOptions?.let { options ->
                 server.applyResourceSettings(
                     ZenwaveResourceSettings(
