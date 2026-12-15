@@ -215,8 +215,8 @@ class ZenwaveLspServer(
             watchesFilesDynamically = params.capabilities?.workspace?.didChangeWatchedFiles?.dynamicRegistration == true
             pluginCatalogueFrom(params.initializationOptions)?.let(::replacePluginCatalogue)
             initializationOptions?.projectManifestUri?.let { manifestUri ->
-                server.expectProjectManifest(manifestUri)
-                runBlocking { server.openWorkspace(manifestUri) }
+                val revision = server.expectProjectManifest(manifestUri)
+                runBlocking { server.openWorkspace(manifestUri, revision) }
             }
             // Not awaited: the first pass of the reference index runs behind the requests that follow (NAV-R20).
             server.startBackgroundIndex(workspaceFolderUris(params))

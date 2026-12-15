@@ -383,8 +383,7 @@ class ZenwaveJsLanguageServer(
             }
         }
         initializationOptions?.projectManifestUri?.let { manifestUri ->
-            server.expectProjectManifest(manifestUri)
-            openWorkspace(manifestUri)
+            openWorkspace(manifestUri, server.expectProjectManifest(manifestUri))
         }
         watchesFilesDynamically = isPresent(params) &&
             params.capabilities?.workspace?.didChangeWatchedFiles?.dynamicRegistration == true
@@ -473,10 +472,10 @@ class ZenwaveJsLanguageServer(
     }
 
     @OptIn(DelicateCoroutinesApi::class)
-    private fun openWorkspace(manifestUri: String) {
+    private fun openWorkspace(manifestUri: String, revision: Long? = null) {
         workspaceOpening = GlobalScope.promise {
             try {
-                server.openWorkspace(manifestUri)
+                server.openWorkspace(manifestUri, revision)
             } catch (error: Throwable) {
                 // openWorkspace records a failure itself; anything else must not become an unhandled rejection.
                 val console = connection.console
