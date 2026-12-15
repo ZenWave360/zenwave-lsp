@@ -318,6 +318,9 @@ class ZenwaveJsLanguageServer(
         if (isPresent(connection.onDidChangeWatchedFiles)) {
             connection.onDidChangeWatchedFiles { params: dynamic -> didChangeWatchedFiles(params) }
         }
+        if (isPresent(connection.onDidChangeConfiguration)) {
+            connection.onDidChangeConfiguration { params: dynamic -> didChangeConfiguration(params) }
+        }
         if (isPresent(connection.onInitialized)) {
             connection.onInitialized { registerFileWatchers() }
         }
@@ -390,21 +393,45 @@ class ZenwaveJsLanguageServer(
     }
 
     fun didChangeWatchedFiles(params: dynamic) {
-        val changes = params.changes.unsafeCast<Array<dynamic>>()
-        val linking = server.workspaceFilesChanged(
-            changes.map { change ->
-                WatchedFileChange(
-                    change.uri as String,
-                    when ((change.type as Number).toInt()) {
-                        1 -> WatchedFileChangeKind.CREATED
-                        3 -> WatchedFileChangeKind.DELETED
-                        else -> WatchedFileChangeKind.CHANGED
-                    },
-                )
-            },
-        )
+        val changes = params.changes.unsafeCast<Array<dynamic>>().map { change ->
+            WatchedFileChange(
+                change.uri as String,
+                when ((change.type as Number).toInt()) {
+                    1 -> WatchedFileChangeKind.CREATED
+                    3 -> WatchedFileChangeKind.DELETED
+                    else -> WatchedFileChangeKind.CHANGED
+                },
+            )
+        }
+        server.manifestTouchedBy(changes)?.let(::reloadWorkspace)
+        val linking = server.workspaceFilesChanged(changes)
         // FV-R2: a ZDL changed on disk is read again by the open flows that link it
         linking.forEach { publishLinkDiagnostics(it, LINK_DEBOUNCE_MS) }
+    }
+
+    /** A settings change that carries a new `zenwave.projectManifestUri` switches to it; anything else is ignored. */
+    fun didChangeConfiguration(params: dynamic) {
+        val settings = if (isPresent(params)) params.settings else null
+        val zenwave = if (isPresent(settings)) settings.zenwave else null
+        val wanted = if (isPresent(zenwave)) stringOrNull(zenwave.projectManifestUri) else null
+        server.manifestSwitchedBy(wanted)?.let(::reloadWorkspace)
+    }
+
+    /** Builds the architecture again, then publishes the diagnostics of the open documents again. */
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun reloadWorkspace(manifestUri: String) {
+        server.expectProjectManifest(manifestUri)
+        val previous = workspaceOpening
+        workspaceOpening = GlobalScope.promise {
+            try {
+                previous?.await()
+                server.reloadWorkspace(manifestUri).forEach(::publishDiagnosticsIfHandled)
+            } catch (error: Throwable) {
+                val console = connection.console
+                if (isPresent(console)) console.warn("Could not reload the workspace manifest: ${error.message}")
+            }
+            Unit
+        }
     }
 
     @OptIn(DelicateCoroutinesApi::class)

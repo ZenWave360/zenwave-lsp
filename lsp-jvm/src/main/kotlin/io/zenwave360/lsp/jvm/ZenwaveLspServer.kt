@@ -28,6 +28,7 @@ import org.eclipse.lsp4j.CompletionList
 import org.eclipse.lsp4j.CompletionOptions
 import org.eclipse.lsp4j.CompletionParams
 import org.eclipse.lsp4j.DefinitionParams
+import com.google.gson.JsonObject
 import org.eclipse.lsp4j.DidChangeConfigurationParams
 import org.eclipse.lsp4j.DidChangeTextDocumentParams
 import org.eclipse.lsp4j.DidChangeWatchedFilesParams
@@ -550,22 +551,39 @@ class ZenwaveLspServer(
     private fun requireTextDocumentUri(textDocument: TextDocumentIdentifier?): String =
         textDocument?.uri ?: throw InvalidRequestParamsException("textDocument.uri is required")
 
+    /** A settings change that carries a new `zenwave.projectManifestUri` switches to it; anything else is ignored. */
     override fun didChangeConfiguration(params: DidChangeConfigurationParams) {
+        val settings = params.settings as? JsonObject ?: return
+        val wanted = settings.getAsJsonObject("zenwave")?.get("projectManifestUri")
+            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+        server.manifestSwitchedBy(wanted)?.let(::reloadWorkspace)
+    }
+
+    /** Builds the architecture again, then publishes the diagnostics of the open documents again. */
+    private fun reloadWorkspace(manifestUri: String) {
+        server.expectProjectManifest(manifestUri)
+        CompletableFuture.runAsync {
+            try {
+                runBlocking { server.reloadWorkspace(manifestUri) }.forEach(::publishDiagnosticsIfHandled)
+            } catch (failure: Exception) {
+                client?.logMessage(MessageParams(MessageType.Warning, "Could not reload the workspace manifest: ${failure.message}"))
+            }
+        }
     }
 
     override fun didChangeWatchedFiles(params: DidChangeWatchedFilesParams) {
-        val linking = server.workspaceFilesChanged(
-            params.changes.map { change ->
-                WatchedFileChange(
-                    change.uri,
-                    when (change.type) {
-                        FileChangeType.Created -> WatchedFileChangeKind.CREATED
-                        FileChangeType.Deleted -> WatchedFileChangeKind.DELETED
-                        else -> WatchedFileChangeKind.CHANGED
-                    },
-                )
-            },
-        )
+        val changes = params.changes.map { change ->
+            WatchedFileChange(
+                change.uri,
+                when (change.type) {
+                    FileChangeType.Created -> WatchedFileChangeKind.CREATED
+                    FileChangeType.Deleted -> WatchedFileChangeKind.DELETED
+                    else -> WatchedFileChangeKind.CHANGED
+                },
+            )
+        }
+        server.manifestTouchedBy(changes)?.let(::reloadWorkspace)
+        val linking = server.workspaceFilesChanged(changes)
         // FV-R2: a ZDL changed on disk is read again by the open flows that link it
         linking.forEach { publishLinkDiagnostics(it, LINK_DEBOUNCE_MS) }
     }
