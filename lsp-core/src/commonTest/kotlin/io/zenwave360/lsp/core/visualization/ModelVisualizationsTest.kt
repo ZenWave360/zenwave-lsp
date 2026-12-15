@@ -680,6 +680,8 @@ class ModelVisualizationsTest {
                 "zenwave/flowStateGraph",
                 "zenwave/flowTrace",
                 "zenwave/flowWalk",
+                "zenwave/conceptAt",
+                "zenwave/workspaceStatus",
             ),
             ZenwaveCustomRequests.ALL,
         )

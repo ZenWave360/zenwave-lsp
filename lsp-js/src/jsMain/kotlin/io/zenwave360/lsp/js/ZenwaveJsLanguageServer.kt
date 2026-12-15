@@ -5,6 +5,7 @@ import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.Range
 import io.zenwave360.lsp.core.manifest.ArchitectureManifestLanguageModule
+import io.zenwave360.lsp.core.architecture.ArchitectureRequestsJson
 import io.zenwave360.lsp.core.index.IndexStatusJson
 import io.zenwave360.lsp.core.platform.InMemoryDocumentSessionStore
 import io.zenwave360.lsp.core.platform.WatchedFileChange
@@ -243,6 +244,30 @@ class ZenwaveJsLanguageServer(
                 val flow = optionalString(params.flow, "flow")
                 JSON.parse<dynamic>(server.flowWalk(uri, flow))
             }
+        }
+        registerCustomRequest(ZenwaveCustomRequests.CONCEPT_AT) { params ->
+            answer {
+                val uri = stringOrNull(if (isPresent(params)) params.uri else null)
+                    ?: throw InvalidRequestParamsException("uri is required")
+                val semanticPath = params.semanticPath
+                if (isPresent(semanticPath) && jsTypeOf(semanticPath) != "string") {
+                    throw InvalidRequestParamsException("semanticPath must be a string")
+                }
+                val position = params.position
+                if (isPresent(position) && (jsTypeOf(position.line) != "number" || jsTypeOf(position.character) != "number")) {
+                    throw InvalidRequestParamsException("position must have a line and a character")
+                }
+                workspaceOpening?.await()
+                val result = server.conceptAt(
+                    uri,
+                    stringOrNull(semanticPath),
+                    if (isPresent(position)) positionFromJson(position) else null,
+                )
+                JSON.parse<dynamic>(ArchitectureRequestsJson.conceptAt(result))
+            }
+        }
+        registerCustomRequest(ZenwaveCustomRequests.WORKSPACE_STATUS) {
+            JSON.parse<dynamic>(ArchitectureRequestsJson.workspaceStatus(server.workspaceStatus()))
         }
     }
 
