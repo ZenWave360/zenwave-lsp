@@ -27,7 +27,10 @@ data class ZenwaveResourceSettings(
 ) {
     /** What the library takes per load. A [manifestSource] the manifest does not declare is reported by the load itself. */
     internal val loadOptions: ManifestLoadOptions
-        get() = ManifestLoadOptions().withPreferredSource(manifestSource).withFallback(manifestSourceFallback)
+        get() = when (manifestSource) {
+            null -> ManifestLoadOptions()
+            else -> ManifestLoadOptions().withPreferredSource(manifestSource).withFallback(manifestSourceFallback)
+        }
 }
 
 /** The name the client asked for, or the default, and a warning when the request was rejected. */

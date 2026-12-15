@@ -19,6 +19,8 @@ import io.zenwave360.lsp.core.platform.WatchedFileChangeKind
 import io.zenwave360.lsp.core.platform.WorkspaceState
 import io.zenwave360.lsp.core.platform.ZenwaveLanguageServer
 import io.zenwave360.lsp.core.xref.InMemoryCrossReferenceIndex
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -107,5 +109,48 @@ class ManifestReloadTest {
 
         assertEquals(other, server.workspaceStatus().manifestUri)
         assertEquals(listOf("zw:sales/other/event/OrderPlaced"), server.conceptsAt(symbol).map { it.id })
+    }
+
+    @Test
+    fun theLatestReloadWinsWhenAnOlderOneFinishesLast() = runTest {
+        val gates = mutableListOf<CompletableDeferred<Unit>>()
+        val labels = mutableListOf<String>()
+        val racing = ZenwaveLanguageServer(
+            modules = emptyList(),
+            sessionStore = sessions,
+            crossReferenceIndex = InMemoryCrossReferenceIndex(),
+            workspaceOpener = { _, _ ->
+                val gate = CompletableDeferred<Unit>().also { gates += it }
+                val mine = "load${gates.size}"
+                gate.await()
+                labels += mine
+                plane(mine)
+            },
+        )
+        val older = racing.expectProjectManifest(manifest)
+        val first = launch { racing.reloadWorkspace(manifest, older) }
+        testScheduler.runCurrent()
+        val newer = racing.expectProjectManifest(manifest)
+        val second = launch { racing.reloadWorkspace(manifest, newer) }
+        testScheduler.runCurrent()
+        assertEquals(2, gates.size)
+
+        gates[1].complete(Unit)
+        second.join()
+        gates[0].complete(Unit)
+        first.join()
+
+        assertEquals(listOf("zw:sales/load2/event/OrderPlaced"), racing.conceptsAt(symbol).map { it.id })
+        assertEquals(WorkspaceState.READY, racing.workspaceStatus().state)
+    }
+
+    @Test
+    fun aReloadAskedForAfterANewerOneIsNotStartedAtAll() = runTest {
+        server.expectProjectManifest(manifest)
+        server.openWorkspace(manifest)
+        val stale = server.expectProjectManifest(manifest)
+        server.expectProjectManifest(manifest)
+        assertEquals(emptyList(), server.reloadWorkspace(manifest, stale))
+        assertEquals(listOf(manifest), opened)
     }
 }

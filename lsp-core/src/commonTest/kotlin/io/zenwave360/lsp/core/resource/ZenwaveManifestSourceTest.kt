@@ -61,6 +61,11 @@ class ZenwaveManifestSourceTest {
     }
 
     @Test
+    fun noChosenSourceKeepsTheDefaultOptionsWhateverTheFallbackSays() {
+        assertEquals(ManifestLoadOptions(), ZenwaveResourceSettings(manifestSourceFallback = false).loadOptions)
+    }
+
+    @Test
     fun theChosenSourceReachesTheLoaderAndTheOthersAreNotReadWithoutFallback() = runTest {
         val settings = ZenwaveResourceSettings(manifestSource = "artifactory", manifestSourceFallback = false)
         assertEquals(ManifestLoadOptions("artifactory", allowFallback = false), settings.loadOptions)

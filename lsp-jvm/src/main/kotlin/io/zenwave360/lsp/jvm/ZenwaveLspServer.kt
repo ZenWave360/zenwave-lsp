@@ -553,15 +553,21 @@ class ZenwaveLspServer(
 
     /** Builds the architecture again, then publishes the diagnostics of the open documents again. */
     private fun reloadWorkspace(manifestUri: String) {
-        server.expectProjectManifest(manifestUri)
-        CompletableFuture.runAsync {
-            try {
-                runBlocking { server.reloadWorkspace(manifestUri) }.forEach(::publishDiagnosticsIfHandled)
-            } catch (failure: Exception) {
-                client?.logMessage(MessageParams(MessageType.Warning, "Could not reload the workspace manifest: ${failure.message}"))
+        val revision = server.expectProjectManifest(manifestUri)
+        // One reload at a time, in the order asked. A reload that a newer one overtook is dropped by the revision.
+        synchronized(reloadLock) {
+            reloadChain = reloadChain.thenRunAsync {
+                try {
+                    runBlocking { server.reloadWorkspace(manifestUri, revision) }.forEach(::publishDiagnosticsIfHandled)
+                } catch (failure: Exception) {
+                    client?.logMessage(MessageParams(MessageType.Warning, "Could not reload the workspace manifest: ${failure.message}"))
+                }
             }
         }
     }
+
+    private val reloadLock = Any()
+    private var reloadChain: CompletableFuture<Void?> = CompletableFuture.completedFuture(null)
 
     override fun didChangeWatchedFiles(params: DidChangeWatchedFilesParams) {
         val changes = params.changes.map { change ->

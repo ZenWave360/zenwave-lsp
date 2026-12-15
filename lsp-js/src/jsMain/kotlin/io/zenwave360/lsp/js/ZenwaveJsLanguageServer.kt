@@ -192,14 +192,14 @@ class ZenwaveJsLanguageServer(
         registerCustomRequest(ZenwaveCustomRequests.STAT_RESOURCE) { params ->
             answer {
                 val uri = resourceUri(params)
-                workspaceOpening?.await()
+                awaitWorkspaceOpening()
                 JSON.parse<dynamic>(ResourceJson.stat(server.statResource(uri)))
             }
         }
         registerCustomRequest(ZenwaveCustomRequests.READ_RESOURCE) { params ->
             answer {
                 val uri = resourceUri(params)
-                workspaceOpening?.await()
+                awaitWorkspaceOpening()
                 JSON.parse<dynamic>(ResourceJson.content(server.readResource(uri)))
             }
         }
@@ -259,7 +259,7 @@ class ZenwaveJsLanguageServer(
                 if (isPresent(position) && (jsTypeOf(position.line) != "number" || jsTypeOf(position.character) != "number")) {
                     throw InvalidRequestParamsException("position must have a line and a character")
                 }
-                workspaceOpening?.await()
+                awaitWorkspaceOpening()
                 val result = server.conceptAt(
                     uri,
                     stringOrNull(semanticPath),
@@ -270,6 +270,15 @@ class ZenwaveJsLanguageServer(
         }
         registerCustomRequest(ZenwaveCustomRequests.WORKSPACE_STATUS) {
             JSON.parse<dynamic>(ArchitectureRequestsJson.workspaceStatus(server.workspaceStatus()))
+        }
+    }
+
+    /** Waits for the workspace open, and again when a reload replaced it while waiting. */
+    private suspend fun awaitWorkspaceOpening() {
+        while (true) {
+            val awaited = workspaceOpening ?: return
+            awaited.await()
+            if (workspaceOpening === awaited) return
         }
     }
 
@@ -449,12 +458,12 @@ class ZenwaveJsLanguageServer(
     /** Builds the architecture again, then publishes the diagnostics of the open documents again. */
     @OptIn(DelicateCoroutinesApi::class)
     private fun reloadWorkspace(manifestUri: String) {
-        server.expectProjectManifest(manifestUri)
+        val revision = server.expectProjectManifest(manifestUri)
         val previous = workspaceOpening
         workspaceOpening = GlobalScope.promise {
             try {
                 previous?.await()
-                server.reloadWorkspace(manifestUri).forEach(::publishDiagnosticsIfHandled)
+                server.reloadWorkspace(manifestUri, revision).forEach(::publishDiagnosticsIfHandled)
             } catch (error: Throwable) {
                 val console = connection.console
                 if (isPresent(console)) console.warn("Could not reload the workspace manifest: ${error.message}")
