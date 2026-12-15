@@ -203,6 +203,8 @@ class ZenwaveLspServer(
                     ZenwaveResourceSettings(
                         remoteManifestName = options.remoteManifestName,
                         allowedDomains = options.allowedDomains,
+                        manifestSource = options.manifestSource,
+                        manifestSourceFallback = options.manifestSourceFallback,
                     )
                 )
                 options.remoteManifestNameWarning?.let { warning ->

@@ -1,11 +1,14 @@
 package io.zenwave360.lsp.core.resource
 
+import io.zenwave360.architecture.manifest.ManifestLoadOptions
+
 /**
  * What the client passes in `initializationOptions.zenwave` for architecture resources (AN/4.5).
  *
  * ```json
  * { "zenwave": { "remoteManifestName": ".zenwave-manifest.yml",
- *                "allowedDomains": ["github.com", "*.githubusercontent.com"] } }
+ *                "allowedDomains": ["github.com", "*.githubusercontent.com"],
+ *                "manifestSource": "git", "manifestSourceFallback": false } }
  * ```
  *
  * [remoteManifestName] is a plain file name. The address of the remote manifest is `zenwave:/<name>`.
@@ -17,7 +20,15 @@ package io.zenwave360.lsp.core.resource
 data class ZenwaveResourceSettings(
     val remoteManifestName: String = DEFAULT_REMOTE_MANIFEST_NAME,
     val allowedDomains: List<String> = emptyList(),
-)
+    /** The declared source to resolve content from first (LVR-R16). Null keeps the manifest's declared order. */
+    val manifestSource: String? = null,
+    /** Whether the other declared sources are tried after [manifestSource]. Only read with a [manifestSource]. */
+    val manifestSourceFallback: Boolean = true,
+) {
+    /** What the library takes per load. A [manifestSource] the manifest does not declare is reported by the load itself. */
+    internal val loadOptions: ManifestLoadOptions
+        get() = ManifestLoadOptions().withPreferredSource(manifestSource).withFallback(manifestSourceFallback)
+}
 
 /** The name the client asked for, or the default, and a warning when the request was rejected. */
 data class ResolvedRemoteManifestName(val name: String, val warning: String?)

@@ -182,7 +182,7 @@ class ZenwaveResourceService(
         if (isRemoteManifest(key)) return fetchManifest(key)
         absoluteEntry(key)?.let { return fetchAbsolute(it) }
         val allowed = preAuthorized ?: authorize(key)
-        val result = ZenwaveResources.load(loader, manifest, allowed)
+        val result = ZenwaveResources.load(loader, manifest, allowed, settings.loadOptions)
         return servedFrom(allowed.address.address, result, rememberReference = allowed.declared == null)
     }
 
