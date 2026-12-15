@@ -328,6 +328,21 @@ class ZenwaveJsLanguageServerTest {
     }
 
     @Test
+    fun parsesManifestSourceAndFallbackAndDefaultsToToday() {
+        val options = parseInitializationOptions(
+            jsonObject("zenwave" to jsonObject("manifestSource" to "git", "manifestSourceFallback" to false))
+        )
+        assertEquals("git", options?.manifestSource)
+        assertEquals(false, options?.manifestSourceFallback)
+
+        val defaults = parseInitializationOptions(
+            jsonObject("zenwave" to jsonObject("projectManifestUri" to "file:///m.yml", "manifestSourceFallback" to "no"))
+        )
+        assertNull(defaults?.manifestSource)
+        assertEquals(true, defaults?.manifestSourceFallback)
+    }
+
+    @Test
     fun ignoresAStaleConfigUriFromAnOlderClient() {
         val options = parseInitializationOptions(
             jsonObject(
