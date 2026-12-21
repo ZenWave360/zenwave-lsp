@@ -147,6 +147,7 @@ class ZenwaveLanguageServer(
 
     /** The number of the latest check of the links of each open document (see [beginLinkCheck]). */
     private val linkChecks = mutableMapOf<String, Int>()
+    private val flowRequests = FlowRequestPriority()
 
     /** What a document contributes and the locations it lists, with whether each was known when it was worked out. */
     private class Contributed(val contributions: List<CrossReferenceContribution>, val links: List<String>, val flags: List<Boolean>)
@@ -214,6 +215,7 @@ class ZenwaveLanguageServer(
     fun close(uri: String) {
         sessionStore.close(uri)
         linkLock.write { linkChecks.remove(uri) }
+        flowRequests.forget(uri)
         lock.write {
             parsedCache.remove(FileUris.key(uri))
             importRuns.remove(uri)
@@ -346,6 +348,9 @@ class ZenwaveLanguageServer(
         val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return null
         val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact))
         if (!isLatestLinkCheck(uri, check)) return null
+        if (module.prepareLinkDiagnostics(snapshot, entry.parsedArtifact, related) &&
+            !flowRequests.awaitAnswers(uri) { isLatestLinkCheck(uri, check) }
+        ) return null
         val links = module.linkDiagnostics(snapshot, entry.parsedArtifact, related)
         if (!isLatestLinkCheck(uri, check) || sessionStore.get(uri)?.ref?.version != snapshot.ref.version) return null
         return entry.diagnostics + links
@@ -390,14 +395,14 @@ class ZenwaveLanguageServer(
      * @throws InvalidRequestParamsException for an unknown flow, switch, value or check
      */
     suspend fun flowExploration(uri: String, flow: String? = null, semantics: Map<String, String>? = null, checks: List<String>? = null): String =
-        explored(uri, flow, semantics, checks).exploration.toJson()
+        flowRequests.answering { explored(uri, flow, semantics, checks).exploration.toJson() }
 
     /**
      * The state graph of one start of a flow of an open ZFL as the JSON of FX-R11 (`zenwave/flowStateGraph`). [start] is required when
      * the flow has several. The other parameters are those of [flowExploration], whose exploration it reuses when nothing changed.
      */
     suspend fun flowStateGraph(uri: String, flow: String? = null, start: String? = null, semantics: Map<String, String>? = null, checks: List<String>? = null): String =
-        io.zenwave360.lsp.core.zfl.ZflExplorationViews.graph(explored(uri, flow, semantics, checks), start)
+        flowRequests.answering { io.zenwave360.lsp.core.zfl.ZflExplorationViews.graph(explored(uri, flow, semantics, checks), start) }
 
     /**
      * `{mermaid, start, trace}` of a trace of one start (`zenwave/flowTrace`): that of a [finding] with its last step marked with the
@@ -408,7 +413,9 @@ class ZenwaveLanguageServer(
         uri: String, flow: String? = null, start: String? = null,
         finding: io.zenwave360.lsp.core.visualization.FlowFindingRef? = null, stateId: String? = null,
         semantics: Map<String, String>? = null, checks: List<String>? = null,
-    ): String = io.zenwave360.lsp.core.zfl.ZflExplorationViews.trace(explored(uri, flow, semantics, checks), start, finding, stateId)
+    ): String = flowRequests.answering {
+        io.zenwave360.lsp.core.zfl.ZflExplorationViews.trace(explored(uri, flow, semantics, checks), start, finding, stateId)
+    }
 
     private suspend fun explored(uri: String, flow: String?, semantics: Map<String, String>?, checks: List<String>?): io.zenwave360.lsp.core.zfl.ZflExplored {
         val inputs = zflForFlowRequest(uri)
@@ -422,9 +429,9 @@ class ZenwaveLanguageServer(
      * @throws DocumentRequestException when the document is not open, not ZFL, or cannot be read
      * @throws InvalidRequestParamsException for an unknown flow
      */
-    suspend fun flowWalk(uri: String, flow: String? = null): String {
+    suspend fun flowWalk(uri: String, flow: String? = null): String = flowRequests.answering {
         val inputs = zflForFlowRequest(uri)
-        return io.zenwave360.lsp.core.zfl.ZflWalkViews.toJson(inputs.module.walk(inputs.snapshot, inputs.entry.parsedArtifact, inputs.related, flow))
+        io.zenwave360.lsp.core.zfl.ZflWalkViews.toJson(inputs.module.walk(inputs.snapshot, inputs.entry.parsedArtifact, inputs.related, flow))
     }
 
     private class FlowRequestInputs(
@@ -887,9 +894,11 @@ class ZenwaveLanguageServer(
      * @throws DocumentRequestException when the document is not open, not ZFL, or cannot be read
      */
     suspend fun eventFlowViews(uri: String, variant: String? = null, positions: Map<String, SavedPoint>? = null, lanes: String? = null): EventFlowViews =
-        visualizations.eventFlowViews(visualizedDocument(uri), variant, positions, lanes?.let {
-            FlowLanes.fromWire(it) ?: throw InvalidRequestParamsException("unknown lanes: $it")
-        })
+        flowRequests.answering {
+            visualizations.eventFlowViews(visualizedDocument(uri), variant, positions, lanes?.let {
+                FlowLanes.fromWire(it) ?: throw InvalidRequestParamsException("unknown lanes: $it")
+            })
+        }
 
     private fun visualizedDocument(uri: String): VisualizedDocument {
         val snapshot = sessionStore.get(uri)

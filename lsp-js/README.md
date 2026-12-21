@@ -163,4 +163,9 @@ This package is built by the zenwave-lsp Gradle build (`./gradlew :lsp-js:lspJsB
 `:lsp-js:lspJsNpmPack` for a tarball in `build/npm`). `:lsp-js:check` runs both wire tests:
 `nodeIpcTest` forks the Node entry point, and `jsBrowserTest` loads the worker in headless Chromium.
 
+`npm/bench/flow-latency.mjs` measures, over the same IPC, how long a client waits for `zenwave/flowExploration`,
+`zenwave/flowStateGraph`, `zenwave/eventFlowViews` and the diagnostics after an edit of a ZFL or of a ZDL it links:
+`node npm/bench/flow-latency.mjs --fixture <folder with a ZFL and its ZDLs>`, on the assembled package. The server
+answers the requests about a flow before it walks it for the diagnostics.
+
 See [npm publishing](../docs/npm-publishing.md) for snapshots and trusted publisher setup.

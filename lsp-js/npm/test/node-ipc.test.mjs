@@ -618,6 +618,20 @@ describe('Node IPC entry point', { timeout: 120_000 }, () => {
     assert.equal(walk.flow, 'OrderFlow');
     assert.ok(walk.variants.length > 0 && walk.variants.every((v) => typeof v.variantId === 'string' && typeof v.failing === 'boolean'));
     assert.equal((await requestFailure(server, 'zenwave/flowWalk', { textDocument: { uri: zflUri }, flow: 'Other' })).code, INVALID_PARAMS);
+
+    // After an edit the requests a client makes, after its own pause and one by one, are answered before the walk of the diagnostics.
+    await server.connection.sendNotification('textDocument/didChange', { textDocument: { uri: zflUri, version: 2 }, contentChanges: [{ text: `${zfl}\n` }] });
+    let checked = false;
+    const relinted = (async () => {
+      while (!(await server.diagnosticsFor(zflUri)).some((d) => d.code === 'zfl.explore.E1')) { /* those of the text alone */ }
+      checked = true;
+    })();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    for (const method of ['zenwave/flowExploration', 'zenwave/flowStateGraph', 'zenwave/eventFlowViews']) {
+      await server.connection.sendRequest(method, { textDocument: { uri: zflUri } });
+    }
+    assert.equal(checked, false, 'the diagnostics against the ZDL come after the answers');
+    await within(10, relinted, 'the diagnostics after the answers');
   });
 
   test('FX/20: the new switches, the graph members and stories, and the may fail inlay hint', async () => {

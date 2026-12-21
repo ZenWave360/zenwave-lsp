@@ -2,7 +2,6 @@ package io.zenwave360.lsp.core.zfl
 
 import io.zenwave360.language.zdl.ZdlModel
 import io.zenwave360.language.source.SourceRef
-import io.zenwave360.language.zdl.ZdlParser
 import io.zenwave360.language.zdl.statemachine.ZdlStateMachines
 import io.zenwave360.language.zfl.ZflModel
 import io.zenwave360.language.zfl.explore.Semantics
@@ -25,6 +24,7 @@ import io.zenwave360.language.zfl.walk.ZflLifecycleWalker
 import io.zenwave360.language.zfl.walk.zflWalkDiagnostics
 import io.zenwave360.lsp.core.contracts.Diagnostic
 import io.zenwave360.lsp.core.contracts.DiagnosticSeverity
+import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.Position
 import io.zenwave360.lsp.core.contracts.InlayHint
 import io.zenwave360.lsp.core.contracts.Range
@@ -41,17 +41,29 @@ import kotlinx.coroutines.CancellationException
  * [explore] is the exploration of one flow for `zenwave/flowExploration` (spec:dsl-kotlin/flow-explorer#fx-r7).
  */
 internal class ZflFlowChecks(
-    private val uri: String,
-    text: String,
+    snapshot: DocumentSnapshot,
     private val model: Map<String, Any?>,
     private val zflModel: ZflSemanticModel,
     private val related: RelatedDocuments,
-    /** Explores a flow against the winning ZDLs; the module passes one that reuses what it explored before. */
-    private val exploreFlow: (ZflFlow, Map<String, ZdlModel>) -> ZflExploration = { flow, zdls -> ZflFlowExplorer().explore(flow, zdls) },
+    private val cache: ZflExplorationCache,
 ) {
-    private val lines = text.lines()
+    private val uri = snapshot.ref.uri
+    private val lines = snapshot.text.lines()
+    private val inputs = ZflCheckInputs(snapshot, related)
     private val winners: Map<String, String> = winningZdlUris(uri, model, related)
-    private val zdls: Map<String, ZdlModel> = parseWinners(winners, related)
+    private val zdls: Map<String, ZdlModel> = parseWinners(winners, related, cache)
+
+    /** Explores the flows, which the requests about them need too, so that [diagnostics] and they find it done. */
+    fun explore() {
+        // more flows than the cache holds would be explored twice
+        if (zflModel.flows.size <= EXPLORED_AHEAD) zflModel.flows.forEach { exploration(it) }
+    }
+
+    /** Whether [diagnostics] still has to walk the flows. */
+    fun walksAhead(): Boolean = zdls.isNotEmpty() && zflModel.flows.any { it.view != null } && !cache.isLinted(inputs)
+
+    private fun exploration(flow: ZflFlow): ZflExploration? =
+        guarded { cache.getOrPut(ZflExplorationCache.key(inputs, flow.name, null, null)) { ZflFlowExplorer().explore(flow, zdls) } }
 
     /**
      * The warnings of the linter and the walk, those of the ZDL usage (FV-R1), then those of the explorer, which repeat none of
@@ -63,7 +75,7 @@ internal class ZflFlowChecks(
         val declared = declaredZdlLocations(uri, model).keys
         val missing = (zflModel.systems.keys + zflModel.flows.flatMap { flow -> flow.commands.mapNotNull { it.system } }).filter { it !in zdls }
         val result = mutableListOf<Diagnostic>()
-        val lint = if (zdls.isEmpty()) null else guarded { ZflZdlLinter().check(zflModel, zdls) }
+        val lint = if (zdls.isEmpty()) null else guarded { cache.lint(inputs) { ZflZdlLinter().check(zflModel, zdls) } }
         val fromWalk = lint?.let { zflWalkDiagnostics(it.walks).toSet() }.orEmpty()
         lint?.diagnostics?.forEach { finding ->
             if (declared.any { finding.message.startsWith("System '$it' has no ZDL") }) return@forEach
@@ -158,7 +170,7 @@ internal class ZflFlowChecks(
     }
 
     private fun exploreDiagnostics(flow: ZflFlow, walked: Set<Pair<Int?, String>>): List<Diagnostic> {
-        val exploration = guarded { exploreFlow(flow, zdls) } ?: return emptyList()
+        val exploration = exploration(flow) ?: return emptyList()
         val flowLine = flow.sourceRef?.line ?: 1
         val result = mutableListOf<Diagnostic>()
         val seen = mutableSetOf<Triple<String, Int?, String>>()
@@ -271,29 +283,30 @@ internal class ZflFlowChecks(
     private fun lineRange(line: Int): Range = wholeLine(lines, line)
 
     companion object {
+        private const val EXPLORED_AHEAD = 8
         private val SYSTEM_WITHOUT_ZDL = Regex("""^System '([^']+)' has no ZDL""")
 
         /** The winning ZDL of each system (NAV-R9): the first location [related] reaches. Systems with none are left out. */
         private fun winningZdlUris(uri: String, model: Map<String, Any?>, related: RelatedDocuments): Map<String, String> =
             declaredZdlLocations(uri, model).mapNotNull { (system, locations) -> locations.firstOrNull { related.get(it) != null }?.let { system to it } }.toMap()
 
-        private fun parseWinners(winners: Map<String, String>, related: RelatedDocuments): Map<String, ZdlModel> {
+        private fun parseWinners(winners: Map<String, String>, related: RelatedDocuments, cache: ZflExplorationCache): Map<String, ZdlModel> {
             val parsed = mutableMapOf<String, ZdlModel?>()
             return winners.mapNotNull { (system, winner) ->
-                val zdl = parsed.getOrPut(winner) { guarded { ZdlParser().parseModel(related.get(winner)!!.text) } } ?: return@mapNotNull null
+                val zdl = parsed.getOrPut(winner) { guarded { cache.zdl(related.get(winner)!!.text) } } ?: return@mapNotNull null
                 system to zdl
             }.toMap()
         }
 
-        private fun winningZdls(uri: String, model: Map<String, Any?>, related: RelatedDocuments): Map<String, ZdlModel> =
-            parseWinners(winningZdlUris(uri, model, related), related)
+        private fun winningZdls(uri: String, model: Map<String, Any?>, related: RelatedDocuments, cache: ZflExplorationCache): Map<String, ZdlModel> =
+            parseWinners(winningZdlUris(uri, model, related), related, cache)
 
         /**
          * `may fail: A, B` at the end of each `call … returns` line (ZFL-X6): the errors of the union the called ZDL method declares.
          * No hint for an async call, whose `returns` is ignored, nor for one whose method is not found or declares none.
          */
-        fun callFailureHints(uri: String, model: Map<String, Any?>, zflModel: ZflSemanticModel, related: RelatedDocuments, text: String): List<InlayHint> {
-            val zdls = winningZdls(uri, model, related)
+        fun callFailureHints(uri: String, model: Map<String, Any?>, zflModel: ZflSemanticModel, related: RelatedDocuments, text: String, cache: ZflExplorationCache): List<InlayHint> {
+            val zdls = winningZdls(uri, model, related, cache)
             val lines = text.split('\n')
             // a policy's occurrences repeat its calls, and a line may have several: one hint per line
             val callsByLine = zflModel.flows.flatMap { flow -> flow.calls().map { flow to it } }
@@ -332,15 +345,13 @@ internal class ZflFlowChecks(
          * @throws InvalidRequestParamsException for an unknown flow, switch, value or check
          */
         fun explore(
-            uri: String,
+            snapshot: DocumentSnapshot,
             model: Map<String, Any?>,
             zflModel: ZflSemanticModel,
             related: RelatedDocuments,
             flowName: String?,
             semantics: Map<String, String>?,
             checks: List<String>?,
-            version: Int,
-            text: String,
             cache: ZflExplorationCache,
         ): ZflExplored {
             val configured = try {
@@ -354,33 +365,33 @@ internal class ZflFlowChecks(
                 }
             }
             val flow = selectFlow(zflModel, flowName)
-            val key = ZflExplorationCache.key(uri, version, text, related, flow.name, semantics, checks)
+            // the switches that differ from their defaults: one asked for at its default is the same exploration
+            val key = ZflExplorationCache.key(ZflCheckInputs(snapshot, related), flow.name, configured.differences(), checks)
             return ZflExplored(flow, cache.getOrPut(key) {
-                ZflFlowExplorer(configured, enabled = checks?.toSet() ?: ZflExplorationChecks.ALL).explore(flow, winningZdls(uri, model, related))
+                ZflFlowExplorer(configured, enabled = checks?.toSet() ?: ZflExplorationChecks.ALL).explore(flow, winningZdls(snapshot.ref.uri, model, related, cache))
             })
         }
 
         /**
-         * The walk of [flowName] (the first flow when null, the one the EventFlow views show) over the winning ZDLs (spec:dsl-kotlin/state-machines#fv-r4, #fv-r5), with no
+         * The walk the diagnostics report, from the same lint, of [flowName] (the first flow when null, the one the EventFlow views show) over the winning ZDLs (spec:dsl-kotlin/state-machines#fv-r4, #fv-r5), with no
          * walk when the flow has no view.
          * @throws InvalidRequestParamsException for an unknown flow
          */
         fun walk(
-            uri: String,
+            snapshot: DocumentSnapshot,
             model: Map<String, Any?>,
             zflModel: ZflSemanticModel,
             related: RelatedDocuments,
             flowName: String?,
-            version: Int,
-            text: String,
             cache: ZflExplorationCache,
         ): ZflWalked {
             val flow = if (flowName == null) {
                 // The flow the EventFlow views show, so that the variant ids match (EF-R25)
                 zflModel.flows.firstOrNull() ?: throw InvalidRequestParamsException("the document declares no flow")
             } else selectFlow(zflModel, flowName)
-            val key = ZflExplorationCache.key(uri, version, text, related, flow.name, null, null)
-            return ZflWalked(flow, cache.getOrPutWalk(key) { ZflLifecycleWalker().walk(flow, winningZdls(uri, model, related)) })
+            val zdls = winningZdls(snapshot.ref.uri, model, related, cache)
+            val lint = guarded { cache.lint(ZflCheckInputs(snapshot, related)) { ZflZdlLinter().check(zflModel, zdls) } }
+            return ZflWalked(flow, if (lint != null) lint.walks.firstOrNull { it.flow == flow.name } else ZflLifecycleWalker().walk(flow, zdls))
         }
 
         private fun selectFlow(zflModel: ZflSemanticModel, flowName: String?): ZflFlow {

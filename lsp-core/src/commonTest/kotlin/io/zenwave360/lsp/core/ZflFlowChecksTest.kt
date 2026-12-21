@@ -682,7 +682,9 @@ class ZflFlowChecksTest {
             mapOf("file:///a.zdl" to DocumentSnapshot(DocumentRef("file:///a.zdl", "zdl", 2), "entity B {}")),
         )
         fun key(version: Int = 1, text: String = "flow F {}", with: io.zenwave360.lsp.core.contracts.RelatedDocuments = related, semantics: Map<String, String>? = null, checks: List<String>? = null) =
-            io.zenwave360.lsp.core.zfl.ZflExplorationCache.key("file:///f.zfl", version, text, with, "F", semantics, checks)
+            io.zenwave360.lsp.core.zfl.ZflExplorationCache.key(
+                io.zenwave360.lsp.core.zfl.ZflCheckInputs(DocumentSnapshot(DocumentRef("file:///f.zfl", "zfl", version), text), with), "F", semantics, checks,
+            )
         val sample = io.zenwave360.language.zfl.explore.ZflExploration("F", null, emptyList(), emptyMap(), emptyList())
         var explored = 0
 

@@ -1,14 +1,19 @@
 package io.zenwave360.lsp.core.zfl
 
 import io.zenwave360.language.eventflow.view.ZflTraceToMermaidTransformer
+import io.zenwave360.language.zdl.ZdlModel
+import io.zenwave360.language.zdl.ZdlParser
 import io.zenwave360.language.zfl.explore.ZflExploration
+import io.zenwave360.language.zfl.explore.ZflExplorationChecks
 import io.zenwave360.language.zfl.explore.ZflExplorationFinding
 import io.zenwave360.language.zfl.explore.ZflStartExploration
 import io.zenwave360.language.zfl.explore.ZflStepKind
 import io.zenwave360.language.zfl.explore.ZflTraceStep
+import io.zenwave360.language.zfl.lint.ZflZdlLintResult
 import io.zenwave360.language.zfl.semantic.ZflFlow
 import io.zenwave360.language.zfl.walk.ZflFlowWalk
 import io.zenwave360.language.zfl.walk.ZflWalkFinding
+import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.RelatedDocuments
 import io.zenwave360.lsp.core.platform.PlatformReadWriteLock
 import io.zenwave360.lsp.core.visualization.FlowFindingRef
@@ -28,47 +33,53 @@ internal class ZflWalked(val flow: ZflFlow, val walk: ZflFlowWalk?)
 /** A flow and what the explorer found for it. */
 internal class ZflExplored(val flow: ZflFlow, val exploration: ZflExploration)
 
+/** What the checks of a document read: its version and text (a reopened document may differ at the same version) and the ZDLs it links. */
+internal data class ZflCheckInputs(val uri: String, val version: Int, val text: String, val related: Map<String, String>) {
+    constructor(snapshot: DocumentSnapshot, related: RelatedDocuments) :
+        this(snapshot.ref.uri, snapshot.ref.version, snapshot.text, related.uris.associateWith { related.get(it)!!.text })
+}
+
 /**
- * The explorations of the documents last checked, kept so that a request, or the next diagnostics, with the same inputs does not
- * explore again. The key is the document, its version and text (a reopened document may differ at the same version), the ZDLs it was read against, the flow, the semantics and the checks.
+ * What was worked out for the documents last checked, shared by the diagnostics and every request with the same inputs, also while
+ * it is being worked out. What a document gave is dropped when it, a ZDL it links or what its links reach changes. The exact
+ * texts are compared, not a hash of them, so two contents never share an entry.
  */
 internal class ZflExplorationCache(private val capacity: Int = 16) {
     private val lock = PlatformReadWriteLock()
-    private val entries = linkedMapOf<String, ZflExploration>()
-    private val walks = linkedMapOf<String, ZflFlowWalk?>()
+    private val explorations = linkedMapOf<Key, Lazy<ZflExploration>>()
+    private val lints = linkedMapOf<ZflCheckInputs, Lazy<ZflZdlLintResult>>()
+    private val zdls = linkedMapOf<String, Lazy<ZdlModel>>()
 
-    fun getOrPut(key: String, compute: () -> ZflExploration): ZflExploration {
-        lock.write { entries.remove(key)?.also { entries[key] = it } }?.let { return it }
-        val computed = compute()
+    internal data class Key(val inputs: ZflCheckInputs, val flow: String, val semantics: Map<String, String>, val checks: Set<String>?)
+
+    fun getOrPut(key: Key, compute: () -> ZflExploration): ZflExploration =
+        explorations.kept(key, capacity, { it.inputs.uri == key.inputs.uri && it.inputs != key.inputs }, compute)
+
+    /** The cross-file lint of a document, with the walks of its flows. */
+    fun lint(inputs: ZflCheckInputs, compute: () -> ZflZdlLintResult): ZflZdlLintResult =
+        lints.kept(inputs, capacity, { it.uri == inputs.uri && it != inputs }, compute)
+
+    fun isLinted(inputs: ZflCheckInputs): Boolean = lock.read { lints[inputs]?.isInitialized() == true }
+
+    /** The model of a ZDL. It is shared, so it must not be changed. */
+    fun zdl(text: String): ZdlModel = zdls.kept(text, ZDL_CAPACITY, { false }) { ZdlParser().parseModel(text) }
+
+    /** Computed outside the lock; a second caller waits for the first one's result. One that failed is tried again. */
+    private fun <K, V> LinkedHashMap<K, Lazy<V>>.kept(key: K, capacity: Int, stale: (K) -> Boolean, compute: () -> V): V =
         lock.write {
-            entries[key] = computed
-            while (entries.size > capacity) entries.remove(entries.keys.first())
-        }
-        return computed
-    }
-
-    /** The walk of a flow, kept as the explorations are (null: the flow has no view). Same key as [getOrPut]. */
-    fun getOrPutWalk(key: String, compute: () -> ZflFlowWalk?): ZflFlowWalk? {
-        lock.write { if (walks.containsKey(key)) Holder(walks.remove(key).also { walks[key] = it }) else null }?.let { return it.value }
-        val computed = compute()
-        lock.write {
-            walks[key] = computed
-            while (walks.size > capacity) walks.remove(walks.keys.first())
-        }
-        return computed
-    }
-
-    private class Holder(val value: ZflFlowWalk?)
+            keys.filter(stale).forEach { remove(it) }
+            val entry = remove(key) ?: lazy(compute)
+            put(key, entry)
+            while (size > capacity) remove(keys.first())
+            entry
+        }.value
 
     companion object {
-        /** The exact texts are in the key, not a hash of them, so two contents never share an entry; the maps are small. */
-        fun key(uri: String, version: Int, text: String, related: RelatedDocuments, flow: String, semantics: Map<String, String>?, checks: List<String>?): String =
-            listOf(
-                uri, version.toString(), text, flow,
-                semantics.orEmpty().entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" },
-                checks?.sorted()?.joinToString(",") ?: "*",
-                related.uris.sorted().joinToString("\u0000") { "$it#${related.get(it)?.text}" },
-            ).joinToString("\u0000")
+        private const val ZDL_CAPACITY = 32
+
+        /** No [semantics] is the defaults, and no [checks] is all of them. */
+        fun key(inputs: ZflCheckInputs, flow: String, semantics: Map<String, String>?, checks: Collection<String>?): Key =
+            Key(inputs, flow, semantics.orEmpty(), checks?.toSet()?.takeIf { it != ZflExplorationChecks.ALL })
     }
 }
 
