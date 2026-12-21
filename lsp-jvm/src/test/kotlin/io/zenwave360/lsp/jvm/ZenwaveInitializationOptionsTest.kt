@@ -35,6 +35,18 @@ class ZenwaveInitializationOptionsTest {
     }
 
     @Test
+    fun parsesTheCredentialRequestCapabilityAndDefaultsToOff() {
+        val on = parseZenwaveInitializationOptions(
+            com.google.gson.JsonParser.parseString("""{"zenwave":{"clientCapabilities":{"credentialRequest":true}}}""")
+        )
+        assertEquals(true, on?.credentialRequest)
+        val off = parseZenwaveInitializationOptions(
+            com.google.gson.JsonParser.parseString("""{"zenwave":{"projectManifestUri":"file:///a.yml","clientCapabilities":{"credentialRequest":"yes"}}}""")
+        )
+        assertEquals(false, off?.credentialRequest)
+    }
+
+    @Test
     fun returnsNullWhenZenwaveInitializationOptionsAreAbsent() {
         assertNull(parseZenwaveInitializationOptions(emptyMap<String, Any?>()))
     }

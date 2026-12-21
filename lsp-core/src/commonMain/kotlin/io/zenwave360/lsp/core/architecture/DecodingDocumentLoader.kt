@@ -2,6 +2,8 @@ package io.zenwave360.lsp.core.architecture
 
 import io.zenwave360.jsonrefparser.io.DocumentLoader
 import io.zenwave360.jsonrefparser.io.defaultLoaders
+import io.zenwave360.lsp.core.resource.CredentialProvider
+import io.zenwave360.lsp.core.resource.credentialAwareLoaders
 import io.zenwave360.lsp.core.platform.LoaderDocumentReader
 import io.zenwave360.lsp.core.resource.ZenwaveResourceService
 
@@ -163,3 +165,7 @@ internal class DecodingDocumentLoader(
 
 /** The platform loaders, each decoding a `file:` URI once before it reads. */
 internal fun decodingLoaders(): List<DocumentLoader> = defaultLoaders().map(::DecodingDocumentLoader)
+
+/** As [decodingLoaders], with AR-R7 on the HTTP loader when the client can be asked for a credential. */
+internal fun decodingLoaders(credentials: CredentialProvider?, gitOrigins: Set<String> = emptySet()): List<DocumentLoader> =
+    credentialAwareLoaders(credentials, gitOrigins).map(::DecodingDocumentLoader)

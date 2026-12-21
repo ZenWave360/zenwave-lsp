@@ -62,6 +62,10 @@ class ZenwaveResourceService(
     private val settings: ZenwaveResourceSettings = ZenwaveResourceSettings(),
     /** Absolute `http(s)` reads. Does not follow redirects; [AbsoluteHttpReads] checks each hop. */
     private val absoluteHttp: AbsoluteHttpFetch = platformAbsoluteHttpFetch(),
+    /** AR-R7: asked for a credential when an absolute entry answers 401 or 403. Null, or not enabled, never asks. */
+    private val credentials: CredentialProvider? = null,
+    /** The client for the credentialed read of an absolute entry. */
+    private val credentialHttp: HeaderedHttpFetch = platformHeaderedHttpFetch(),
 ) {
     private class Served(val address: String, val content: String, val source: ResourceSource)
 
@@ -189,7 +193,12 @@ class ZenwaveResourceService(
     /** AR-Q4. The domain check inside [ZenwaveResources.loadAbsolute] runs before the fetch, so a refusal requests nothing. */
     private suspend fun fetchAbsolute(entry: DeclaredResource): Served {
         val result = try {
-            ZenwaveResources.loadAbsolute(entry, settings.allowedDomains, absoluteHttp)
+            ZenwaveResources.loadAbsolute(
+                entry,
+                settings.allowedDomains,
+                absoluteHttp,
+                credentials?.takeIf { it.enabled }?.let { AbsoluteCredentials(it, credentialHttp) },
+            )
         } catch (refused: AbsoluteUriNotAllowed) {
             throw ResourceRequestException(
                 ResourceFailureKind.NOT_ALLOWED,

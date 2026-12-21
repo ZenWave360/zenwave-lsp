@@ -6,7 +6,6 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import io.zenwave360.lsp.core.visualization.ZenwaveCustomRequests as CustomRequestMethods
 import org.eclipse.lsp4j.jsonrpc.services.JsonRequest
-import org.eclipse.lsp4j.launch.LSPLauncher
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -44,6 +43,8 @@ class ZenwaveLspWireTest {
         val notifications = LinkedBlockingQueue<JsonObject>()
         /** The requests the server sent to the client (`client/registerCapability`), which this client answers with null. */
         val serverRequests = LinkedBlockingQueue<JsonObject>()
+        /** What the client answers to a request of the server, by method; the default is null. */
+        @Volatile var answerToServer: (JsonObject) -> JsonElement = { com.google.gson.JsonNull.INSTANCE }
         private val reader = Thread(::readLoop, "raw-json-rpc-reader").apply { isDaemon = true; start() }
 
         fun send(message: JsonObject) {
@@ -100,7 +101,7 @@ class ZenwaveLspWireTest {
                             serverRequests.add(message)
                             addProperty("jsonrpc", "2.0")
                             add("id", message["id"])
-                            add("result", com.google.gson.JsonNull.INSTANCE)
+                            add("result", answerToServer(message))
                         })
                         message.has("id") -> pending.remove(message["id"].asInt)?.complete(message)
                         else -> notifications.add(message)
@@ -136,7 +137,7 @@ class ZenwaveLspWireTest {
 
         // As Main starts it, on a socket's streams instead of stdio.
         val lspServer = ZenwaveLspServer(defaultCoreLanguageServer())
-        val serverLauncher = LSPLauncher.createServerLauncher(lspServer, serverSide.getInputStream(), serverSide.getOutputStream())
+        val serverLauncher = createZenwaveServerLauncher(lspServer, serverSide.getInputStream(), serverSide.getOutputStream())
         lspServer.connect(serverLauncher.remoteProxy)
         serverLauncher.startListening()
 
@@ -292,6 +293,83 @@ class ZenwaveLspWireTest {
     }
 
     private fun resourceParams(uri: String) = """{"uri":"$uri"}"""
+
+    /** AR-R7: a private source answers 401; the server asks over the wire, retries once with the answer, and keeps nothing. */
+    private fun withPrivateContent(
+        block: (manifestUri: String, contentRequests: MutableList<Pair<String, String?>>) -> Unit,
+    ) {
+        val contentRequests = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String?>>())
+        val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
+        val origin = "http://127.0.0.1:${http.address.port}"
+        val manifest = listOf(
+            "config:", "  contentResolution: [git]", "  sources:", "    git:", "      provider: generic", "      server: $origin",
+            "      contentUrlExpression: \"\${server}/\${owner.id}/raw/\${content.path}\"",
+            "domains:", "  sales:", "    services:", "      orders:", "        id: orders", "        version: 1.0.0",
+            "        artifacts:", "          - { type: openapi, path: openapi.yml, version: 0.1.0 }", "",
+        ).joinToString("\n")
+        http.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            val key = exchange.requestHeaders.getFirst("X-Test-Key")
+            if (path != "/arch/.zenwave-manifest.yml") contentRequests += path to key
+            val (status, body) = when {
+                path == "/arch/.zenwave-manifest.yml" -> 200 to manifest
+                key == "tok-5e19aa07" -> 200 to "openapi: 3.0.0\n"
+                else -> 401 to "no"
+            }
+            val bytes = body.toByteArray()
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        http.start()
+        try {
+            block("$origin/arch/.zenwave-manifest.yml", contentRequests)
+        } finally {
+            http.stop(0)
+        }
+    }
+
+    private fun credentialAnswer(): JsonElement = JsonParser.parseString("""{"type":"HEADER","key":"X-Test-Key","value":"tok-5e19aa07"}""")
+
+    private fun credentialRequests() = client.serverRequests.filter { it["method"].asString == "zenwave/credential" }
+
+    @Test
+    fun aClientThatOptedInIsAskedForACredentialAndTheContentIsReturned() = withPrivateContent { manifestUri, contentRequests ->
+        client.answerToServer = { if (it["method"].asString == "zenwave/credential") credentialAnswer() else com.google.gson.JsonNull.INSTANCE }
+        initialize("""{"zenwave":{"projectManifestUri":"$manifestUri","clientCapabilities":{"credentialRequest":true}}}""")
+
+        val content = request("zenwave/readResource", resourceParams("zenwave:/orders/0.1.0/openapi.yml")).asJsonObject
+
+        assertEquals("openapi: 3.0.0\n", content["content"].asString)
+        val asked = credentialRequests().single()["params"].asJsonObject
+        assertEquals(manifestUri.substringBefore("/arch/"), asked["origin"].asString)
+        assertEquals("initial", asked["attempt"].asString)
+        assertEquals(401, asked["status"].asInt)
+        assertEquals(listOf(null, "tok-5e19aa07"), contentRequests.map { it.second })
+    }
+
+    @Test
+    fun aClientThatDidNotOptInIsNeverAsked() = withPrivateContent { manifestUri, contentRequests ->
+        client.answerToServer = { credentialAnswer() }
+        initialize("""{"zenwave":{"projectManifestUri":"$manifestUri"}}""")
+
+        val (code, data) = requestError("zenwave/readResource", resourceParams("zenwave:/orders/0.1.0/openapi.yml"))
+
+        assertEquals(-32803, code)
+        assertEquals("resourceUnresolved", data!!.asJsonObject["kind"].asString)
+        assertEquals(emptyList(), credentialRequests())
+        assertEquals(listOf<String?>(null), contentRequests.map { it.second })
+    }
+
+    @Test
+    fun aDeclinedCredentialListsTheCandidateAsRefusedAndTheErrorHasNoCredential() = withPrivateContent { manifestUri, _ ->
+        initialize("""{"zenwave":{"projectManifestUri":"$manifestUri","clientCapabilities":{"credentialRequest":true}}}""")
+
+        val (_, data) = requestError("zenwave/readResource", resourceParams("zenwave:/orders/0.1.0/openapi.yml"))
+
+        val candidate = data!!.asJsonObject["candidates"].asJsonArray.single().asJsonObject
+        assertTrue(candidate["message"].asString.startsWith("refused"), candidate.toString())
+        assertEquals(1, credentialRequests().size)
+    }
 
     @Test
     fun statAndReadResourceFetchOnceListCandidatesAndRefuseWhatTheManifestDoesNotDeclare() = withResourceServer { origin, manifestUri, requests ->

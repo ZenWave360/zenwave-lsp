@@ -9,7 +9,6 @@ import io.zenwave360.lsp.core.spec.openapi.OpenApiLanguageModule
 import io.zenwave360.lsp.core.xref.InMemoryCrossReferenceIndex
 import io.zenwave360.lsp.core.zdl.ZdlLanguageModule
 import io.zenwave360.lsp.core.zfl.ZflLanguageModule
-import org.eclipse.lsp4j.launch.LSPLauncher
 
 fun defaultCoreLanguageServer(): ZenwaveLanguageServer =
     ZenwaveLanguageServer(
@@ -28,7 +27,7 @@ fun defaultCoreLanguageServer(): ZenwaveLanguageServer =
 
 fun main() {
     val lspServer = ZenwaveLspServer(defaultCoreLanguageServer())
-    val launcher = LSPLauncher.createServerLauncher(lspServer, System.`in`, System.out)
+    val launcher = createZenwaveServerLauncher(lspServer, System.`in`, System.out)
     lspServer.connect(launcher.remoteProxy)
     launcher.startListening()
 }

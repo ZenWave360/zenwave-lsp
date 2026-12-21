@@ -5,6 +5,8 @@ import io.zenwave360.lsp.core.manifest.ArchitectureManifestParser
 import io.zenwave360.lsp.core.resource.ZenwaveResourceService
 import io.zenwave360.lsp.core.resource.ZenwaveResourceSettings
 import io.zenwave360.architecture.manifest.ZenWaveManifestLoader
+import io.zenwave360.lsp.core.resource.CredentialProvider
+import io.zenwave360.lsp.core.resource.GitOrigins
 import io.zenwave360.architecture.graph.ArchitectureGraphBuilder
 import io.zenwave360.architecture.workspace.WorkspaceQueryApi
 import io.zenwave360.architecture.workspace.WorkspaceRuntime
@@ -42,6 +44,8 @@ class WorkspaceArchitecturePlane(
             manifestUri: String,
             runtime: WorkspaceRuntime? = null,
             resourceSettings: ZenwaveResourceSettings = ZenwaveResourceSettings(),
+            /** AR-R7: where a refused fetch asks for a credential. Null never asks. */
+            credentials: CredentialProvider? = null,
         ): WorkspaceArchitecturePlane {
             if (runtime != null) return WorkspaceArchitecturePlane(runtime.open(manifestUri))
             val manifestLoader = guardedLoader(manifestUri, followManifestOrigin = true)
@@ -56,10 +60,10 @@ class WorkspaceArchitecturePlane(
             // so this loader is not the guard above: it reads the candidates the manifest's sources produce.
             // Those candidates keep the client's encoding (`file:///c%3A/.../a%20b/...`). [DecodingDocumentLoader]
             // checks every `file:` URI, manifest or candidate, before the delegate reads it.
-            val resourceLoader = ZenWaveManifestLoader(decodingLoaders(), archiveEntryLoader = null)
+            val resourceLoader = ZenWaveManifestLoader(decodingLoaders(credentials, GitOrigins.of(manifest)), archiveEntryLoader = null)
             return WorkspaceArchitecturePlane(
                 workspace,
-                ZenwaveResourceService(manifestUri, manifest, resourceLoader, manifestText, resourceSettings),
+                ZenwaveResourceService(manifestUri, manifest, resourceLoader, manifestText, resourceSettings, credentials = credentials),
             )
         }
 

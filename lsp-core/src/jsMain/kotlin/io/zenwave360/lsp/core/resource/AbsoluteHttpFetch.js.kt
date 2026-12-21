@@ -40,8 +40,11 @@ internal class JsAbsoluteHttpFetch(
     private val timeoutMs: Int = ABSOLUTE_HTTP_TIMEOUT_MS,
     private val maxBytes: Int = ABSOLUTE_HTTP_MAX_BYTES,
     private val fetch: (String, dynamic) -> kotlin.js.Promise<dynamic> = ::defaultFetch,
-) : AbsoluteHttpFetch {
-    override suspend fun exchange(url: String): AbsoluteHttpExchange {
+) : AbsoluteHttpFetch, HeaderedHttpFetch {
+    override suspend fun exchange(url: String): AbsoluteHttpExchange = exchange(url, emptyMap())
+
+    override suspend fun exchange(url: String, headers: Map<String, String>): AbsoluteHttpExchange {
+        requireSafeHeaders(headers)
         val budget = currentCoroutineContext()[AbsoluteHttpBudget]
         val waitMs: Int
         val reportedMs: Int
@@ -68,7 +71,7 @@ internal class JsAbsoluteHttpFetch(
         }
         try {
             currentCoroutineContext().ensureActive()
-            val response = awaitFetch(url, attempt)
+            val response = awaitFetch(url, attempt, headers)
             currentCoroutineContext().ensureActive()
             if (isBrowserOpaqueRedirect(response)) {
                 discard(response, attempt)
@@ -94,13 +97,14 @@ internal class JsAbsoluteHttpFetch(
         }
     }
 
-    private suspend fun awaitFetch(url: String, attempt: Attempt): dynamic = suspendCancellableCoroutine { cont ->
+    private suspend fun awaitFetch(url: String, attempt: Attempt, extra: Map<String, String>): dynamic = suspendCancellableCoroutine { cont ->
         cont.invokeOnCancellation {
             attempt.markCancelled()
             attempt.abort()
         }
         val headers: dynamic = js("({})")
         headers["Accept"] = "application/json, application/yaml, */*"
+        for ((name, value) in extra) headers[name] = value
         val init: dynamic = js("({})")
         init["redirect"] = "manual"
         init["headers"] = headers
@@ -300,3 +304,5 @@ internal class JsAbsoluteHttpFetch(
         }
     }
 }
+
+actual fun platformHeaderedHttpFetch(): HeaderedHttpFetch = JsAbsoluteHttpFetch()
