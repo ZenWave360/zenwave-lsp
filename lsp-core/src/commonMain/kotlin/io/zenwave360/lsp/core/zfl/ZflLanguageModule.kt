@@ -196,7 +196,7 @@ class ZflLanguageModule(
         mode: ZflSystemsOrganizationMode = ZflSystemsOrganizationMode.FULL,
     ): String? {
         val diagnostics = if (parsedArtifact != null) diagnostics(snapshot, parsedArtifact) else diagnostics(snapshot)
-        if (diagnostics.any { it.severity == DiagnosticSeverity.ERROR }) {
+        if (diagnostics.any { it.preventsReading() }) {
             return null
         }
         return DslZflParser().organizeSystems(snapshot.text, mode)
@@ -243,19 +243,37 @@ class ZflLanguageModule(
 
     /**
      * What the semantic analysis finds beyond the syntax, such as `@rules(...)` naming a rule the flow does not declare
-     * (ZFL-R12). Only warnings and notes are shown: the analysis never turns a document that parses into an error here.
+     * (ZFL-R12). Of its errors only a call to an action the flow does not declare is shown (ZFL-X8): the others would turn flows
+     * that parse, and that are served today, into errors.
      */
     private fun semanticWarnings(snapshot: DocumentSnapshot, semanticModel: SemanticModel): List<Diagnostic> {
         val zflModel = (semanticModel as? ZflSemanticModel)?.model ?: return emptyList()
-        val diagnostics = try {
-            ZflSemanticAnalyzer().analyze(zflModel).diagnostics
+        val analyzed = try {
+            ZflSemanticAnalyzer().analyze(zflModel)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             return emptyList()
         }
         val lines = snapshot.text.lines()
-        return diagnostics.filter { it.severity != DslSeverity.ERROR }.mapNotNull { diagnostic ->
+        val unknownCalls = analyzed.diagnostics.filter { it.severity == DslSeverity.ERROR }.distinct().flatMap { diagnostic ->
+            val (caller, action) = UNKNOWN_CALL.find(diagnostic.message)?.destructured ?: return@flatMap emptyList()
+            // The analyzer places it at the command, or at the flow; the call says where the name is.
+            analyzed.flows.flatMap { flow -> flow.commands.filter { it.name == caller && flow.commands.none { command -> command.name == action } } }
+                .flatMap { it.calls() }.filter { it.target == null && it.action == action }.mapNotNull { it.line }.distinct().map { line ->
+                    val lineText = lines.getOrNull(line - 1).orEmpty()
+                    val start = Regex("""\bcall\s+(${Regex.escape(action)})\b""").find(lineText)?.let { it.range.last + 1 - action.length } ?: 0
+                    Diagnostic(
+                        uri = snapshot.ref.uri,
+                        range = Range(Position(line - 1, start), Position(line - 1, tokenEnd(lineText, start))),
+                        severity = DiagnosticSeverity.ERROR,
+                        message = diagnostic.message,
+                        code = SEMANTIC_CODE,
+                        data = mapOf("language" to languageId),
+                    )
+                }
+        }.distinct()
+        return unknownCalls + analyzed.diagnostics.filter { it.severity != DslSeverity.ERROR }.mapNotNull { diagnostic ->
             val ref = diagnostic.sourceRef ?: return@mapNotNull null
             val line = ref.line - 1
             val lineText = lines.getOrNull(line).orEmpty()
@@ -267,12 +285,18 @@ class ZflLanguageModule(
                 range = Range(Position(line, start), Position(line, end)),
                 severity = if (diagnostic.severity == DslSeverity.WARNING) DiagnosticSeverity.WARNING else DiagnosticSeverity.INFO,
                 message = diagnostic.message,
-                code = "zfl.semantic",
+                code = SEMANTIC_CODE,
                 data = mapOf("language" to languageId),
             )
         }
     }
 }
+
+private const val SEMANTIC_CODE = "zfl.semantic"
+private val UNKNOWN_CALL = Regex("""^Action '([^']*)' calls unknown action '([^']*)'""")
+
+/** Whether a document with this diagnostic cannot be read: an error of its syntax, not one of what a readable flow says. */
+internal fun Diagnostic.preventsReading(): Boolean = severity == DiagnosticSeverity.ERROR && code != SEMANTIC_CODE
 
 /** The end of the name (qualified ones included) or quoted string that starts at [start] of [line]; one character when none does. */
 internal fun tokenEnd(line: String, start: Int): Int {

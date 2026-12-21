@@ -16,6 +16,7 @@ import io.zenwave360.language.zfl.explore.ZflTraceStep
 import io.zenwave360.language.zfl.lint.ZflZdlLinter
 import io.zenwave360.language.zfl.semantic.Severity as DslSeverity
 import io.zenwave360.language.zfl.semantic.ZflCallStep
+import io.zenwave360.language.zfl.semantic.ZflCommand
 import io.zenwave360.language.zfl.semantic.ZflFlow
 import io.zenwave360.language.zfl.semantic.ZflSemanticAnalyzer
 import io.zenwave360.language.zfl.semantic.ZflSemanticDiagnostic
@@ -178,9 +179,9 @@ internal class ZflFlowChecks(
                 val zdlLine = finding.line
                 result += Diagnostic(
                     uri = uri, range = at, severity = DiagnosticSeverity.WARNING, message = message, code = "zfl.explore.${finding.check}", data = data,
-                    relatedInformation = if (zdlUri == null || zdlLine == null) emptyList() else listOf(
-                        RelatedInformation(zdlUri, wholeLine(zdlLines, zdlLine), finding.message),
-                    ),
+                    relatedInformation = listOfNotNull(
+                        if (zdlUri == null || zdlLine == null) null else RelatedInformation(zdlUri, wholeLine(zdlLines, zdlLine), finding.message),
+                    ) + storyInformation(finding.story, at),
                 )
                 return@forEach
             }
@@ -198,7 +199,7 @@ internal class ZflFlowChecks(
                 relatedInformation = storyInformation(finding.story, range) + finding.trace.map { traceInformation(it, range) },
             )
         }
-        val withoutZdl = flow.commands.mapNotNull { it.system }.distinct().filter { it !in zdls }
+        val withoutZdl = (flow.commands.mapNotNull { it.system } + flow.calls().mapNotNull { it.target?.system }).distinct().filter { it !in zdls }
         if (exploration.result == ZflExplorationResult.INCOMPLETE || withoutZdl.isNotEmpty()) {
             val reasons = withoutZdl.map { "system $it has no readable ZDL, so its aggregates are not tracked" } +
                 exploration.starts.flatMap { it.incomplete }.map { "${it.kind}: ${it.detail}${it.line?.let { line -> ", line $line" }.orEmpty()}" }.distinct()
@@ -289,41 +290,37 @@ internal class ZflFlowChecks(
 
         /**
          * `may fail: A, B` at the end of each `call … returns` line (ZFL-X6): the errors of the union the called ZDL method declares.
-         * No hint for a call whose method is not found or declares none.
+         * No hint for an async call, whose `returns` is ignored, nor for one whose method is not found or declares none.
          */
         fun callFailureHints(uri: String, model: Map<String, Any?>, zflModel: ZflSemanticModel, related: RelatedDocuments, text: String): List<InlayHint> {
             val zdls = winningZdls(uri, model, related)
             val lines = text.split('\n')
-            val seen = mutableSetOf<Int>()
-            fun calls(call: ZflCallStep?): List<ZflCallStep> =
-                if (call == null) emptyList() else listOf(call) + call.handlers.flatMap { calls(it.chainedCall) }
-            return zflModel.flows.flatMap { flow ->
-                flow.commands.flatMap { command ->
-                    val steps = command.occurrences.flatMap { it.steps }.ifEmpty { command.steps }
-                    steps.filterIsInstance<ZflCallStep>().flatMap { calls(it) }.mapNotNull { call ->
-                        val line = call.line ?: return@mapNotNull null
-                        if (call.returns == null || !seen.add(line)) return@mapNotNull null
-                        // `call System.Service.command` (ZFL-X8) names its method; an unqualified one is a command of the flow
-                        val qualified = call.target
-                        val method = if (qualified != null) {
-                            ((zdls[qualified.system]?.get("services") as? Map<*, *>)?.get(qualified.service) as? Map<*, *>)
-                                ?.let { (it["methods"] as? Map<*, *>)?.get(qualified.command) as? Map<*, *> }
-                        } else {
-                            val target = flow.commands.firstOrNull { it.name == call.action }
-                            val models = listOfNotNull(target?.system?.let(zdls::get)) + zdls.values
-                            models.firstNotNullOfOrNull { zdl ->
-                                (zdl["services"] as? Map<*, *>).orEmpty().values
-                                    .firstNotNullOfOrNull { ((it as? Map<*, *>)?.get("methods") as? Map<*, *>)?.get(call.action) as? Map<*, *> }
-                            }
-                        } ?: return@mapNotNull null
-                        val errors = (method["errors"] as? List<*>).orEmpty().mapNotNull { (it as? Map<*, *>)?.get("name") as? String }.distinct()
-                        if (errors.isEmpty()) return@mapNotNull null
-                        val index = line - 1
-                        val end = lines.getOrNull(index)?.trimEnd('\r', ' ', '\t')?.length ?: return@mapNotNull null
-                        InlayHint(Position(index, end), "may fail: ${errors.joinToString(", ")}", "Declared by the ZDL method ${call.action}")
-                    }
-                }
+            // a policy's occurrences repeat its calls, and a line may have several: one hint per line
+            val callsByLine = zflModel.flows.flatMap { flow -> flow.calls().map { flow to it } }
+                .filter { (_, call) -> call.returns != null && !call.async }
+                .groupBy { (_, call) -> call.line }
+            return callsByLine.mapNotNull { (line, calls) ->
+                val failing = calls.map { (flow, call) -> call.action to declaredErrors(zdls, flow, call) }.filter { it.second.isNotEmpty() }
+                if (line == null || failing.isEmpty()) return@mapNotNull null
+                val index = line - 1
+                val end = lines.getOrNull(index)?.trimEnd('\r', ' ', '\t')?.length ?: return@mapNotNull null
+                InlayHint(
+                    Position(index, end),
+                    "may fail: ${failing.flatMap { it.second }.distinct().joinToString(", ")}",
+                    "Declared by the ZDL method ${failing.map { it.first }.distinct().joinToString(", ")}",
+                )
             }
+        }
+
+        /** The errors the ZDL method of [call] declares: that of a qualified call (ZFL-X8), or that of the service its command declares. */
+        private fun declaredErrors(zdls: Map<String, ZdlModel>, flow: ZflFlow, call: ZflCallStep): List<String> {
+            val qualified = call.target
+            val command = if (qualified == null) flow.commands.firstOrNull { it.name == call.action } else null
+            val services = (zdls[qualified?.system ?: command?.system]?.get("services") as? Map<*, *>).orEmpty()
+            val service = qualified?.service ?: command?.service
+            val owners = if (service != null) listOf(services[service]) else services.values
+            val method = owners.firstNotNullOfOrNull { ((it as? Map<*, *>)?.get("methods") as? Map<*, *>)?.get(qualified?.command ?: call.action) as? Map<*, *> }
+            return (method?.get("errors") as? List<*>).orEmpty().mapNotNull { (it as? Map<*, *>)?.get("name") as? String }.distinct()
         }
 
         /** The semantic model of a parsed ZFL, or null when it cannot be analysed. */
@@ -407,4 +404,12 @@ internal class ZflFlowChecks(
                 null
             }
     }
+}
+
+/** Every call of the flow, those that handle the answer of another included. */
+internal fun ZflFlow.calls(): List<ZflCallStep> = commands.flatMap { it.calls() }
+
+internal fun ZflCommand.calls(): List<ZflCallStep> {
+    fun scan(call: ZflCallStep): List<ZflCallStep> = listOf(call) + call.handlers.flatMap { handler -> handler.chainedCall?.let(::scan).orEmpty() }
+    return occurrences.flatMap { it.steps }.ifEmpty { steps }.filterIsInstance<ZflCallStep>().flatMap(::scan)
 }

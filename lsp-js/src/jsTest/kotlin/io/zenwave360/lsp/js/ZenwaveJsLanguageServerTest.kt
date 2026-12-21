@@ -1319,6 +1319,25 @@ flow CheckoutFlow {
     }
 
     @Test
+    fun anUnqualifiedCallToACommandTheFlowDoesNotDeclareIsAnErrorAndTheFlowIsStillExplored(): Promise<Unit> {
+        val (server, recording) = listening()
+        val dir = "file:///workspace/fx20u"
+        val uri = "$dir/order.zfl"
+        recording.call("onDidOpenTextDocument", textDocumentItem("$dir/stock.zdl", "zdl", 1, fx20StockZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem("$dir/pay.zdl", "zdl", 1, fx20PayZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem(uri, "zfl", 1, fx20Flow.replace(Regex("""\s*do getPayment \{[^}]*\}"""), "")))
+
+        return server.linksPublishing!!.then {
+            // each publication replaces the one before
+            val error = (recording.diagnostics.last { it.uri == uri }.diagnostics as Array<dynamic>).single { it.severity == 1 }
+            assertEquals("Action 'expire' calls unknown action 'getPayment'.", error.message)
+            flowExploration(recording, jsonObject("textDocument" to jsonObject("uri" to uri)))
+        }.then { result: dynamic ->
+            assertEquals("F", result.flow)
+        }
+    }
+
+    @Test
     fun aQualifiedCallHasNoFalseDiagnosticsItsUnhandledFailuresAreAnInformationAndTheDefaultsAndVariantIdsHold(): Promise<Unit> {
         val (server, recording) = listening()
         val dir = "file:///workspace/fx20q"

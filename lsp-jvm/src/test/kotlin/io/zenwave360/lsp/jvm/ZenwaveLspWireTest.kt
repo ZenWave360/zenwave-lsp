@@ -863,6 +863,21 @@ class ZenwaveLspWireTest {
     }
 
     @Test
+    fun anUnqualifiedCallToACommandTheFlowDoesNotDeclareIsAnErrorAndTheFlowIsStillExplored() {
+        val dir = java.nio.file.Files.createTempDirectory("fx20u")
+        java.nio.file.Files.writeString(dir.resolve("stock.zdl"), FX20_STOCK_ZDL)
+        java.nio.file.Files.writeString(dir.resolve("pay.zdl"), FX20_PAY_ZDL)
+        val zflUri = uriOf(dir.resolve("order.zfl"))
+        initialize()
+        open(zflUri, "zfl", FX20_FLOW.replace(Regex("""\s*do getPayment \{[^}]*\}"""), ""))
+
+        val error = awaitDiagnostics(zflUri) { list -> list.any { it["severity"].asInt == 1 } }.single { it["severity"].asInt == 1 }
+
+        assertEquals("Action 'expire' calls unknown action 'getPayment'.", error["message"].asString)
+        assertEquals("F", request("zenwave/flowExploration", """{"textDocument":{"uri":"$zflUri"}}""").asJsonObject["flow"].asString)
+    }
+
+    @Test
     fun aQualifiedCallHasNoFalseDiagnosticsItsUnhandledFailuresAreAnInformationAndTheDefaultsAndVariantIdsHold() {
         val dir = java.nio.file.Files.createTempDirectory("fx20q")
         java.nio.file.Files.writeString(dir.resolve("stock.zdl"), FX20_STOCK_ZDL)

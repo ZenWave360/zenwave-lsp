@@ -1,7 +1,10 @@
 package io.zenwave360.lsp.core
 
+import io.zenwave360.lsp.core.contracts.DiagnosticSeverity
 import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
+import io.zenwave360.lsp.core.contracts.Position
+import io.zenwave360.lsp.core.contracts.Range
 import io.zenwave360.lsp.core.platform.InMemoryDocumentSessionStore
 import io.zenwave360.lsp.core.platform.ZenwaveLanguageServer
 import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
@@ -235,5 +238,88 @@ class ZflFlowExplorerFx20Test {
 
         assertEquals(viewIds.size, viewIds.toSet().size, "ids are unique: $viewIds")
         assertTrue(walkIds.all { it in viewIds }, "walk $walkIds, views $viewIds")
+    }
+
+    private suspend fun opened(name: String, text: String, payText: String = payZdl): Pair<ZenwaveLanguageServer, String> {
+        writeTestFile("fx20/$name/stock.zdl", stockZdl)
+        writeTestFile("fx20/$name/pay.zdl", payText)
+        val zfl = writeTestFile("fx20/$name/order.zfl", text)
+        return server().opened(zfl, text) to zfl
+    }
+
+    private val adminZdl = payZdl + "\n" + """
+        @aggregate
+        entity Audit { orderId String }
+        service AdminService for (Audit) {
+            getPayment(PayInput) Payment? | AdminOnly
+        }
+    """.trimIndent()
+
+    @Test
+    fun theHintOfAnUnqualifiedCallIsOfTheServiceItsCommandDeclares() = runTest {
+        val text = flow("stock.zdl", "pay.zdl").replace(Regex("""(do getPayment \{\s*service Pay\.)PayService"""), "$1AdminService")
+        val (server, zfl) = opened("service", text, adminZdl)
+
+        assertEquals(listOf("may fail: AdminOnly"), server.inlayHints(zfl).map { it.label })
+    }
+
+    @Test
+    fun aMethodMissingFromItsOwnSystemIsNotLookedForInAnother() = runTest {
+        val text = flow("stock.zdl", "pay.zdl").replace(Regex("""(do getPayment \{\s*service )Pay\.PayService"""), "$1Stock.StockService")
+        val (server, zfl) = opened("othersystem", text)
+
+        assertEquals(emptyList(), server.inlayHints(zfl).map { it.label })
+    }
+
+    private val undeclaredFlow = flow("stock.zdl", "pay.zdl").replace(Regex("""\s*do getPayment \{[^}]*\}"""), "")
+
+    @Test
+    fun anUnqualifiedCallToACommandTheFlowDoesNotDeclareIsOneErrorWithoutHint() = runTest {
+        val (server, zfl) = opened("undeclared", undeclaredFlow)
+
+        val error = server.diagnosticsWithLinks(zfl).orEmpty().single { it.severity == DiagnosticSeverity.ERROR }
+
+        assertEquals("Action 'expire' calls unknown action 'getPayment'.", error.message)
+        assertEquals("zfl.semantic", error.code)
+        val callLine = undeclaredFlow.lines().indexOfFirst { "call getPayment" in it }
+        val start = undeclaredFlow.lines()[callLine].indexOf("getPayment")
+        assertEquals(Range(Position(callLine, start), Position(callLine, start + "getPayment".length)), error.range)
+        assertEquals(emptyList(), server.inlayHints(zfl).map { it.label })
+    }
+
+    @Test
+    fun aFlowWithAnUnknownActionCanStillBeExploredAndOrganized() = runTest {
+        val (server, zfl) = opened("undeclaredserved", undeclaredFlow)
+
+        assertEquals("F", json(server.flowExploration(zfl))["flow"]!!.jsonPrimitive.content)
+        assertTrue(server.organizeZflServices(zfl) != null)
+    }
+
+    @Test
+    fun aMissingZdlThatOnlyAQualifiedCallUsesMakesTheExplorationIncomplete() = runTest {
+        val text = qualifiedFlow.replace(Regex("""\s*when Reserved do pay \{[^}]*\}"""), "").replace("pay.zdl", "missing.zdl")
+            .replace("paid: Paid", "paid: Reserved")
+        val (server, zfl) = opened("qualifiedmissing", text)
+
+        val incomplete = server.diagnosticsWithLinks(zfl).orEmpty().single { it.code == "zfl.explore.incomplete" }
+
+        assertTrue("system Pay has no readable ZDL" in incomplete.message, incomplete.message)
+    }
+
+    @Test
+    fun anAsyncCallHasNoMayFailHint() = runTest {
+        val (server, zfl) = opened("async", flow("stock.zdl", "pay.zdl").replace("call getPayment", "async call getPayment"))
+
+        assertEquals(emptyList(), server.inlayHints(zfl).map { it.label })
+    }
+
+    @Test
+    fun twoCallsOnOneLineShareAHintWithTheFailuresOfBoth() = runTest {
+        val call = "call getPayment returns Payment"
+        val (server, zfl) = opened("oneline", flow("stock.zdl", "pay.zdl").replace(call, "call release returns Reservation $call").replace("do getPayment {", "do release {\n        service Stock.StockService\n    }\n    do getPayment {"))
+        assertEquals(listOf("may fail: PaymentLookupFailed, PaymentGone"), server.inlayHints(zfl).map { it.label })
+
+        val (both, bothZfl) = opened("onelineboth", flow("stock.zdl", "pay.zdl").replace(call, "$call call pay returns Payment"), payZdl.replace("pay(PayInput) Payment", "pay(PayInput) Payment | PaymentGone | CardRefused"))
+        assertEquals(listOf("may fail: PaymentLookupFailed, PaymentGone, CardRefused"), both.inlayHints(bothZfl).map { it.label })
     }
 }

@@ -46,6 +46,7 @@ import io.zenwave360.lsp.core.visualization.ModelVisualizations
 import io.zenwave360.lsp.core.visualization.PreviewResult
 import io.zenwave360.lsp.core.visualization.VisualizedDocument
 import io.zenwave360.lsp.core.zfl.parseOrganizeMode
+import io.zenwave360.lsp.core.zfl.preventsReading
 import io.zenwave360.lsp.core.xref.CrossReferenceContribution
 import io.zenwave360.lsp.core.xref.CrossReferenceIndex
 import io.zenwave360.lsp.core.xref.toForwardTarget
@@ -442,7 +443,7 @@ class ZenwaveLanguageServer(
         }
         val module = entry.module as? io.zenwave360.lsp.core.zfl.ZflLanguageModule
             ?: throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri is not a ZFL document")
-        if (entry.diagnostics.any { it.severity == io.zenwave360.lsp.core.contracts.DiagnosticSeverity.ERROR }) {
+        if (entry.diagnostics.any { it.preventsReading() }) {
             throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "$uri has errors", entry.diagnostics)
         }
         return FlowRequestInputs(module, snapshot, entry, relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact)))

@@ -590,9 +590,12 @@ class ZflFlowChecksTest {
         assertTrue(e6.message.endsWith("(E6, flow OrderFlow, subject state:Payment.VOIDED)"), e6.message)
         assertEquals(DiagnosticSeverity.WARNING, e6.severity)
         assertEquals(lineOf(text, "Shop {"), e6.range.start.line)
-        val related = e6.relatedInformation.single()
+        val related = e6.relatedInformation.first()
         assertEquals(zdl, related.uri)
         assertEquals(lineOf(zdlText, "enum PaymentStatus"), related.range.start.line)
+        // spec:dsl-kotlin/flow-explorer#fx-r19: the rest of the story, on the diagnostic's own range
+        assertEquals(listOf("how: no trace of any start reaches it", "expected: a trace that reaches this state"), e6.relatedInformation.drop(1).map { it.message })
+        assertTrue(e6.relatedInformation.drop(1).all { it.uri == zfl && it.range == e6.range })
     }
 
     @Test
