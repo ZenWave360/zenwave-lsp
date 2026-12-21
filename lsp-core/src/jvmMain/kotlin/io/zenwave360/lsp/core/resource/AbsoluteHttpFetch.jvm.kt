@@ -36,8 +36,11 @@ internal class JvmAbsoluteHttpFetch(
     private val timeoutMs: Int = ABSOLUTE_HTTP_TIMEOUT_MS,
     private val maxBytes: Int = ABSOLUTE_HTTP_MAX_BYTES,
     private val clock: () -> Long = System::currentTimeMillis,
-) : AbsoluteHttpFetch {
-    override suspend fun exchange(url: String): AbsoluteHttpExchange {
+) : AbsoluteHttpFetch, HeaderedHttpFetch {
+    override suspend fun exchange(url: String): AbsoluteHttpExchange = exchange(url, emptyMap())
+
+    override suspend fun exchange(url: String, headers: Map<String, String>): AbsoluteHttpExchange {
+        requireSafeHeaders(headers)
         currentCoroutineContext().ensureActive()
         val uri = URI.create(url)
         val https = uri.scheme.equals("https", ignoreCase = true)
@@ -108,7 +111,7 @@ internal class JvmAbsoluteHttpFetch(
                 thread(name = "zenwave-absolute-http", isDaemon = true) {
                     try {
                         if (!cont.isActive) return@thread
-                        val exchange = readExchange(socket, active, deadline, https, host, port, target, hostHeader)
+                        val exchange = readExchange(socket, active, deadline, https, host, port, target, hostHeader, headers)
                         resumeValue(exchange)
                     } catch (error: Throwable) {
                         resumeError(mapFailure(error, timedOut.get(), deadline, cont.isActive))
@@ -147,6 +150,7 @@ internal class JvmAbsoluteHttpFetch(
         port: Int,
         target: String,
         hostHeader: String,
+        headers: Map<String, String>,
     ): AbsoluteHttpExchange {
         connect(socket, host, port, deadline)
         arm(active, deadline)
@@ -156,6 +160,7 @@ internal class JvmAbsoluteHttpFetch(
             append("Host: ").append(hostHeader).append("\r\n")
             append("Accept: application/json, application/yaml, */*\r\n")
             append("User-Agent: zenwave-lsp\r\n")
+            for ((name, value) in headers) append(name).append(": ").append(value).append("\r\n")
             append("Connection: close\r\n")
             append("\r\n")
         }
@@ -456,3 +461,5 @@ internal fun readLimited(stream: InputStream, maxBytes: Int, beforeRead: () -> U
     }
     return all.decodeToString()
 }
+
+actual fun platformHeaderedHttpFetch(): HeaderedHttpFetch = JvmAbsoluteHttpFetch()

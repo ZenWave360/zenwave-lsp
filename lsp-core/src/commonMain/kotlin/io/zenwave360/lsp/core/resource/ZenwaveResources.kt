@@ -282,6 +282,8 @@ object ZenwaveResources {
         entry: DeclaredResource,
         allowedDomains: List<String>,
         http: AbsoluteHttpFetch,
+        /** AR-R7: when given, a 401 or 403 is asked about and read again with the answer. */
+        credentials: AbsoluteCredentials? = null,
     ): ManifestResourceLoadResult {
         val path = entry.path
         val canonical = AbsoluteUriPolicy.parse(path) ?: throw AbsoluteUriNotAllowed(path, null)
@@ -289,7 +291,17 @@ object ZenwaveResources {
             throw AbsoluteUriNotAllowed(path, canonical.host)
         }
         return try {
-            val text = AbsoluteHttpReads.read(http, allowedDomains, canonical)
+            val text = if (credentials == null) {
+                AbsoluteHttpReads.read(http, allowedDomains, canonical)
+            } else {
+                withCredentials(credentials.provider) { session ->
+                    try {
+                        AbsoluteHttpReads.read(SessionAbsoluteFetch(credentials.http, session), allowedDomains, canonical)
+                    } catch (refused: AbsoluteHttpStatusException) {
+                        if (refused.status == 401 || refused.status == 403) throw HttpRefused(refused.status, refused.url) else throw refused
+                    }
+                }
+            }
             ManifestResourceLoadResult(path, ManifestResolvedResource(canonical.scheme, canonical.url), text)
         } catch (refused: AbsoluteUriNotAllowed) {
             throw refused

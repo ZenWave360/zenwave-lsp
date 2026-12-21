@@ -31,6 +31,9 @@ data class AbsoluteHttpExchange(
     val body: String,
 )
 
+/** An absolute read answered [status] at [url], the hop that answered. The message has no URL, as before. */
+internal class AbsoluteHttpStatusException(val status: Int, val url: String) : RuntimeException("HTTP $status")
+
 /** A fetch that stopped because it took longer than [ABSOLUTE_HTTP_TIMEOUT_MS] or the body passed [ABSOLUTE_HTTP_MAX_BYTES]. */
 class AbsoluteHttpTransferException(message: String) : RuntimeException(message)
 
@@ -125,7 +128,7 @@ internal object AbsoluteHttpReads {
                 throw AbsoluteUriNotAllowed(current.url, current.host, BROWSER_REDIRECT_UNCHECKED)
             }
             if (exchange.status !in REDIRECT_STATUS) {
-                if (exchange.status !in 200..299) throw RuntimeException("HTTP ${exchange.status}")
+                if (exchange.status !in 200..299) throw AbsoluteHttpStatusException(exchange.status, current.url)
                 return exchange.body
             }
             followed += 1
