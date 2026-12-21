@@ -99,6 +99,17 @@ class ZflFlowExplorerFx20Test {
         }
     """.trimIndent()
 
+    private val qualifiedFlow = flow("stock.zdl", "pay.zdl")
+        .replace("call getPayment returns Payment", "call Pay.PayService.getPayment returns Payment")
+        .replace(Regex("""\s*do getPayment \{[^}]*\}"""), "") // a qualified call names a command the flow does not declare
+
+    private suspend fun openedQualified(name: String): Pair<ZenwaveLanguageServer, String> {
+        writeTestFile("fx20/$name/stock.zdl", stockZdl)
+        writeTestFile("fx20/$name/pay.zdl", payZdl)
+        val zfl = writeTestFile("fx20/$name/order.zfl", qualifiedFlow)
+        return server().opened(zfl, qualifiedFlow) to zfl
+    }
+
     private suspend fun opened(name: String): Pair<ZenwaveLanguageServer, String> {
         val stock = writeTestFile("fx20/$name/stock.zdl", stockZdl)
         val pay = writeTestFile("fx20/$name/pay.zdl", payZdl)
@@ -113,7 +124,7 @@ class ZflFlowExplorerFx20Test {
     fun everySwitchOfTheExplorerIsAParameter() = runTest {
         val (server, zfl) = opened("switches")
         val switches = mapOf(
-            "unlessRace" to "false", "ruleChoice" to "perStep", "crossContextRead" to "stale",
+            "unlessRace" to "true", "ruleChoice" to "perStep", "crossContextRead" to "stale",
             "joinOrdered" to "true", "joinFires" to "perPair", "joinEventAlsoSingle" to "false", "halfJoinAtRest" to "alwaysWarn",
             "afterAsyncCall" to "sameStep",
         )
@@ -154,14 +165,12 @@ class ZflFlowExplorerFx20Test {
     }
 
     @Test
-    fun theUnlessRaceChangesWhatTheExplorerFinds() = runTest {
+    fun unlessRaceIsOffByDefaultAndListedWhenTurnedOn() = runTest {
         val (server, zfl) = opened("race")
 
-        val atomic = json(server.flowStateGraph(zfl, semantics = mapOf("unlessRace" to "false")))["nodes"]!!.jsonArray.size
-        val raced = json(server.flowStateGraph(zfl))["nodes"]!!.jsonArray.size
-
-        assertTrue(atomic > 0 && raced > 0)
-        assertEquals("false", json(server.flowStateGraph(zfl, semantics = mapOf("unlessRace" to "false")))["semantics"]!!.jsonObject["unlessRace"]!!.jsonPrimitive.content)
+        assertEquals(null, json(server.flowStateGraph(zfl))["semantics"]!!.jsonObject["unlessRace"])
+        assertEquals("true", json(server.flowStateGraph(zfl, semantics = mapOf("unlessRace" to "true")))["semantics"]!!.jsonObject["unlessRace"]!!.jsonPrimitive.content)
+        assertEquals(null, json(server.flowExploration(zfl, semantics = mapOf("unlessRace" to "false")))["semantics"]!!.jsonObject["unlessRace"])
     }
 
     @Test
@@ -194,4 +203,37 @@ class ZflFlowExplorerFx20Test {
     }
 
     private fun flowText(uri: String): String = flow("stock.zdl", "pay.zdl").also { check(uri.isNotEmpty()) }
+
+    @Test
+    fun aQualifiedCallResolvesWithoutFalseDiagnosticsAndTheUnhandledFailuresAreAnInformation() = runTest {
+        val (server, zfl) = openedQualified("qualified")
+
+        val diagnostics = server.diagnosticsWithLinks(zfl).orEmpty()
+
+        assertEquals(emptyList(), diagnostics.filter { it.severity == io.zenwave360.lsp.core.contracts.DiagnosticSeverity.ERROR }.map { it.message })
+        assertEquals(emptyList(), diagnostics.filter { "unknown action" in it.message || "has no service" in it.message || "which the flow declares" in it.message }.map { it.message })
+        val info = diagnostics.single { "which may fail" in it.message }
+        assertEquals(io.zenwave360.lsp.core.contracts.DiagnosticSeverity.INFO, info.severity)
+        assertTrue("'expire' calls 'Pay.PayService.getPayment', which may fail: PaymentLookupFailed, PaymentGone, and no 'on' of the call handles it." in info.message, info.message)
+        assertEquals("may fail: PaymentLookupFailed, PaymentGone", server.inlayHints(zfl).single().label)
+        assertEquals("F", json(server.flowExploration(zfl))["flow"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun theUnqualifiedFlowAlsoGetsTheInformation() = runTest {
+        val (server, zfl) = opened("unhandled")
+
+        assertTrue(server.diagnosticsWithLinks(zfl).orEmpty().any { "which may fail: PaymentLookupFailed, PaymentGone" in it.message && it.severity == io.zenwave360.lsp.core.contracts.DiagnosticSeverity.INFO })
+    }
+
+    @Test
+    fun theVariantIdsOfTheWalkAreThoseOfTheEventFlowViews() = runTest {
+        val (server, zfl) = opened("variants")
+
+        val viewIds = server.eventFlowViews(zfl).variants.map { it.id }
+        val walkIds = json(server.flowWalk(zfl))["variants"]!!.jsonArray.map { it.jsonObject["variantId"]!!.jsonPrimitive.content }
+
+        assertEquals(viewIds.size, viewIds.toSet().size, "ids are unique: $viewIds")
+        assertTrue(walkIds.all { it in viewIds }, "walk $walkIds, views $viewIds")
+    }
 }

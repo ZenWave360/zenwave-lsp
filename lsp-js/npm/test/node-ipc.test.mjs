@@ -655,11 +655,11 @@ describe('Node IPC entry point', { timeout: 120_000 }, () => {
 
     const result = await server.connection.sendRequest('zenwave/flowExploration', {
       textDocument: { uri: zflUri },
-      semantics: { unlessRace: false, ruleChoice: 'perStep', crossContextRead: 'stale', joinOrdered: true, afterAsyncCall: 'sameStep' },
+      semantics: { unlessRace: true, ruleChoice: 'perStep', crossContextRead: 'stale', joinOrdered: true, afterAsyncCall: 'sameStep' },
     });
     assert.deepEqual(
       ['unlessRace', 'ruleChoice', 'crossContextRead', 'joinOrdered', 'afterAsyncCall'].map((name) => result.semantics[name]),
-      ['false', 'perStep', 'stale', 'true', 'sameStep'],
+      ['true', 'perStep', 'stale', 'true', 'sameStep'],
     );
     const story = result.starts.flatMap((start) => start.findings ?? []).find((finding) => finding.story).story;
     assert.deepEqual(Object.keys(story).sort(), ['expected', 'how', 'what']);
@@ -688,6 +688,60 @@ describe('Node IPC entry point', { timeout: 120_000 }, () => {
     assert.equal(hints.length, 1);
     assert.equal(hints[0].label.trim(), 'may fail: PaymentLookupFailed, PaymentGone');
     assert.equal(hints[0].position.line, zfl.split('\n').findIndex((line) => line.includes('call getPayment returns Payment')));
+  });
+
+  test('FX/20: a qualified call, the unhandled failures as an information, the defaults and the variant ids', async () => {
+    const dir = 'file:///workspace/fx20q';
+    const stock = [
+      '@aggregate', '@lifecycle(field: status, initial: RESERVED)',
+      'entity Reservation { orderId String required unique  status ReservationStatus }', 'enum ReservationStatus { RESERVED, RELEASED }',
+      'input StockInput { orderId String }', 'service StockService for (Reservation) {',
+      '    @transition(to: RESERVED)', '    reserve(StockInput) Reservation',
+      '    @transition(from: RESERVED, to: RELEASED)', '    release(StockInput) Reservation',
+      '    @transition(from: RESERVED, to: RELEASED)', '    expire(StockInput) Reservation', '}',
+    ].join('\n');
+    const pay = [
+      '@aggregate', '@lifecycle(field: status, initial: STARTED)',
+      'entity Payment { orderId String required unique  status PaymentStatus }', 'enum PaymentStatus { STARTED, DONE }',
+      'input PayInput { orderId String }', 'service PayService for (Payment) {',
+      '    @transition(to: STARTED)', '    pay(PayInput) Payment',
+      '    getPayment(PayInput) Payment? | PaymentLookupFailed | PaymentGone', '}',
+    ].join('\n');
+    const zfl = [
+      'systems {', '    @zdl("stock.zdl")', '    Stock { service StockService { commands: reserve, release, expire } }',
+      '    @zdl("pay.zdl")', '    Pay { service PayService { commands: pay, getPayment } }', '}',
+      'flow F {', '    view V by Reservation.orderId { Reservation Payment.orderId }', '    start Go { orderId String }',
+      '    when Go do reserve {', '        service Stock.StockService', '        emits Reserved', '    }',
+      '    when Reserved do pay {', '        service Pay.PayService', '        emits Paid', '    }',
+      '    timer after Reserved "10 minutes" do expire {', '        service Stock.StockService',
+      '        call Pay.PayService.getPayment returns Payment', '        on { Payment: not none } noop("payment owns the end")', '        emits Expired', '    }',
+      '    end {', '        paid: Paid { Reservation: RESERVED }', '        expired: Expired { Reservation: RELEASED }', '    }', '}',
+    ].join('\n');
+    const zflUri = `${dir}/order.zfl`;
+    for (const [name, languageId, text] of [['stock.zdl', 'zdl', stock], ['pay.zdl', 'zdl', pay], ['order.zfl', 'zfl', zfl]]) {
+      await server.connection.sendNotification('textDocument/didOpen', { textDocument: { uri: `${dir}/${name}`, languageId, version: 1, text } });
+    }
+
+    let info;
+    for (let attempt = 0; attempt < 10 && !info; attempt++) {
+      const diagnostics = await within(10, server.diagnosticsFor(zflUri), 'flow diagnostics');
+      assert.ok(diagnostics.every((d) => d.severity !== 1 && !d.message.includes('which the flow declares')), JSON.stringify(diagnostics));
+      info = diagnostics.find((d) => d.message.includes('which may fail'));
+    }
+    assert.ok(info, 'the information');
+    assert.equal(info.severity, 3);
+    assert.equal(info.message, "'expire' calls 'Pay.PayService.getPayment', which may fail: PaymentLookupFailed, PaymentGone, and no 'on' of the call handles it.");
+    const result = await server.connection.sendRequest('zenwave/flowExploration', { textDocument: { uri: zflUri } });
+    assert.equal(result.semantics.unlessRace, undefined);
+    const views = await server.connection.sendRequest('zenwave/eventFlowViews', { textDocument: { uri: zflUri } });
+    const walk = await server.connection.sendRequest('zenwave/flowWalk', { textDocument: { uri: zflUri } });
+    const viewIds = views.variants.map((variant) => variant.id);
+    assert.equal(new Set(viewIds).size, viewIds.length);
+    assert.ok(walk.variants.every((variant) => viewIds.includes(variant.variantId)), JSON.stringify({ viewIds, walk: walk.variants.map((v) => v.variantId) }));
+    const hints = await server.connection.sendRequest('textDocument/inlayHint', {
+      textDocument: { uri: zflUri }, range: { start: { line: 0, character: 0 }, end: { line: 99, character: 0 } },
+    });
+    assert.equal(hints[0].label.trim(), 'may fail: PaymentLookupFailed, PaymentGone');
   });
 
   test('an unregistered request is answered with MethodNotFound', async () => {

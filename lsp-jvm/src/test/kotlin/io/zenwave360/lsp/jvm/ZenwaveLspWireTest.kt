@@ -829,9 +829,9 @@ class ZenwaveLspWireTest {
         open(zflUri, "zfl", FX20_FLOW)
         val uri = """"textDocument":{"uri":"$zflUri"}"""
 
-        val result = request("zenwave/flowExploration", """{$uri,"semantics":{"unlessRace":false,"ruleChoice":"perStep","crossContextRead":"stale","joinOrdered":true,"afterAsyncCall":"sameStep"}}""").asJsonObject
+        val result = request("zenwave/flowExploration", """{$uri,"semantics":{"unlessRace":true,"ruleChoice":"perStep","crossContextRead":"stale","joinOrdered":true,"afterAsyncCall":"sameStep"}}""").asJsonObject
         val used = result["semantics"].asJsonObject
-        assertEquals("false", used["unlessRace"].asString)
+        assertEquals("true", used["unlessRace"].asString)
         assertEquals("perStep", used["ruleChoice"].asString)
         assertEquals("stale", used["crossContextRead"].asString)
         assertEquals("true", used["joinOrdered"].asString)
@@ -860,6 +860,33 @@ class ZenwaveLspWireTest {
         assertEquals(1, hints.size())
         assertEquals("may fail: PaymentLookupFailed, PaymentGone", hints[0].asJsonObject["label"].asString.trim())
         assertEquals(callLine, hints[0].asJsonObject["position"].asJsonObject["line"].asInt)
+    }
+
+    @Test
+    fun aQualifiedCallHasNoFalseDiagnosticsItsUnhandledFailuresAreAnInformationAndTheDefaultsAndVariantIdsHold() {
+        val dir = java.nio.file.Files.createTempDirectory("fx20q")
+        java.nio.file.Files.writeString(dir.resolve("stock.zdl"), FX20_STOCK_ZDL)
+        java.nio.file.Files.writeString(dir.resolve("pay.zdl"), FX20_PAY_ZDL)
+        val zflUri = uriOf(dir.resolve("order.zfl"))
+        val text = FX20_FLOW.replace("call getPayment returns Payment", "call Pay.PayService.getPayment returns Payment").replace(Regex("""\s*do getPayment \{[^}]*\}"""), "")
+        initialize()
+        open(zflUri, "zfl", text)
+        val uri = """"textDocument":{"uri":"$zflUri"}"""
+
+        val diagnostics = awaitDiagnostics(zflUri) { list -> list.any { "which may fail" in it["message"].asString } }
+
+        assertTrue(diagnostics.none { it["severity"].asInt == 1 }, diagnostics.toString())
+        assertTrue(diagnostics.none { "unknown action" in it["message"].asString || "has no service" in it["message"].asString || "which the flow declares" in it["message"].asString })
+        val info = diagnostics.single { "which may fail" in it["message"].asString }
+        assertEquals(3, info["severity"].asInt)
+        assertEquals("'expire' calls 'Pay.PayService.getPayment', which may fail: PaymentLookupFailed, PaymentGone, and no 'on' of the call handles it.", info["message"].asString)
+        val hints = request("textDocument/inlayHint", """{$uri,"range":{"start":{"line":0,"character":0},"end":{"line":99,"character":0}}}""").asJsonArray
+        assertEquals("may fail: PaymentLookupFailed, PaymentGone", hints.single().asJsonObject["label"].asString.trim())
+        assertFalse(request("zenwave/flowExploration", """{$uri}""").asJsonObject["semantics"].asJsonObject.has("unlessRace"), "off by default")
+        val viewIds = request("zenwave/eventFlowViews", """{$uri}""").asJsonObject["variants"].asJsonArray.map { it.asJsonObject["id"].asString }
+        val walkIds = request("zenwave/flowWalk", """{$uri}""").asJsonObject["variants"].asJsonArray.map { it.asJsonObject["variantId"].asString }
+        assertEquals(viewIds.size, viewIds.toSet().size)
+        assertTrue(walkIds.all { it in viewIds }, "walk $walkIds, views $viewIds")
     }
 
     @Test

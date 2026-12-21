@@ -303,11 +303,18 @@ internal class ZflFlowChecks(
                     steps.filterIsInstance<ZflCallStep>().flatMap { calls(it) }.mapNotNull { call ->
                         val line = call.line ?: return@mapNotNull null
                         if (call.returns == null || !seen.add(line)) return@mapNotNull null
-                        val target = flow.commands.firstOrNull { it.name == call.action }
-                        val models = listOfNotNull(target?.system?.let(zdls::get)) + zdls.values
-                        val method = models.firstNotNullOfOrNull { zdl ->
-                            (zdl["services"] as? Map<*, *>).orEmpty().values
-                                .firstNotNullOfOrNull { ((it as? Map<*, *>)?.get("methods") as? Map<*, *>)?.get(call.action) as? Map<*, *> }
+                        // `call System.Service.command` (ZFL-X8) names its method; an unqualified one is a command of the flow
+                        val qualified = call.target
+                        val method = if (qualified != null) {
+                            ((zdls[qualified.system]?.get("services") as? Map<*, *>)?.get(qualified.service) as? Map<*, *>)
+                                ?.let { (it["methods"] as? Map<*, *>)?.get(qualified.command) as? Map<*, *> }
+                        } else {
+                            val target = flow.commands.firstOrNull { it.name == call.action }
+                            val models = listOfNotNull(target?.system?.let(zdls::get)) + zdls.values
+                            models.firstNotNullOfOrNull { zdl ->
+                                (zdl["services"] as? Map<*, *>).orEmpty().values
+                                    .firstNotNullOfOrNull { ((it as? Map<*, *>)?.get("methods") as? Map<*, *>)?.get(call.action) as? Map<*, *> }
+                            }
                         } ?: return@mapNotNull null
                         val errors = (method["errors"] as? List<*>).orEmpty().mapNotNull { (it as? Map<*, *>)?.get("name") as? String }.distinct()
                         if (errors.isEmpty()) return@mapNotNull null
