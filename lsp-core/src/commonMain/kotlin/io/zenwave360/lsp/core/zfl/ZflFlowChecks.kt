@@ -11,9 +11,11 @@ import io.zenwave360.language.zfl.explore.ZflExplorationChecks
 import io.zenwave360.language.zfl.explore.ZflExplorationResult
 import io.zenwave360.language.zfl.explore.ZflFlowExplorer
 import io.zenwave360.language.zfl.explore.ZflStepKind
+import io.zenwave360.language.zfl.explore.ZflStory
 import io.zenwave360.language.zfl.explore.ZflTraceStep
 import io.zenwave360.language.zfl.lint.ZflZdlLinter
 import io.zenwave360.language.zfl.semantic.Severity as DslSeverity
+import io.zenwave360.language.zfl.semantic.ZflCallStep
 import io.zenwave360.language.zfl.semantic.ZflFlow
 import io.zenwave360.language.zfl.semantic.ZflSemanticAnalyzer
 import io.zenwave360.language.zfl.semantic.ZflSemanticDiagnostic
@@ -23,6 +25,7 @@ import io.zenwave360.language.zfl.walk.zflWalkDiagnostics
 import io.zenwave360.lsp.core.contracts.Diagnostic
 import io.zenwave360.lsp.core.contracts.DiagnosticSeverity
 import io.zenwave360.lsp.core.contracts.Position
+import io.zenwave360.lsp.core.contracts.InlayHint
 import io.zenwave360.lsp.core.contracts.Range
 import io.zenwave360.lsp.core.contracts.RelatedDocuments
 import io.zenwave360.lsp.core.contracts.RelatedInformation
@@ -160,7 +163,8 @@ internal class ZflFlowChecks(
         val seen = mutableSetOf<Triple<String, Int?, String>>()
         (exploration.starts.flatMap { it.findings } + exploration.findings).forEach { finding ->
             // The subject is in the text too: a client may keep only the message of a diagnostic (a code action context drops `data`).
-            val message = "${finding.message} (${finding.check}, flow ${flow.name}${finding.subject?.let { ", subject $it" }.orEmpty()})"
+            // The diagnostic says what happens (FX-R19); how it gets there and what was expected are related information.
+            val message = "${finding.story?.what ?: finding.message} (${finding.check}, flow ${flow.name}${finding.subject?.let { ", subject $it" }.orEmpty()})"
             val data = buildMap {
                 put("language", "zfl"); put("check", finding.check); put("flow", flow.name)
                 finding.subject?.let { put("subject", it) }
@@ -191,7 +195,7 @@ internal class ZflFlowChecks(
                 message = message,
                 code = "zfl.explore.${finding.check}",
                 data = data,
-                relatedInformation = finding.trace.map { traceInformation(it, range) },
+                relatedInformation = storyInformation(finding.story, range) + finding.trace.map { traceInformation(it, range) },
             )
         }
         val withoutZdl = flow.commands.mapNotNull { it.system }.distinct().filter { it !in zdls }
@@ -209,6 +213,13 @@ internal class ZflFlowChecks(
         }
         return result
     }
+
+    /** The `how` and the `expected` of a story (FX-R19), as related information on the diagnostic's own range. */
+    private fun storyInformation(story: ZflStory?, range: Range): List<RelatedInformation> =
+        if (story == null) emptyList() else listOf(
+            RelatedInformation(uri, range, "how: ${story.how}"),
+            RelatedInformation(uri, range, "expected: ${story.expected}"),
+        )
 
     /** The whole of a 1-based [line] of a document, as the text [lines] have it. */
     private fun wholeLine(lines: List<String>, line: Int): Range {
@@ -275,6 +286,38 @@ internal class ZflFlowChecks(
 
         private fun winningZdls(uri: String, model: Map<String, Any?>, related: RelatedDocuments): Map<String, ZdlModel> =
             parseWinners(winningZdlUris(uri, model, related), related)
+
+        /**
+         * `may fail: A, B` at the end of each `call … returns` line (ZFL-X6): the errors of the union the called ZDL method declares.
+         * No hint for a call whose method is not found or declares none.
+         */
+        fun callFailureHints(uri: String, model: Map<String, Any?>, zflModel: ZflSemanticModel, related: RelatedDocuments, text: String): List<InlayHint> {
+            val zdls = winningZdls(uri, model, related)
+            val lines = text.split('\n')
+            val seen = mutableSetOf<Int>()
+            fun calls(call: ZflCallStep?): List<ZflCallStep> =
+                if (call == null) emptyList() else listOf(call) + call.handlers.flatMap { calls(it.chainedCall) }
+            return zflModel.flows.flatMap { flow ->
+                flow.commands.flatMap { command ->
+                    val steps = command.occurrences.flatMap { it.steps }.ifEmpty { command.steps }
+                    steps.filterIsInstance<ZflCallStep>().flatMap { calls(it) }.mapNotNull { call ->
+                        val line = call.line ?: return@mapNotNull null
+                        if (call.returns == null || !seen.add(line)) return@mapNotNull null
+                        val target = flow.commands.firstOrNull { it.name == call.action }
+                        val models = listOfNotNull(target?.system?.let(zdls::get)) + zdls.values
+                        val method = models.firstNotNullOfOrNull { zdl ->
+                            (zdl["services"] as? Map<*, *>).orEmpty().values
+                                .firstNotNullOfOrNull { ((it as? Map<*, *>)?.get("methods") as? Map<*, *>)?.get(call.action) as? Map<*, *> }
+                        } ?: return@mapNotNull null
+                        val errors = (method["errors"] as? List<*>).orEmpty().mapNotNull { (it as? Map<*, *>)?.get("name") as? String }.distinct()
+                        if (errors.isEmpty()) return@mapNotNull null
+                        val index = line - 1
+                        val end = lines.getOrNull(index)?.trimEnd('\r', ' ', '\t')?.length ?: return@mapNotNull null
+                        InlayHint(Position(index, end), "may fail: ${errors.joinToString(", ")}", "Declared by the ZDL method ${call.action}")
+                    }
+                }
+            }
+        }
 
         /** The semantic model of a parsed ZFL, or null when it cannot be analysed. */
         fun analyze(zfl: ZflModel): ZflSemanticModel? = guarded { ZflSemanticAnalyzer().analyze(zfl) }

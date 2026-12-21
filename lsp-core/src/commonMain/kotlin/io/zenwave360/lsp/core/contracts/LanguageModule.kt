@@ -46,6 +46,9 @@ interface LanguageModule {
     /** The diagnostics for links to documents that [related] could not reach. */
     fun linkDiagnostics(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<Diagnostic> = emptyList()
 
+    /** The inlay hints of the document, given the documents [related] it links ([linkDependencies]). */
+    fun inlayHints(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<InlayHint> = emptyList()
+
     fun hierarchy(snapshot: DocumentSnapshot): List<HierarchyNode>
 
     fun hierarchy(snapshot: DocumentSnapshot, parsedArtifact: Any?): List<HierarchyNode> =

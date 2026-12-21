@@ -5,6 +5,7 @@ import io.zenwave360.language.zfl.formatter.ZflFormatter
 import io.zenwave360.language.zfl.formatter.ZflSystemsOrganizationMode
 import io.zenwave360.lsp.core.contracts.CompletionItem
 import io.zenwave360.lsp.core.contracts.Diagnostic
+import io.zenwave360.lsp.core.contracts.InlayHint
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.DocumentSymbolRef
 import io.zenwave360.lsp.core.contracts.HierarchyNode
@@ -125,6 +126,15 @@ class ZflLanguageModule(
         return missing + ZflFlowChecks(uri, snapshot.text, data, zflModel, related) { flow, zdls ->
             explorations.getOrPut(ZflExplorationCache.key(uri, snapshot.ref.version, snapshot.text, related, flow.name, null, null)) { ZflFlowExplorer().explore(flow, zdls) }
         }.diagnostics()
+    }
+
+    /** `may fail: …` after each `call … returns` (ZFL-X6), from the ZDLs in [related]. A document with syntax errors has none. */
+    override fun inlayHints(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<InlayHint> {
+        val semanticModel = parsedArtifact as SemanticModel
+        val data = semanticModel.asZflMap()
+        if (data["problems"].asZflList().isNotEmpty()) return emptyList()
+        val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) } ?: return emptyList()
+        return ZflFlowChecks.callFailureHints(snapshot.ref.uri, data, zflModel, related, snapshot.text)
     }
 
     /** The exploration of a flow of an open document against the ZDLs in [related] (FX-R7). */

@@ -352,6 +352,10 @@ class ZenwaveJsLanguageServer(
         customRequests.forEach { (method, handler) ->
             connection.onRequest(method) { params: dynamic -> handler(params) }
         }
+        // Inlay hints (ZFL-X6): the fake connections of some tests have no `languages`.
+        if (isPresent(connection.languages) && isPresent(connection.languages.inlayHint)) {
+            connection.languages.inlayHint.on { params: dynamic -> inlayHint(params) }
+        }
         // The fake connections of some tests do not know these two.
         if (isPresent(connection.onDidChangeWatchedFiles)) {
             connection.onDidChangeWatchedFiles { params: dynamic -> didChangeWatchedFiles(params) }
@@ -583,6 +587,21 @@ class ZenwaveJsLanguageServer(
         ).filter { codeActionKindRequested(it.kind, params.context?.only) }.map(::codeActionToJson).toTypedArray()
     }
 
+    fun inlayHint(params: dynamic): dynamic = answer {
+        val range = params.range
+        server.inlayHints(
+            params.textDocument.uri as String,
+            if (isPresent(range)) Range(positionFromJson(range.start), positionFromJson(range.end)) else null,
+        ).map { hint ->
+            jsonObject(
+                "position" to positionToJson(hint.position),
+                "label" to hint.label,
+                "tooltip" to hint.tooltip,
+                "paddingLeft" to hint.paddingLeft,
+            )
+        }.toTypedArray()
+    }
+
     fun references(params: dynamic): dynamic {
         val uri = params.textDocument.uri as String
         val semanticId = server.hover(uri, positionFromJson(params.position))?.documentSymbol?.referenceId
@@ -612,6 +631,7 @@ class ZenwaveJsLanguageServer(
             "referencesProvider" to moduleCapabilities.any { it.supportsReferences },
             "documentSymbolProvider" to moduleCapabilities.any { it.supportsHierarchy },
             "documentFormattingProvider" to moduleCapabilities.any { it.supportsFormatting },
+            "inlayHintProvider" to moduleCapabilities.any { it.languageId == "zfl" },
             "completionProvider" to if (moduleCapabilities.any { it.supportsCompletion }) {
                 jsonObject("resolveProvider" to false, "triggerCharacters" to arrayOf("(", ",", "\"", " "))
             } else {

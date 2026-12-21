@@ -572,9 +572,11 @@ describe('Node IPC entry point', { timeout: 120_000 }, () => {
     }
     assert.ok(stuck, 'an explorer diagnostic');
     assert.equal(stuck.severity, 2);
+    assert.ok(stuck.message.startsWith('the flow stops with no end reached'), stuck.message);
+    assert.ok(stuck.relatedInformation[0].message.startsWith('how: ') && stuck.relatedInformation[1].message.startsWith('expected: '));
     assert.equal(stuck.range.start.line, zfl.split('\n').findIndex((l) => l.includes('when PaymentDeclined do cancelOrder')));
     assert.deepEqual(
-      stuck.relatedInformation.slice(1).map((entry) => entry.message.split(': ')[1].split(' ')[0]),
+      stuck.relatedInformation.slice(3).map((entry) => entry.message.split(': ')[1].split(' ')[0]),
       ['placeOrder', 'authorizePayment', 'cancelOrder'],
     );
     assert.equal(stuck.relatedInformation.at(-1).location.uri, zflUri);
@@ -616,6 +618,76 @@ describe('Node IPC entry point', { timeout: 120_000 }, () => {
     assert.equal(walk.flow, 'OrderFlow');
     assert.ok(walk.variants.length > 0 && walk.variants.every((v) => typeof v.variantId === 'string' && typeof v.failing === 'boolean'));
     assert.equal((await requestFailure(server, 'zenwave/flowWalk', { textDocument: { uri: zflUri }, flow: 'Other' })).code, INVALID_PARAMS);
+  });
+
+  test('FX/20: the new switches, the graph members and stories, and the may fail inlay hint', async () => {
+    const dir = 'file:///workspace/fx20';
+    const stock = [
+      '@aggregate', '@lifecycle(field: status, initial: RESERVED)',
+      'entity Reservation { orderId String required unique  status ReservationStatus }', 'enum ReservationStatus { RESERVED, RELEASED }',
+      'input StockInput { orderId String }', 'service StockService for (Reservation) {',
+      '    @transition(to: RESERVED)', '    reserve(StockInput) Reservation',
+      '    @transition(from: RESERVED, to: RELEASED)', '    release(StockInput) Reservation',
+      '    @transition(from: RESERVED, to: RELEASED)', '    expire(StockInput) Reservation', '}',
+    ].join('\n');
+    const pay = [
+      '@aggregate', '@lifecycle(field: status, initial: STARTED)',
+      'entity Payment { orderId String required unique  status PaymentStatus }', 'enum PaymentStatus { STARTED, DONE }',
+      'input PayInput { orderId String }', 'service PayService for (Payment) {',
+      '    @transition(to: STARTED)', '    pay(PayInput) Payment',
+      '    getPayment(PayInput) Payment? | PaymentLookupFailed | PaymentGone', '}',
+    ].join('\n');
+    const zfl = [
+      'systems {', '    @zdl("stock.zdl")', '    Stock { service StockService { commands: reserve, release, expire } }',
+      '    @zdl("pay.zdl")', '    Pay { service PayService { commands: pay, getPayment } }', '}',
+      'flow F {', '    view V by Reservation.orderId { Reservation Payment.orderId }', '    start Go { orderId String }',
+      '    when Go do reserve {', '        service Stock.StockService', '        emits Reserved', '    }',
+      '    when Reserved do pay {', '        service Pay.PayService', '        emits Paid', '    }',
+      '    timer after Reserved "10 minutes" do expire {', '        service Stock.StockService',
+      '        call getPayment returns Payment', '        on { Payment: not none } noop("payment owns the end")', '        emits Expired', '    }',
+      '    do getPayment {', '        service Pay.PayService', '    }',
+      '    end {', '        paid: Paid { Reservation: RESERVED }', '        expired: Expired { Reservation: RELEASED }', '    }', '}',
+    ].join('\n');
+    const zflUri = `${dir}/order.zfl`;
+    for (const [name, languageId, text] of [['stock.zdl', 'zdl', stock], ['pay.zdl', 'zdl', pay], ['order.zfl', 'zfl', zfl]]) {
+      await server.connection.sendNotification('textDocument/didOpen', { textDocument: { uri: `${dir}/${name}`, languageId, version: 1, text } });
+    }
+
+    const result = await server.connection.sendRequest('zenwave/flowExploration', {
+      textDocument: { uri: zflUri },
+      semantics: { unlessRace: false, ruleChoice: 'perStep', crossContextRead: 'stale', joinOrdered: true, afterAsyncCall: 'sameStep' },
+    });
+    assert.deepEqual(
+      ['unlessRace', 'ruleChoice', 'crossContextRead', 'joinOrdered', 'afterAsyncCall'].map((name) => result.semantics[name]),
+      ['false', 'perStep', 'stale', 'true', 'sameStep'],
+    );
+    const story = result.starts.flatMap((start) => start.findings ?? []).find((finding) => finding.story).story;
+    assert.deepEqual(Object.keys(story).sort(), ['expected', 'how', 'what']);
+
+    const graph = await server.connection.sendRequest('zenwave/flowStateGraph', { textDocument: { uri: zflUri } });
+    assert.deepEqual(graph.members.map((member) => member.name), ['Reservation', 'Payment']);
+    assert.ok(graph.members.every((member) => typeof member.many === 'boolean' && Array.isArray(member.states)));
+    assert.ok(graph.edges.every((edge) => edge.diff && Array.isArray(edge.flowNodes) && Array.isArray(edge.flowEdges)));
+    assert.equal(graph.edges.find((edge) => edge.noop).noop.reason, 'payment owns the end');
+
+    const invalid = [
+      [{ unlessRace: 'maybe' }, 'semantics: unlessRace=maybe'],
+      [{ ruleChoice: 'never' }, 'semantics: ruleChoice=never is not one of perTrace, perStep'],
+      [{ crossContextRead: 'fresh' }, 'semantics: crossContextRead=fresh is not one of atomic, stale'],
+      [{ asyncCall: 'ownStep' }, "semantics: Unknown or fixed switch 'asyncCall'"],
+    ];
+    for (const [semantics, message] of invalid) {
+      const failure = await requestFailure(server, 'zenwave/flowExploration', { textDocument: { uri: zflUri }, semantics });
+      assert.equal(failure.code, INVALID_PARAMS);
+      assert.equal(failure.message, message);
+    }
+
+    const hints = await server.connection.sendRequest('textDocument/inlayHint', {
+      textDocument: { uri: zflUri }, range: { start: { line: 0, character: 0 }, end: { line: 99, character: 0 } },
+    });
+    assert.equal(hints.length, 1);
+    assert.equal(hints[0].label.trim(), 'may fail: PaymentLookupFailed, PaymentGone');
+    assert.equal(hints[0].position.line, zfl.split('\n').findIndex((line) => line.includes('call getPayment returns Payment')));
   });
 
   test('an unregistered request is answered with MethodNotFound', async () => {

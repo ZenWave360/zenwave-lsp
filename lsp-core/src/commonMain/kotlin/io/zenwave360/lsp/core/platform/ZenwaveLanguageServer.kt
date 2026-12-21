@@ -454,6 +454,17 @@ class ZenwaveLanguageServer(
                 ?.completion(snapshot, position, entry.parsedArtifact)
         } ?: emptyList()
 
+    /** The inlay hints of an open document inside [range] (all when null), from the ZDLs it links, open or read. */
+    suspend fun inlayHints(uri: String, range: Range? = null): List<io.zenwave360.lsp.core.contracts.InlayHint> {
+        val snapshot = sessionStore.get(uri) ?: return emptyList()
+        val entry = getOrBuildCacheEntry(snapshot)
+        val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return emptyList()
+        val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact))
+        return module.inlayHints(snapshot, entry.parsedArtifact, related).filter { hint ->
+            range == null || (hint.position.line in range.start.line..range.end.line)
+        }
+    }
+
     /** The code actions for the diagnostics of an open document that touch [range]. */
     fun codeActions(uri: String, range: Range): List<CodeAction> =
         withEntry(uri) { entry, snapshot ->

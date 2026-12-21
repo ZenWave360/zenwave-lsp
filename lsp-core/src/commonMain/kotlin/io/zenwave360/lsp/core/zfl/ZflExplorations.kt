@@ -125,6 +125,16 @@ internal object ZflExplorationViews {
         putJsonArray("emits") { step.emits.forEach { add(it) } }
         put("diff", JsonObject(step.diff.mapValues { JsonPrimitive(it.value) }))
         if (step.assumed.isNotEmpty()) putJsonArray("assumed") { step.assumed.forEach { add(it) } }
+        if (step.outcomes.isNotEmpty()) putJsonArray("outcomes") { step.outcomes.forEach { add(it) } }
+        step.noop?.let { noop ->
+            put("noop", buildJsonObject {
+                noop.reason?.let { put("reason", it) }
+                noop.condition?.let { put("condition", it) }
+                noop.line?.let { put("line", it) }
+            })
+        }
+        if (step.reads.isNotEmpty()) put("reads", JsonObject(step.reads.mapValues { JsonPrimitive(it.value) }))
+        step.join?.let { put("join", it) }
         putJsonArray("flowNodes") { step.flowNodes.forEach { add(it) } }
         putJsonArray("flowEdges") { step.flowEdges.forEach { add(it) } }
     }

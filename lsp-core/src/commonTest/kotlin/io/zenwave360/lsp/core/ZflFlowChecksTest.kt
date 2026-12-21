@@ -165,11 +165,14 @@ class ZflFlowChecksTest {
         val stuck = diagnostics.single { it.code == "zfl.explore.E1" }
 
         assertEquals(DiagnosticSeverity.WARNING, stuck.severity)
-        assertTrue(stuck.message.startsWith("stuck: at rest no end was reached"), stuck.message)
+        // what happens is the message, how it gets there and what was expected are the first related information (FX-R19)
+        assertTrue(stuck.message.startsWith("the flow stops with no end reached"), stuck.message)
         assertEquals(lineOf(text, "when PaymentDeclined do cancelOrder"), stuck.range.start.line)
+        assertTrue(stuck.relatedInformation[0].message.startsWith("how: "), stuck.relatedInformation[0].message)
+        assertTrue(stuck.relatedInformation[1].message.startsWith("expected: "), stuck.relatedInformation[1].message)
         assertEquals(
             listOf("placeOrder", "authorizePayment", "cancelOrder"),
-            stuck.relatedInformation.map { it.message.substringAfter(": ").substringBefore(" →") }.drop(1),
+            stuck.relatedInformation.drop(2).map { it.message.substringAfter(": ").substringBefore(" →") }.drop(1),
         )
         val step = stuck.relatedInformation.last()
         assertEquals(zfl, step.uri)
@@ -234,14 +237,15 @@ class ZflFlowChecksTest {
 
     @Test
     fun anIncompleteExplorationIsOneInformationOnTheFlowLine() = runTest {
-        val join = """
-            when PaymentAuthorized and OrderPlaced do confirmOrder {
+        val timerAt = """
+            timer at Notification.orderId do cancelOrder {
                 service Shop.OrderService
-                emits OrderConfirmed
+                emits OrderCancelled
             }
         """
-        val text = flow(authorize + join, "confirmed: OrderConfirmed { Order: CONFIRMED }")
-        val zdl = writeTestFile("flowchecks/incomplete/shop.zdl", shopZdl)
+        val text = flow(happy + timerAt, happyEnd + "\ncancelled2: OrderCancelled", zdl = "shop.zdl")
+            .replace("Payment.orderId\n", "Payment.orderId\n    Notification.orderId\n")
+        val zdl = writeTestFile("flowchecks/incomplete/shop.zdl", shopZdl + "\n@aggregate\nentity Notification { orderId String required unique }\n")
         val zfl = writeTestFile("flowchecks/incomplete/order.zfl", text)
         val server = server().opened(zfl, text).opened(zdl, shopZdl)
 
@@ -249,7 +253,7 @@ class ZflFlowChecksTest {
 
         assertEquals(DiagnosticSeverity.INFO, information.severity)
         assertEquals(lineOf(text, "flow OrderFlow"), information.range.start.line)
-        assertTrue("`and` join not explored" in information.message, information.message)
+        assertTrue("timer at Notification" in information.message, information.message)
     }
 
     @Test

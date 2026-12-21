@@ -366,6 +366,16 @@ class ZenwaveLspServer(
                 .map { Either.forRight<org.eclipse.lsp4j.Command, org.eclipse.lsp4j.CodeAction>(DtoMapper.toCodeAction(it)) }
         )
 
+    override fun inlayHint(params: org.eclipse.lsp4j.InlayHintParams): CompletableFuture<List<org.eclipse.lsp4j.InlayHint>> =
+        CompletableFuture.supplyAsync {
+            runBlocking { server.inlayHints(params.textDocument.uri, params.range?.let { DtoMapper.fromLspRange(it) }) }.map { hint ->
+                org.eclipse.lsp4j.InlayHint(org.eclipse.lsp4j.Position(hint.position.line, hint.position.character), Either.forLeft(hint.label)).apply {
+                    hint.tooltip?.let { tooltip = Either.forLeft(it) }
+                    paddingLeft = hint.paddingLeft
+                }
+            }
+        }
+
     override fun definition(params: DefinitionParams): CompletableFuture<Either<List<org.eclipse.lsp4j.Location>, List<org.eclipse.lsp4j.LocationLink>>> {
         val locations = runBlocking {
             server.definitionReading(params.textDocument.uri, DtoMapper.toPosition(params.position))
@@ -608,6 +618,9 @@ class ZenwaveLspServer(
             }
             if (moduleCapabilities.any { it.supportsCodeActions }) {
                 codeActionProvider = Either.forRight(CodeActionOptions(listOf(CodeActionKind.QuickFix)))
+            }
+            if (moduleCapabilities.any { it.languageId == "zfl" }) {
+                inlayHintProvider = Either.forLeft(true)
             }
             setDefinitionProvider(moduleCapabilities.any { it.supportsDefinition })
             setReferencesProvider(moduleCapabilities.any { it.supportsReferences })

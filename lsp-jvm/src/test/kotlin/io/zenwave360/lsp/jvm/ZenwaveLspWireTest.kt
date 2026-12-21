@@ -692,7 +692,10 @@ class ZenwaveLspWireTest {
         val stuck = diagnostics.single { it["code"]?.asString == "zfl.explore.E1" }
         assertEquals(2, stuck["severity"].asInt, "warning")
         assertEquals(SHOP_FLOW.lines().indexOfFirst { "when PaymentDeclined do cancelOrder" in it }, stuck["range"].asJsonObject["start"].asJsonObject["line"].asInt)
-        val trace = stuck["relatedInformation"].asJsonArray.map { it.asJsonObject }
+        assertTrue(stuck["message"].asString.startsWith("the flow stops with no end reached"), stuck["message"].asString)
+        val related = stuck["relatedInformation"].asJsonArray.map { it.asJsonObject }
+        assertTrue(related[0]["message"].asString.startsWith("how: ") && related[1]["message"].asString.startsWith("expected: "))
+        val trace = related.drop(2)
         assertEquals(listOf("placeOrder", "authorizePayment", "cancelOrder"), trace.drop(1).map { it["message"].asString.substringAfter(": ").substringBefore(" ") })
         assertEquals(zflUri, trace.last()["location"].asJsonObject["uri"].asString)
         assertTrue(trace.last()["message"].asString.endsWith("Order CREATED→CANCELLED"), trace.last().toString())
@@ -813,6 +816,50 @@ class ZenwaveLspWireTest {
         val (code, data) = requestError("zenwave/flowTrace", """{"textDocument":{"uri":"file:///workspace/nope.zfl"},"stateId":"s0"}""")
         assertEquals(-32803, code)
         assertEquals("documentNotFound", data!!.asJsonObject["kind"].asString)
+    }
+
+    @Test
+    fun theNewSwitchesAreParametersTheGraphAndStoriesAreTheNewJsonAndACallHasAMayFailHint() {
+        val dir = java.nio.file.Files.createTempDirectory("fx20")
+        java.nio.file.Files.writeString(dir.resolve("stock.zdl"), FX20_STOCK_ZDL)
+        java.nio.file.Files.writeString(dir.resolve("pay.zdl"), FX20_PAY_ZDL)
+        val zflUri = uriOf(dir.resolve("order.zfl"))
+        val capabilities = initialize()["capabilities"].asJsonObject
+        assertTrue(capabilities["inlayHintProvider"].asBoolean)
+        open(zflUri, "zfl", FX20_FLOW)
+        val uri = """"textDocument":{"uri":"$zflUri"}"""
+
+        val result = request("zenwave/flowExploration", """{$uri,"semantics":{"unlessRace":false,"ruleChoice":"perStep","crossContextRead":"stale","joinOrdered":true,"afterAsyncCall":"sameStep"}}""").asJsonObject
+        val used = result["semantics"].asJsonObject
+        assertEquals("false", used["unlessRace"].asString)
+        assertEquals("perStep", used["ruleChoice"].asString)
+        assertEquals("stale", used["crossContextRead"].asString)
+        assertEquals("true", used["joinOrdered"].asString)
+        assertEquals("sameStep", used["afterAsyncCall"].asString)
+        val story = result["starts"].asJsonArray.flatMap { start -> start.asJsonObject["findings"]?.asJsonArray?.toList().orEmpty() }.map { it.asJsonObject }.first { it.has("story") }["story"].asJsonObject
+        assertEquals(setOf("what", "how", "expected"), story.keySet())
+
+        val graph = request("zenwave/flowStateGraph", """{$uri}""").asJsonObject
+        assertEquals(listOf("Reservation", "Payment"), graph["members"].asJsonArray.map { it.asJsonObject["name"].asString })
+        assertTrue(graph["members"].asJsonArray.all { it.asJsonObject.has("many") && it.asJsonObject.has("states") })
+        assertTrue(graph["edges"].asJsonArray.all { val edge = it.asJsonObject; edge.has("diff") && edge.has("flowNodes") && edge.has("flowEdges") })
+        assertEquals("payment owns the end", graph["edges"].asJsonArray.map { it.asJsonObject }.first { it.has("noop") }["noop"].asJsonObject["reason"].asString)
+
+        fun invalid(params: String, message: String) {
+            val error = errorOf("zenwave/flowExploration", params)
+            assertEquals(-32602, error["code"].asInt, params)
+            assertEquals(message, error["message"].asString, params)
+        }
+        invalid("""{$uri,"semantics":{"unlessRace":"maybe"}}""", "semantics: unlessRace=maybe")
+        invalid("""{$uri,"semantics":{"ruleChoice":"never"}}""", "semantics: ruleChoice=never is not one of perTrace, perStep")
+        invalid("""{$uri,"semantics":{"crossContextRead":"fresh"}}""", "semantics: crossContextRead=fresh is not one of atomic, stale")
+        invalid("""{$uri,"semantics":{"asyncCall":"ownStep"}}""", "semantics: Unknown or fixed switch 'asyncCall'")
+
+        val hints = request("textDocument/inlayHint", """{$uri,"range":{"start":{"line":0,"character":0},"end":{"line":99,"character":0}}}""").asJsonArray
+        val callLine = FX20_FLOW.lines().indexOfFirst { "call getPayment returns Payment" in it }
+        assertEquals(1, hints.size())
+        assertEquals("may fail: PaymentLookupFailed, PaymentGone", hints[0].asJsonObject["label"].asString.trim())
+        assertEquals(callLine, hints[0].asJsonObject["position"].asJsonObject["line"].asInt)
     }
 
     @Test
@@ -1493,6 +1540,69 @@ class ZenwaveLspWireTest {
             entity CustomerOrder {
                 customer Customer
                 total Integer
+            }
+        """.trimIndent()
+
+        val FX20_STOCK_ZDL = """
+            @aggregate
+            @lifecycle(field: status, initial: RESERVED)
+            entity Reservation { orderId String required unique  status ReservationStatus }
+            enum ReservationStatus { RESERVED, RELEASED }
+            input StockInput { orderId String }
+            service StockService for (Reservation) {
+                @transition(to: RESERVED)
+                reserve(StockInput) Reservation
+                @transition(from: RESERVED, to: RELEASED)
+                release(StockInput) Reservation
+                @transition(from: RESERVED, to: RELEASED)
+                expire(StockInput) Reservation
+            }
+        """.trimIndent()
+
+        val FX20_PAY_ZDL = """
+            @aggregate
+            @lifecycle(field: status, initial: STARTED)
+            entity Payment { orderId String required unique  status PaymentStatus }
+            enum PaymentStatus { STARTED, DONE }
+            input PayInput { orderId String }
+            service PayService for (Payment) {
+                @transition(to: STARTED)
+                pay(PayInput) Payment
+                getPayment(PayInput) Payment? | PaymentLookupFailed | PaymentGone
+            }
+        """.trimIndent()
+
+        val FX20_FLOW = """
+            systems {
+                @zdl("stock.zdl")
+                Stock { service StockService { commands: reserve, release, expire } }
+                @zdl("pay.zdl")
+                Pay { service PayService { commands: pay, getPayment } }
+            }
+            flow F {
+                view V by Reservation.orderId { Reservation Payment.orderId }
+                start Go { orderId String }
+                when Go do reserve {
+                    service Stock.StockService
+                    emits Reserved
+                }
+                when Reserved do pay {
+                    service Pay.PayService
+                    emits Paid
+                }
+                timer after Reserved "10 minutes" do expire {
+                    service Stock.StockService
+                    call getPayment returns Payment
+                    on { Payment: not none } noop("payment owns the end")
+                    emits Expired
+                }
+                do getPayment {
+                    service Pay.PayService
+                }
+                end {
+                    paid: Paid { Reservation: RESERVED }
+                    expired: Expired { Reservation: RELEASED }
+                }
             }
         """.trimIndent()
 

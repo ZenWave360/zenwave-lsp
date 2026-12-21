@@ -1,0 +1,197 @@
+package io.zenwave360.lsp.core
+
+import io.zenwave360.lsp.core.contracts.DocumentRef
+import io.zenwave360.lsp.core.contracts.DocumentSnapshot
+import io.zenwave360.lsp.core.platform.InMemoryDocumentSessionStore
+import io.zenwave360.lsp.core.platform.ZenwaveLanguageServer
+import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
+import io.zenwave360.lsp.core.xref.InMemoryCrossReferenceIndex
+import io.zenwave360.lsp.core.zdl.ZdlLanguageModule
+import io.zenwave360.lsp.core.zfl.ZflLanguageModule
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+/**
+ * FX/20: the explorer's new switches as parameters, the graph and finding JSON of FX-R17 and FX-R19, the stories in the diagnostics
+ * (spec:dsl-kotlin/flow-explorer#fx-r19) and the `may fail` inlay hint of `call … returns` (spec:dsl-kotlin/zfl-language#zfl-x6).
+ */
+class ZflFlowExplorerFx20Test {
+
+    private fun server() = ZenwaveLanguageServer(
+        modules = listOf(ZdlLanguageModule(), ZflLanguageModule()),
+        sessionStore = InMemoryDocumentSessionStore(),
+        crossReferenceIndex = InMemoryCrossReferenceIndex(),
+    )
+
+    private fun ZenwaveLanguageServer.opened(uri: String, text: String): ZenwaveLanguageServer {
+        open(DocumentSnapshot(DocumentRef(uri, uri.substringAfterLast('.'), 1), text))
+        return this
+    }
+
+    private val stockZdl = """
+        @aggregate
+        @lifecycle(field: status, initial: RESERVED)
+        entity Reservation { orderId String required unique  status ReservationStatus }
+        enum ReservationStatus { RESERVED, RELEASED }
+        input StockInput { orderId String }
+        service StockService for (Reservation) {
+            @transition(to: RESERVED)
+            reserve(StockInput) Reservation
+            @transition(from: RESERVED, to: RELEASED)
+            release(StockInput) Reservation
+            @transition(from: RESERVED, to: RELEASED)
+            expire(StockInput) Reservation
+        }
+    """.trimIndent()
+
+    private val payZdl = """
+        @aggregate
+        @lifecycle(field: status, initial: STARTED)
+        entity Payment { orderId String required unique  status PaymentStatus }
+        enum PaymentStatus { STARTED, DONE }
+        input PayInput { orderId String }
+        service PayService for (Payment) {
+            @transition(to: STARTED)
+            pay(PayInput) Payment
+            getPayment(PayInput) Payment? | PaymentLookupFailed | PaymentGone
+        }
+    """.trimIndent()
+
+    private fun flow(stock: String, pay: String, unless: String = "") = """
+        systems {
+            @zdl("$stock")
+            Stock { service StockService { commands: reserve, release, expire } }
+            @zdl("$pay")
+            Pay { service PayService { commands: pay, getPayment } }
+        }
+        flow F {
+            view V by Reservation.orderId { Reservation Payment.orderId }
+            start Go { orderId String }
+            when Go do reserve {
+                service Stock.StockService
+                emits Reserved
+            }
+            when Reserved do pay {
+                service Pay.PayService
+                emits Paid
+            }
+            timer after Reserved "10 minutes" $unless do expire {
+                service Stock.StockService
+                call getPayment returns Payment
+                on { Payment: not none } noop("payment owns the end")
+                emits Expired
+            }
+            do getPayment {
+                service Pay.PayService
+            }
+            end {
+                paid: Paid { Reservation: RESERVED }
+                expired: Expired { Reservation: RELEASED }
+            }
+        }
+    """.trimIndent()
+
+    private suspend fun opened(name: String): Pair<ZenwaveLanguageServer, String> {
+        val stock = writeTestFile("fx20/$name/stock.zdl", stockZdl)
+        val pay = writeTestFile("fx20/$name/pay.zdl", payZdl)
+        val text = flow(stock.substringAfterLast('/'), pay.substringAfterLast('/'))
+        val zfl = writeTestFile("fx20/$name/order.zfl", text)
+        return server().opened(zfl, text) to zfl
+    }
+
+    private fun json(text: String): JsonObject = Json.parseToJsonElement(text).jsonObject
+
+    @Test
+    fun everySwitchOfTheExplorerIsAParameter() = runTest {
+        val (server, zfl) = opened("switches")
+        val switches = mapOf(
+            "unlessRace" to "false", "ruleChoice" to "perStep", "crossContextRead" to "stale",
+            "joinOrdered" to "true", "joinFires" to "perPair", "joinEventAlsoSingle" to "false", "halfJoinAtRest" to "alwaysWarn",
+            "afterAsyncCall" to "sameStep",
+        )
+
+        val result = json(server.flowExploration(zfl, semantics = switches))
+
+        val used = result["semantics"]!!.jsonObject
+        switches.forEach { (name, value) ->
+            assertEquals(value, used[name]!!.jsonPrimitive.content, name)
+        }
+    }
+
+    @Test
+    fun anUnknownValueOfTheNewSwitchesIsInvalidParams() = runTest {
+        val (server, zfl) = opened("invalid")
+
+        // asyncCall has one value (FX-S3), so it is fixed: a switch the explorer cannot change is not a parameter
+        listOf("asyncCall" to "ownStep", "unlessRace" to "maybe", "ruleChoice" to "never", "crossContextRead" to "fresh", "joinOrdered" to "2", "afterAsyncCall" to "later").forEach { (name, value) ->
+            val failure = assertFailsWith<InvalidRequestParamsException>(name) { server.flowExploration(zfl, semantics = mapOf(name to value)) }
+            assertTrue(failure.message!!.startsWith("semantics: "), failure.message)
+        }
+    }
+
+    @Test
+    fun theStateGraphCarriesTheMembersAndTheWholeStateOfEveryStepAndNode() = runTest {
+        val (server, zfl) = opened("graph")
+
+        val graph = json(server.flowStateGraph(zfl))
+
+        val members = graph["members"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(listOf("Reservation", "Payment"), members.map { it["name"]!!.jsonPrimitive.content })
+        assertEquals(listOf("RESERVED", "RELEASED"), members[0]["states"]!!.jsonArray.map { it.jsonPrimitive.content }.takeLast(2))
+        val edges = graph["edges"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(edges.all { "diff" in it && "flowNodes" in it && "flowEdges" in it })
+        val noop = edges.firstOrNull { "noop" in it }
+        assertEquals("payment owns the end", noop?.get("noop")?.jsonObject?.get("reason")?.jsonPrimitive?.content)
+        assertTrue(graph["nodes"]!!.jsonArray.all { "members" in it.jsonObject && "atRest" in it.jsonObject })
+    }
+
+    @Test
+    fun theUnlessRaceChangesWhatTheExplorerFinds() = runTest {
+        val (server, zfl) = opened("race")
+
+        val atomic = json(server.flowStateGraph(zfl, semantics = mapOf("unlessRace" to "false")))["nodes"]!!.jsonArray.size
+        val raced = json(server.flowStateGraph(zfl))["nodes"]!!.jsonArray.size
+
+        assertTrue(atomic > 0 && raced > 0)
+        assertEquals("false", json(server.flowStateGraph(zfl, semantics = mapOf("unlessRace" to "false")))["semantics"]!!.jsonObject["unlessRace"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun aDiagnosticShowsWhatHappensAndTheRestIsRelatedInformation() = runTest {
+        val (server, zfl) = opened("story")
+        val finding = json(server.flowExploration(zfl))["starts"]!!.jsonArray.flatMap { it.jsonObject["findings"]?.jsonArray.orEmpty() }
+            .map { it.jsonObject }.first { it["story"] != null && it["trace"] != null }
+        val story = finding["story"]!!.jsonObject
+
+        val diagnostic = server.diagnosticsWithLinks(zfl).orEmpty().first { it.code == "zfl.explore.${finding["check"]!!.jsonPrimitive.content}" }
+
+        assertTrue(diagnostic.message.startsWith(story["what"]!!.jsonPrimitive.content), diagnostic.message)
+        assertTrue(diagnostic.relatedInformation.any { it.message == "how: ${story["how"]!!.jsonPrimitive.content}" })
+        assertTrue(diagnostic.relatedInformation.any { it.message == "expected: ${story["expected"]!!.jsonPrimitive.content}" })
+    }
+
+    @Test
+    fun aCallThatReturnsHasAMayFailHintAtTheEndOfItsLine() = runTest {
+        val (server, zfl) = opened("hints")
+        val lines = flowText(zfl).lines()
+        val callLine = lines.indexOfFirst { "call getPayment returns Payment" in it }
+
+        val hints = server.inlayHints(zfl)
+
+        val hint = hints.single()
+        assertEquals("may fail: PaymentLookupFailed, PaymentGone", hint.label)
+        assertEquals(callLine, hint.position.line)
+        assertEquals(lines[callLine].trimEnd().length, hint.position.character)
+        assertEquals(emptyList(), server.inlayHints(zfl, io.zenwave360.lsp.core.contracts.Range(io.zenwave360.lsp.core.contracts.Position(0, 0), io.zenwave360.lsp.core.contracts.Position(callLine - 1, 0))))
+    }
+
+    private fun flowText(uri: String): String = flow("stock.zdl", "pay.zdl").also { check(uri.isNotEmpty()) }
+}
