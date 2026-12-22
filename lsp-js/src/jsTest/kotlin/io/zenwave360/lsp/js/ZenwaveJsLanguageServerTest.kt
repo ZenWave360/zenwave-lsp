@@ -1105,9 +1105,10 @@ flow CheckoutFlow {
             edit(3, shopFlow + "\n\n")
             first.then { server.linksPublishing!! }
         }.then {
-            val withChecks = recording.diagnostics.filter { it.uri == shopFlowUri }
-                .filter { (it.diagnostics as Array<dynamic>).any { d -> d.code == "zfl.explore.E1" } }
-            assertEquals(1, withChecks.size, "only the latest edit was checked: ${recording.diagnostics.size} publications")
+            val withFindings = recording.diagnostics.filter { it.uri == shopFlowUri }
+                .map { (it.diagnostics as Array<dynamic>).any { d -> d.code == "zfl.explore.E1" } }
+            // One at once for each edit, with what was found before, and one for the only check
+            assertEquals(listOf(true, true, true), withFindings, "only the latest edit was checked")
         }
     }
 

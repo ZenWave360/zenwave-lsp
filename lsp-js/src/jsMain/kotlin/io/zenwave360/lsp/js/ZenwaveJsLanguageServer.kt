@@ -22,8 +22,8 @@ import io.zenwave360.lsp.core.visualization.ZenwaveErrorCodes
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.await
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.promise
+import kotlin.time.Duration.Companion.milliseconds
 import io.zenwave360.lsp.core.resource.ResourceJson
 import io.zenwave360.lsp.core.resource.ResourceRequestException
 import io.zenwave360.lsp.core.resource.ZenwaveResourceSettings
@@ -692,8 +692,7 @@ class ZenwaveJsLanguageServer(
         // Numbered now, not when it runs: a later check of the same document, from its own edit or from a ZDL's, supersedes this one.
         val check = server.beginLinkCheck(uri)
         val publishing: Promise<Unit> = GlobalScope.promise {
-            if (debounceMs > 0) delay(debounceMs)
-            server.diagnosticsWithLinks(uri, check)?.let { diagnostics ->
+            server.publishDiagnosticsWithLinks(uri, check, debounceMs.milliseconds) { diagnostics ->
                 connection.sendDiagnostics(jsonObject("uri" to uri, "diagnostics" to diagnostics.map(::diagnosticToJson).toTypedArray()))
             }
         }
@@ -717,7 +716,7 @@ class ZenwaveJsLanguageServer(
         connection.sendDiagnostics(
             jsonObject(
                 "uri" to uri,
-                "diagnostics" to server.diagnostics(uri).map(::diagnosticToJson).toTypedArray(),
+                "diagnostics" to server.diagnosticsBeforeLinkCheck(uri).map(::diagnosticToJson).toTypedArray(),
             )
         )
     }

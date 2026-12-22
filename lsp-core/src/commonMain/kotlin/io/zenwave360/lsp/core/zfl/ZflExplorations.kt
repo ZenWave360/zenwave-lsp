@@ -15,6 +15,7 @@ import io.zenwave360.language.zfl.walk.ZflFlowWalk
 import io.zenwave360.language.zfl.walk.ZflWalkFinding
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.RelatedDocuments
+import io.zenwave360.lsp.core.platform.FileUris
 import io.zenwave360.lsp.core.platform.PlatformReadWriteLock
 import io.zenwave360.lsp.core.visualization.FlowFindingRef
 import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
@@ -50,6 +51,9 @@ internal class ZflExplorationCache(private val capacity: Int = 16) {
     private val lints = linkedMapOf<ZflCheckInputs, Lazy<ZflZdlLintResult>>()
     private val zdls = linkedMapOf<String, Lazy<ZdlModel>>()
 
+    /** The documents that link each of [zdls]. */
+    private val zdlUsers = mutableMapOf<String, MutableSet<String>>()
+
     internal data class Key(val inputs: ZflCheckInputs, val flow: String, val semantics: Map<String, String>, val checks: Set<String>?)
 
     fun getOrPut(key: Key, compute: () -> ZflExploration): ZflExploration =
@@ -59,10 +63,29 @@ internal class ZflExplorationCache(private val capacity: Int = 16) {
     fun lint(inputs: ZflCheckInputs, compute: () -> ZflZdlLintResult): ZflZdlLintResult =
         lints.kept(inputs, capacity, { it.uri == inputs.uri && it != inputs }, compute)
 
-    fun isLinted(inputs: ZflCheckInputs): Boolean = lock.read { lints[inputs]?.isInitialized() == true }
+    /** How many explorations, lints and ZDL models it holds. */
+    fun size(): Int = lock.read { explorations.size + lints.size + zdls.size }
 
-    /** The model of a ZDL. It is shared, so it must not be changed. */
-    fun zdl(text: String): ZdlModel = zdls.kept(text, ZDL_CAPACITY, { false }) { ZdlParser().parseModel(text) }
+    /** The model of a ZDL that the document [uri] links. It is shared, so it must not be changed. */
+    fun zdl(uri: String, text: String): ZdlModel =
+        zdls.kept(text, ZDL_CAPACITY, { false }) { ZdlParser().parseModel(text) }.also {
+            lock.write {
+                zdlUsers.getOrPut(text) { mutableSetOf() } += FileUris.key(uri)
+                zdlUsers.keys.retainAll(zdls.keys)
+            }
+        }
+
+    /** Drops what was worked out for the document [uri] and no other one uses. */
+    fun closed(uri: String) {
+        val closed = FileUris.key(uri)
+        lock.write {
+            explorations.keys.removeAll { FileUris.key(it.inputs.uri) == closed }
+            lints.keys.removeAll { FileUris.key(it.uri) == closed }
+            zdlUsers.values.forEach { it.remove(closed) }
+            zdlUsers.values.removeAll { it.isEmpty() }
+            zdls.keys.retainAll(zdlUsers.keys)
+        }
+    }
 
     /** Computed outside the lock; a second caller waits for the first one's result. One that failed is tried again. */
     private fun <K, V> LinkedHashMap<K, Lazy<V>>.kept(key: K, capacity: Int, stale: (K) -> Boolean, compute: () -> V): V =

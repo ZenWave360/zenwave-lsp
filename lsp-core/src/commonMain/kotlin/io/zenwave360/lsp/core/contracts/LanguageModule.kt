@@ -43,14 +43,11 @@ interface LanguageModule {
     fun linkAlternatives(snapshot: DocumentSnapshot, parsedArtifact: Any?): List<List<String>> =
         linkDependencies(snapshot, parsedArtifact).map { listOf(it) }
 
-    /**
-     * Does the part of [linkDiagnostics] that the requests about the document need too. True when what is left takes long, so that
-     * the server answers those requests before it.
-     */
-    fun prepareLinkDiagnostics(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): Boolean = false
-
     /** The diagnostics for links to documents that [related] could not reach. */
     fun linkDiagnostics(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<Diagnostic> = emptyList()
+
+    /** The document [uri] was closed: what the module keeps for it alone is dropped. */
+    fun closed(uri: String) {}
 
     /** The inlay hints of the document, given the documents [related] it links ([linkDependencies]). */
     fun inlayHints(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<InlayHint> = emptyList()

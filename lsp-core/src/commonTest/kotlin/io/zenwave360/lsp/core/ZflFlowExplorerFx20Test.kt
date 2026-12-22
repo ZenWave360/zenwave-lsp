@@ -322,4 +322,30 @@ class ZflFlowExplorerFx20Test {
         val (both, bothZfl) = opened("onelineboth", flow("stock.zdl", "pay.zdl").replace(call, "$call call pay returns Payment"), payZdl.replace("pay(PayInput) Payment", "pay(PayInput) Payment | PaymentGone | CardRefused"))
         assertEquals(listOf("may fail: PaymentLookupFailed, PaymentGone, CardRefused"), both.inlayHints(bothZfl).map { it.label })
     }
+
+    private val flowWithoutService = flow("stock.zdl", "pay.zdl").replace(Regex("""do getPayment \{[^}]*\}"""), "do getPayment {\n    }")
+
+    @Test
+    fun theHintOfACommandWithoutAServiceIsOfTheOnlyMethodWithItsNameAsTheLinterSays() = runTest {
+        val (server, zfl) = opened("noservice", flowWithoutService)
+
+        assertTrue(server.diagnosticsWithLinks(zfl).orEmpty().any { "which may fail: PaymentLookupFailed, PaymentGone," in it.message })
+        assertEquals(listOf("may fail: PaymentLookupFailed, PaymentGone"), server.inlayHints(zfl).map { it.label })
+    }
+
+    @Test
+    fun aCommandWithoutAServiceThatTwoServicesHaveGetsNoHint() = runTest {
+        val (server, zfl) = opened("noservicetwo", flowWithoutService, adminZdl)
+
+        assertEquals(emptyList(), server.inlayHints(zfl).map { it.label })
+    }
+
+    @Test
+    fun theHintListsTheErrorsOfTheFailureOutcomesTooAsTheLinterDoes() = runTest {
+        val failing = payZdl.replace("getPayment(PayInput)", "@failure(error: PaymentHeld)\n    getPayment(PayInput)")
+        val (server, zfl) = opened("failure", flow("stock.zdl", "pay.zdl"), failing)
+
+        assertTrue(server.diagnosticsWithLinks(zfl).orEmpty().any { "which may fail: PaymentLookupFailed, PaymentGone, PaymentHeld," in it.message })
+        assertEquals(listOf("may fail: PaymentLookupFailed, PaymentGone, PaymentHeld"), server.inlayHints(zfl).map { it.label })
+    }
 }

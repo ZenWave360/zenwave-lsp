@@ -65,10 +65,13 @@ connection.onNotification('textDocument/publishDiagnostics', (params) => {
 connection.listen();
 
 const explored = (diagnostics) => diagnostics.some((it) => String(it.code).startsWith('zfl.'));
-/** The first diagnostics after `since` that carry what the linked ZDLs say. */
-async function linkedDiagnostics(since) {
+/**
+ * The first diagnostics after `since` that carry what the linked ZDLs say now. Those published at once with each of the `edits` of
+ * the flow do not count: what they say of the ZDLs is from before.
+ */
+async function linkedDiagnostics(since, edits) {
   for (;;) {
-    const found = published.find((it) => it.at > since && explored(it.diagnostics));
+    const found = published.filter((it) => it.at > since).slice(edits).find((it) => explored(it.diagnostics));
     if (found) return found;
     await new Promise((done) => { onPublished = done; });
   }
@@ -76,11 +79,11 @@ async function linkedDiagnostics(since) {
 
 let version = 1;
 let edits = 0;
-async function measure(label, edit) {
+async function measure(label, edit, flowEdits = 0) {
   const textDocument = { uri: flowUri };
   const start = performance.now();
   await edit();
-  const linked = linkedDiagnostics(start);
+  const linked = linkedDiagnostics(start, flowEdits);
   await new Promise((done) => setTimeout(done, Number(options.pause)));
   const editor = options.editor
     ? ['textDocument/documentSymbol', 'textDocument/inlayHint', 'zenwave/hierarchy'].map((method) =>
@@ -130,7 +133,7 @@ try {
   await connection.sendNotification('initialized', {});
   await connection.sendRequest('zenwave/workspaceStatus', {}); // the process is up: its start is not what is measured
   rows.push(await measure('open (cold)', () => open(flowUri, 'zfl', flowText)));
-  for (let i = 1; i <= Number(options.rounds); i++) rows.push(await measure(`edit ZFL ${i}`, burst(flowUri, flowText)));
+  for (let i = 1; i <= Number(options.rounds); i++) rows.push(await measure(`edit ZFL ${i}`, burst(flowUri, flowText), Number(options.burst)));
   await open(zdlUri, 'zdl', zdlText);
   await new Promise((done) => setTimeout(done, 1000));
   for (let i = 1; i <= Number(options.rounds); i++) rows.push(await measure(`edit ZDL ${i}`, burst(zdlUri, zdlText)));

@@ -36,7 +36,7 @@ class ZflLanguageModule(
     private val hierarchyBuilder = ZflHierarchyBuilder()
     private val crossReferenceContributor = ZflCrossReferenceContributor()
     private val formatter = ZflFormatter()
-    private val explorations = ZflExplorationCache()
+    internal val explorations = ZflExplorationCache()
 
     override val languageId: String = "zfl"
 
@@ -124,14 +124,7 @@ class ZflLanguageModule(
         return missing + ZflFlowChecks(snapshot, data, zflModel, related, explorations).diagnostics()
     }
 
-    /** Explores the flows. What is left for [linkDiagnostics], the walk, takes seconds on a large flow. */
-    override fun prepareLinkDiagnostics(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): Boolean {
-        val semanticModel = parsedArtifact as SemanticModel
-        val data = semanticModel.asZflMap()
-        if (data["problems"].asZflList().isNotEmpty()) return false
-        val zflModel = (semanticModel as? ZflSemanticModel)?.analyzed ?: return false
-        return ZflFlowChecks(snapshot, data, zflModel, related, explorations).run { explore(); walksAhead() }
-    }
+    override fun closed(uri: String) = explorations.closed(uri)
 
     /** `may fail: …` after each `call … returns` (ZFL-X6), from the ZDLs in [related]. A document with syntax errors has none. */
     override fun inlayHints(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<InlayHint> {

@@ -2,6 +2,7 @@ package io.zenwave360.lsp.core.zfl
 
 import io.zenwave360.language.zdl.ZdlModel
 import io.zenwave360.language.source.SourceRef
+import io.zenwave360.language.zdl.statemachine.ZdlCommandOutcomes
 import io.zenwave360.language.zdl.statemachine.ZdlStateMachines
 import io.zenwave360.language.zfl.ZflModel
 import io.zenwave360.language.zfl.explore.Semantics
@@ -51,16 +52,7 @@ internal class ZflFlowChecks(
     private val lines = snapshot.text.lines()
     private val inputs = ZflCheckInputs(snapshot, related)
     private val winners: Map<String, String> = winningZdlUris(uri, model, related)
-    private val zdls: Map<String, ZdlModel> = parseWinners(winners, related, cache)
-
-    /** Explores the flows, which the requests about them need too, so that [diagnostics] and they find it done. */
-    fun explore() {
-        // more flows than the cache holds would be explored twice
-        if (zflModel.flows.size <= EXPLORED_AHEAD) zflModel.flows.forEach { exploration(it) }
-    }
-
-    /** Whether [diagnostics] still has to walk the flows. */
-    fun walksAhead(): Boolean = zdls.isNotEmpty() && zflModel.flows.any { it.view != null } && !cache.isLinted(inputs)
+    private val zdls: Map<String, ZdlModel> = parseWinners(uri, winners, related, cache)
 
     private fun exploration(flow: ZflFlow): ZflExploration? =
         guarded { cache.getOrPut(ZflExplorationCache.key(inputs, flow.name, null, null)) { ZflFlowExplorer().explore(flow, zdls) } }
@@ -283,23 +275,22 @@ internal class ZflFlowChecks(
     private fun lineRange(line: Int): Range = wholeLine(lines, line)
 
     companion object {
-        private const val EXPLORED_AHEAD = 8
         private val SYSTEM_WITHOUT_ZDL = Regex("""^System '([^']+)' has no ZDL""")
 
         /** The winning ZDL of each system (NAV-R9): the first location [related] reaches. Systems with none are left out. */
         private fun winningZdlUris(uri: String, model: Map<String, Any?>, related: RelatedDocuments): Map<String, String> =
             declaredZdlLocations(uri, model).mapNotNull { (system, locations) -> locations.firstOrNull { related.get(it) != null }?.let { system to it } }.toMap()
 
-        private fun parseWinners(winners: Map<String, String>, related: RelatedDocuments, cache: ZflExplorationCache): Map<String, ZdlModel> {
+        private fun parseWinners(uri: String, winners: Map<String, String>, related: RelatedDocuments, cache: ZflExplorationCache): Map<String, ZdlModel> {
             val parsed = mutableMapOf<String, ZdlModel?>()
             return winners.mapNotNull { (system, winner) ->
-                val zdl = parsed.getOrPut(winner) { guarded { cache.zdl(related.get(winner)!!.text) } } ?: return@mapNotNull null
+                val zdl = parsed.getOrPut(winner) { guarded { cache.zdl(uri, related.get(winner)!!.text) } } ?: return@mapNotNull null
                 system to zdl
             }.toMap()
         }
 
         private fun winningZdls(uri: String, model: Map<String, Any?>, related: RelatedDocuments, cache: ZflExplorationCache): Map<String, ZdlModel> =
-            parseWinners(winningZdlUris(uri, model, related), related, cache)
+            parseWinners(uri, winningZdlUris(uri, model, related), related, cache)
 
         /**
          * `may fail: A, B` at the end of each `call … returns` line (ZFL-X6): the errors of the union the called ZDL method declares.
@@ -325,15 +316,26 @@ internal class ZflFlowChecks(
             }
         }
 
-        /** The errors the ZDL method of [call] declares: that of a qualified call (ZFL-X8), or that of the service its command declares. */
+        /**
+         * The errors the ZDL method of [call] declares, those of its `@failure` outcomes included, as the cross-file linter lists them:
+         * the method of a qualified call (ZFL-X8), or that of the system and service its command declares. Without a system it is
+         * looked for in every ZDL, and has to be the only one with that name.
+         */
         private fun declaredErrors(zdls: Map<String, ZdlModel>, flow: ZflFlow, call: ZflCallStep): List<String> {
             val qualified = call.target
             val command = if (qualified == null) flow.commands.firstOrNull { it.name == call.action } else null
-            val services = (zdls[qualified?.system ?: command?.system]?.get("services") as? Map<*, *>).orEmpty()
+            if (qualified == null && command == null) return emptyList()
+            val system = qualified?.system ?: command?.system
             val service = qualified?.service ?: command?.service
-            val owners = if (service != null) listOf(services[service]) else services.values
-            val method = owners.firstNotNullOfOrNull { ((it as? Map<*, *>)?.get("methods") as? Map<*, *>)?.get(qualified?.command ?: call.action) as? Map<*, *> }
-            return (method?.get("errors") as? List<*>).orEmpty().mapNotNull { (it as? Map<*, *>)?.get("name") as? String }.distinct()
+            val name = qualified?.command ?: call.action
+            // systems with the same ZDL share its model
+            val methods = (if (system != null) listOfNotNull(zdls[system]) else zdls.values.fold(emptyList<ZdlModel>()) { seen, zdl -> if (seen.any { it === zdl }) seen else seen + zdl }).flatMap { zdl ->
+                (zdl["services"] as? Map<*, *>).orEmpty().filterKeys { service == null || it == service }.values
+                    .mapNotNull { ((it as? Map<*, *>)?.get("methods") as? Map<*, *>)?.get(name) as? Map<*, *> }
+            }
+            val method = (if (system != null) methods.firstOrNull() else methods.singleOrNull()) ?: return emptyList()
+            val errors = (method["errors"] as? List<*>).orEmpty().mapNotNull { (it as? Map<*, *>)?.get("name") as? String }
+            return (errors + ZdlCommandOutcomes.outcomesOf(method, "").filter { !it.success }.mapNotNull { it.error }).distinct()
         }
 
         /** The semantic model of a parsed ZFL, or null when it cannot be analysed. */
