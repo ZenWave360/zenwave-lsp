@@ -472,7 +472,11 @@ class ZenwaveJsLanguageServer(
         workspaceOpening = GlobalScope.promise {
             try {
                 previous?.await()
-                server.reloadWorkspace(manifestUri, revision).forEach(::publishDiagnosticsIfHandled)
+                server.reloadWorkspace(manifestUri, revision).forEach {
+                    publishDiagnosticsIfHandled(it)
+                    // FX-R9: a `zenwave:` link may reach another ZDL now, or none
+                    publishLinkDiagnostics(it.ref.uri)
+                }
             } catch (error: Throwable) {
                 val console = connection.console
                 if (isPresent(console)) console.warn("Could not reload the workspace manifest: ${error.message}")

@@ -1112,6 +1112,58 @@ flow CheckoutFlow {
         }
     }
 
+    // FX-R9: a flow whose ZDL the manifest did not declare is checked again when the manifest does.
+    @Test
+    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+    fun aManifestThatDeclaresTheZdlOfAnOpenFlowClearsItsMissingZdl(): Promise<Unit> {
+        val fs = nodeFsOrNull()
+        val path = nodePathOrNull()
+        // The browser run has no file system to change the manifest in.
+        if (fs == null || path == null) return Promise.resolve(Unit)
+        val root = fs.mkdtempSync(path.join(js("globalThis.process.getBuiltinModule('node:os')").tmpdir(), "zenwave-js-reload-")) as String
+        fun write(relative: String, text: String): String {
+            val file = path.join(root, relative) as String
+            fs.mkdirSync(path.dirname(file), jsonObject("recursive" to true))
+            fs.writeFileSync(file, text)
+            return "file:///" + file.replace("\\", "/").trimStart('/')
+        }
+        fun declare(version: String) = write(
+            "zenwave-architecture.yml",
+            listOf(
+                "config:", "  contentResolution: [workspace]", "  sources:", "    workspace:",
+                "      basePathExpression: \"\${service.id}\"",
+                "domains:", "  sales:", "    services:", "      orders:", "        id: orders", "        specs:",
+                "          - { type: zdl, path: shop.zdl, version: $version }", "",
+            ).joinToString("\n"),
+        )
+        write("orders/shop.zdl", "entity Order {\n    total Integer\n}\n")
+        val manifestUri = declare("0.0.9")
+        val flowUri = "vscode-vfs://github/acme/shop/order.zfl"
+        val (server, recording) = listening()
+        suspend fun awaitPublished(what: String, wanted: (List<String?>) -> Boolean) {
+            repeat(50) {
+                val last = recording.diagnostics.lastOrNull { it.uri == flowUri }
+                if (last != null && wanted((last.diagnostics as Array<dynamic>).map { it.code as String? })) return
+                pause(20).await()
+            }
+            fail("never published: $what")
+        }
+        return GlobalScope.promise {
+            recording.call("onInitialize", jsonObject("initializationOptions" to jsonObject("zenwave" to jsonObject("projectManifestUri" to manifestUri))))
+            server.workspaceOpening!!.await()
+            recording.call(
+                "onDidOpenTextDocument",
+                textDocumentItem(flowUri, "zfl", 1, "systems {\n    @zdl(\"zenwave:/orders/0.1.0/shop.zdl\")\n    Shop {\n    }\n}\n"),
+            )
+            awaitPublished("the missing ZDL") { "zfl.zdl-not-found" in it }
+
+            declare("0.1.0")
+            recording.call("onDidChangeWatchedFiles", jsonObject("changes" to arrayOf(jsonObject("uri" to manifestUri, "type" to 2))))
+
+            awaitPublished("the flow without it") { "zfl.zdl-not-found" !in it }
+        }
+    }
+
     private fun flowExploration(recording: RecordingConnection, params: dynamic): Promise<dynamic> =
         recording.call("zenwave/flowExploration", params) as Promise<dynamic>
 

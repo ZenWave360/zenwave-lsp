@@ -596,7 +596,11 @@ class ZenwaveLspServer(
         synchronized(reloadLock) {
             reloadChain = reloadChain.thenRunAsync {
                 try {
-                    runBlocking { server.reloadWorkspace(manifestUri, revision) }.forEach(::publishDiagnosticsIfHandled)
+                    runBlocking { server.reloadWorkspace(manifestUri, revision) }.forEach {
+                        publishDiagnosticsIfHandled(it)
+                        // FX-R9: a `zenwave:` link may reach another ZDL now, or none
+                        publishLinkDiagnostics(it.ref.uri)
+                    }
                 } catch (failure: Exception) {
                     client?.logMessage(MessageParams(MessageType.Warning, "Could not reload the workspace manifest: ${failure.message}"))
                 }

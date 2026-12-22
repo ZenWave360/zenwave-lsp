@@ -19,9 +19,11 @@ internal class LinkChecks(private val timeSource: TimeSource) {
     /** Never goes back, so a check from before a document was closed is not taken for one of the document opened again. */
     private var lastCheck = 0
 
-    private class Document {
+    private class Document(lastCheck: Int) {
         var latest = 0
-        var published = 0
+
+        /** The last check published; at first the last one numbered before the document was opened, so none of those is. */
+        var published = lastCheck
 
         /** When the first check since the last result was asked for; null when none was. */
         var pendingSince: TimeMark? = null
@@ -29,7 +31,7 @@ internal class LinkChecks(private val timeSource: TimeSource) {
     }
 
     fun begin(uri: String): Int = lock.write {
-        val document = documents.getOrPut(FileUris.key(uri)) { Document() }
+        val document = documents.getOrPut(FileUris.key(uri)) { Document(lastCheck) }
         if (document.pendingSince == null) document.pendingSince = timeSource.markNow()
         (++lastCheck).also { document.latest = it }
     }
@@ -65,7 +67,7 @@ internal class LinkChecks(private val timeSource: TimeSource) {
         val document = documents[FileUris.key(uri)] ?: return@write
         val text = now() ?: return@write
         val latest = document.latest == check
-        if (!latest && (check < document.published || pendingFor(uri) < ENOUGH)) return@write
+        if (!latest && (check <= document.published || pendingFor(uri) < ENOUGH)) return@write
         document.published = check
         document.pendingSince = if (latest) null else timeSource.markNow()
         val shown = LinkFindings(checked, found).on(text)

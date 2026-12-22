@@ -561,6 +561,43 @@ class ZenwaveLspWireTest {
         )
     }
 
+    /** FX-R9: a flow whose ZDL the manifest did not declare is checked again when the manifest does. */
+    @Test
+    fun aManifestThatDeclaresTheZdlOfAnOpenFlowClearsItsMissingZdl() {
+        val dir = java.nio.file.Files.createTempDirectory("zenwave-reload-")
+        java.nio.file.Files.createDirectories(dir.resolve("orders"))
+        java.nio.file.Files.writeString(dir.resolve("orders/shop.zdl"), "entity Order {\n    total Integer\n}\n")
+        val manifest = dir.resolve("zenwave-architecture.yml")
+        fun declare(version: String) = java.nio.file.Files.writeString(
+            manifest,
+            listOf(
+                "config:", "  contentResolution: [workspace]", "  sources:", "    workspace:",
+                "      basePathExpression: \"\${service.id}\"",
+                "domains:", "  sales:", "    services:", "      orders:", "        id: orders", "        specs:",
+                "          - { type: zdl, path: shop.zdl, version: $version }", "",
+            ).joinToString("\n"),
+        )
+        declare("0.0.9")
+        initialize("""{"zenwave":{"projectManifestUri":"${manifest.toUri()}"}}""")
+        request("zenwave/hierarchy", resourceParams(manifest.toUri().toString()))
+        val flowUri = "vscode-vfs://github/acme/shop/order.zfl"
+        fun publishedUntil(what: String, wanted: (List<String?>) -> Boolean) {
+            while (true) {
+                val notification = client.notifications.poll(10, TimeUnit.SECONDS) ?: fail("never published: $what")
+                if (notification["method"].asString != "textDocument/publishDiagnostics") continue
+                val published = notification["params"].asJsonObject
+                if (published["uri"].asString == flowUri && wanted(published["diagnostics"].asJsonArray.map { it.asJsonObject["code"]?.asString })) return
+            }
+        }
+        open(flowUri, "zfl", "systems {\n    @zdl(\"zenwave:/orders/0.1.0/shop.zdl\")\n    Shop {\n    }\n}\n")
+        publishedUntil("the missing ZDL") { "zfl.zdl-not-found" in it }
+
+        declare("0.1.0")
+        notify("workspace/didChangeWatchedFiles", """{"changes":[{"uri":"${manifest.toUri()}","type":2}]}""")
+
+        publishedUntil("the flow without it") { "zfl.zdl-not-found" !in it }
+    }
+
     /** NAV-R11, NAV-R8, NAV-R22: a ZFL command and a `@zdl` string reach the ZDL, which nobody opened, through the wire. */
     @Test
     fun definitionFromAZflReachesTheZdlItNamesOverTheWire() {

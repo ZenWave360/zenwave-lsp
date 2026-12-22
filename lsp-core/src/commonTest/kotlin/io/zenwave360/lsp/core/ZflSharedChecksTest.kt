@@ -29,6 +29,8 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
 import kotlin.time.TimeSource
 
 /**
@@ -219,6 +221,32 @@ class ZflSharedChecksTest {
 
         assertNull(older.await())
         assertTrue(assertNotNull(newer.await()).any { "CANCELLED" in it.message })
+    }
+
+    @Test
+    fun aCheckFromBeforeACloseSaysNothingHoweverLongTheDocumentOpenedAgainWaits() = runTest {
+        val uri = "file:///order/order.zfl"
+        val time = TestTimeSource()
+        lateinit var server: ZenwaveLanguageServer
+        val zfl = ZflLanguageModule()
+        var newer = 0
+        // while the walk runs, the flow is closed, fixed and opened again, and waits for its own check
+        server = server(object : LanguageModule by zfl {
+            override fun linkDiagnostics(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<Diagnostic> =
+                zfl.linkDiagnostics(snapshot, parsedArtifact, related).also {
+                    if (newer == 0) {
+                        server.close(uri)
+                        server.open(snapshot(uri, flow()))
+                        newer = server.beginLinkCheck(uri)
+                        time += 3.seconds
+                    }
+                }
+        }, time)
+        server.open(snapshot("file:///order/shop.zdl", zdl))
+        server.open(snapshot(uri, flow(end = "CANCELLED")))
+
+        assertNull(server.diagnosticsWithLinks(uri))
+        assertTrue(assertNotNull(server.diagnosticsWithLinks(uri, newer)).none { it.code == "zfl.walk" })
     }
 
     @Test
