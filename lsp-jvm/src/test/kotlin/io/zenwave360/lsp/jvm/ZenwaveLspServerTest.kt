@@ -10,6 +10,7 @@ import io.zenwave360.lsp.core.contracts.LanguageCapabilities
 import io.zenwave360.lsp.core.contracts.LanguageModule
 import io.zenwave360.lsp.core.contracts.NavigationTarget
 import io.zenwave360.lsp.core.contracts.ParseResult
+import io.zenwave360.lsp.core.contracts.RelatedDocuments
 import io.zenwave360.lsp.core.contracts.SourceLocation
 import org.eclipse.lsp4j.DidOpenTextDocumentParams
 import org.eclipse.lsp4j.DocumentFormattingParams
@@ -17,6 +18,7 @@ import org.eclipse.lsp4j.DocumentSymbolParams
 import org.eclipse.lsp4j.FormattingOptions
 import org.eclipse.lsp4j.HoverParams
 import org.eclipse.lsp4j.InitializeParams
+import org.eclipse.lsp4j.InlayHintParams
 import org.eclipse.lsp4j.MessageActionItem
 import org.eclipse.lsp4j.MessageParams
 import org.eclipse.lsp4j.Position
@@ -32,8 +34,12 @@ import io.zenwave360.lsp.core.platform.InMemoryDocumentSessionStore
 import io.zenwave360.lsp.core.platform.ZenwaveLanguageServer
 import io.zenwave360.lsp.core.xref.CrossReferenceContribution
 import io.zenwave360.lsp.core.xref.InMemoryCrossReferenceIndex
+import io.zenwave360.lsp.core.zfl.ZflLanguageModule
 import java.io.File
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ForkJoinPool
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -410,6 +416,29 @@ class ZenwaveLspServerTest {
         ).get()
 
         assertNull(organized)
+    }
+
+    /** FX-R14: however many flows are open, their checks do not take the threads the requests need. */
+    @Test
+    fun aRequestIsAnsweredWhileTheChecksOfManyOpenFlowsRun() {
+        val finish = CountDownLatch(1)
+        val zfl = ZflLanguageModule()
+        val blocked = object : LanguageModule by zfl {
+            override fun linkDiagnostics(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<Diagnostic> {
+                finish.await()
+                return emptyList()
+            }
+        }
+        val server = ZenwaveLspServer(ZenwaveLanguageServer(listOf(blocked), InMemoryDocumentSessionStore(), InMemoryCrossReferenceIndex()))
+        val flows = (0..ForkJoinPool.commonPool().parallelism).map { "file:///workspace/order$it.zfl" }
+        try {
+            flows.forEach { server.didOpen(DidOpenTextDocumentParams(TextDocumentItem(it, "zfl", 1, "flow F {\n    when A do b { emits C }\n}\n"))) }
+
+            val range = org.eclipse.lsp4j.Range(Position(0, 0), Position(9, 0))
+            assertNotNull(server.inlayHint(InlayHintParams(TextDocumentIdentifier(flows.last()), range)).get(10, TimeUnit.SECONDS))
+        } finally {
+            finish.countDown()
+        }
     }
 
     private fun readTestResource(name: String): String =

@@ -561,6 +561,43 @@ class ZenwaveLspWireTest {
         )
     }
 
+    /** FX-R9: a flow whose ZDL the manifest did not declare is checked again when the manifest does. */
+    @Test
+    fun aManifestThatDeclaresTheZdlOfAnOpenFlowClearsItsMissingZdl() {
+        val dir = java.nio.file.Files.createTempDirectory("zenwave-reload-")
+        java.nio.file.Files.createDirectories(dir.resolve("orders"))
+        java.nio.file.Files.writeString(dir.resolve("orders/shop.zdl"), "entity Order {\n    total Integer\n}\n")
+        val manifest = dir.resolve("zenwave-architecture.yml")
+        fun declare(version: String) = java.nio.file.Files.writeString(
+            manifest,
+            listOf(
+                "config:", "  contentResolution: [workspace]", "  sources:", "    workspace:",
+                "      basePathExpression: \"\${service.id}\"",
+                "domains:", "  sales:", "    services:", "      orders:", "        id: orders", "        specs:",
+                "          - { type: zdl, path: shop.zdl, version: $version }", "",
+            ).joinToString("\n"),
+        )
+        declare("0.0.9")
+        initialize("""{"zenwave":{"projectManifestUri":"${manifest.toUri()}"}}""")
+        request("zenwave/hierarchy", resourceParams(manifest.toUri().toString()))
+        val flowUri = "vscode-vfs://github/acme/shop/order.zfl"
+        fun publishedUntil(what: String, wanted: (List<String?>) -> Boolean) {
+            while (true) {
+                val notification = client.notifications.poll(10, TimeUnit.SECONDS) ?: fail("never published: $what")
+                if (notification["method"].asString != "textDocument/publishDiagnostics") continue
+                val published = notification["params"].asJsonObject
+                if (published["uri"].asString == flowUri && wanted(published["diagnostics"].asJsonArray.map { it.asJsonObject["code"]?.asString })) return
+            }
+        }
+        open(flowUri, "zfl", "systems {\n    @zdl(\"zenwave:/orders/0.1.0/shop.zdl\")\n    Shop {\n    }\n}\n")
+        publishedUntil("the missing ZDL") { "zfl.zdl-not-found" in it }
+
+        declare("0.1.0")
+        notify("workspace/didChangeWatchedFiles", """{"changes":[{"uri":"${manifest.toUri()}","type":2}]}""")
+
+        publishedUntil("the flow without it") { "zfl.zdl-not-found" !in it }
+    }
+
     /** NAV-R11, NAV-R8, NAV-R22: a ZFL command and a `@zdl` string reach the ZDL, which nobody opened, through the wire. */
     @Test
     fun definitionFromAZflReachesTheZdlItNamesOverTheWire() {
@@ -692,7 +729,10 @@ class ZenwaveLspWireTest {
         val stuck = diagnostics.single { it["code"]?.asString == "zfl.explore.E1" }
         assertEquals(2, stuck["severity"].asInt, "warning")
         assertEquals(SHOP_FLOW.lines().indexOfFirst { "when PaymentDeclined do cancelOrder" in it }, stuck["range"].asJsonObject["start"].asJsonObject["line"].asInt)
-        val trace = stuck["relatedInformation"].asJsonArray.map { it.asJsonObject }
+        assertTrue(stuck["message"].asString.startsWith("the flow stops with no end reached"), stuck["message"].asString)
+        val related = stuck["relatedInformation"].asJsonArray.map { it.asJsonObject }
+        assertTrue(related[0]["message"].asString.startsWith("how: ") && related[1]["message"].asString.startsWith("expected: "))
+        val trace = related.drop(2)
         assertEquals(listOf("placeOrder", "authorizePayment", "cancelOrder"), trace.drop(1).map { it["message"].asString.substringAfter(": ").substringBefore(" ") })
         assertEquals(zflUri, trace.last()["location"].asJsonObject["uri"].asString)
         assertTrue(trace.last()["message"].asString.endsWith("Order CREATED→CANCELLED"), trace.last().toString())
@@ -813,6 +853,92 @@ class ZenwaveLspWireTest {
         val (code, data) = requestError("zenwave/flowTrace", """{"textDocument":{"uri":"file:///workspace/nope.zfl"},"stateId":"s0"}""")
         assertEquals(-32803, code)
         assertEquals("documentNotFound", data!!.asJsonObject["kind"].asString)
+    }
+
+    @Test
+    fun theNewSwitchesAreParametersTheGraphAndStoriesAreTheNewJsonAndACallHasAMayFailHint() {
+        val dir = java.nio.file.Files.createTempDirectory("fx20")
+        java.nio.file.Files.writeString(dir.resolve("stock.zdl"), FX20_STOCK_ZDL)
+        java.nio.file.Files.writeString(dir.resolve("pay.zdl"), FX20_PAY_ZDL)
+        val zflUri = uriOf(dir.resolve("order.zfl"))
+        val capabilities = initialize()["capabilities"].asJsonObject
+        assertTrue(capabilities["inlayHintProvider"].asBoolean)
+        open(zflUri, "zfl", FX20_FLOW)
+        val uri = """"textDocument":{"uri":"$zflUri"}"""
+
+        val result = request("zenwave/flowExploration", """{$uri,"semantics":{"unlessRace":true,"ruleChoice":"perStep","crossContextRead":"stale","joinOrdered":true,"afterAsyncCall":"sameStep"}}""").asJsonObject
+        val used = result["semantics"].asJsonObject
+        assertEquals("true", used["unlessRace"].asString)
+        assertEquals("perStep", used["ruleChoice"].asString)
+        assertEquals("stale", used["crossContextRead"].asString)
+        assertEquals("true", used["joinOrdered"].asString)
+        assertEquals("sameStep", used["afterAsyncCall"].asString)
+        val story = result["starts"].asJsonArray.flatMap { start -> start.asJsonObject["findings"]?.asJsonArray?.toList().orEmpty() }.map { it.asJsonObject }.first { it.has("story") }["story"].asJsonObject
+        assertEquals(setOf("what", "how", "expected"), story.keySet())
+
+        val graph = request("zenwave/flowStateGraph", """{$uri}""").asJsonObject
+        assertEquals(listOf("Reservation", "Payment"), graph["members"].asJsonArray.map { it.asJsonObject["name"].asString })
+        assertTrue(graph["members"].asJsonArray.all { it.asJsonObject.has("many") && it.asJsonObject.has("states") })
+        assertTrue(graph["edges"].asJsonArray.all { val edge = it.asJsonObject; edge.has("diff") && edge.has("flowNodes") && edge.has("flowEdges") })
+        assertEquals("payment owns the end", graph["edges"].asJsonArray.map { it.asJsonObject }.first { it.has("noop") }["noop"].asJsonObject["reason"].asString)
+
+        fun invalid(params: String, message: String) {
+            val error = errorOf("zenwave/flowExploration", params)
+            assertEquals(-32602, error["code"].asInt, params)
+            assertEquals(message, error["message"].asString, params)
+        }
+        invalid("""{$uri,"semantics":{"unlessRace":"maybe"}}""", "semantics: unlessRace=maybe")
+        invalid("""{$uri,"semantics":{"ruleChoice":"never"}}""", "semantics: ruleChoice=never is not one of perTrace, perStep")
+        invalid("""{$uri,"semantics":{"crossContextRead":"fresh"}}""", "semantics: crossContextRead=fresh is not one of atomic, stale")
+        invalid("""{$uri,"semantics":{"asyncCall":"ownStep"}}""", "semantics: Unknown or fixed switch 'asyncCall'")
+
+        val hints = request("textDocument/inlayHint", """{$uri,"range":{"start":{"line":0,"character":0},"end":{"line":99,"character":0}}}""").asJsonArray
+        val callLine = FX20_FLOW.lines().indexOfFirst { "call getPayment returns Payment" in it }
+        assertEquals(1, hints.size())
+        assertEquals("may fail: PaymentLookupFailed, PaymentGone", hints[0].asJsonObject["label"].asString.trim())
+        assertEquals(callLine, hints[0].asJsonObject["position"].asJsonObject["line"].asInt)
+    }
+
+    @Test
+    fun anUnqualifiedCallToACommandTheFlowDoesNotDeclareIsAnErrorAndTheFlowIsStillExplored() {
+        val dir = java.nio.file.Files.createTempDirectory("fx20u")
+        java.nio.file.Files.writeString(dir.resolve("stock.zdl"), FX20_STOCK_ZDL)
+        java.nio.file.Files.writeString(dir.resolve("pay.zdl"), FX20_PAY_ZDL)
+        val zflUri = uriOf(dir.resolve("order.zfl"))
+        initialize()
+        open(zflUri, "zfl", FX20_FLOW.replace(Regex("""\s*do getPayment \{[^}]*\}"""), ""))
+
+        val error = awaitDiagnostics(zflUri) { list -> list.any { it["severity"].asInt == 1 } }.single { it["severity"].asInt == 1 }
+
+        assertEquals("Action 'expire' calls unknown action 'getPayment'.", error["message"].asString)
+        assertEquals("F", request("zenwave/flowExploration", """{"textDocument":{"uri":"$zflUri"}}""").asJsonObject["flow"].asString)
+    }
+
+    @Test
+    fun aQualifiedCallHasNoFalseDiagnosticsItsUnhandledFailuresAreAnInformationAndTheDefaultsAndVariantIdsHold() {
+        val dir = java.nio.file.Files.createTempDirectory("fx20q")
+        java.nio.file.Files.writeString(dir.resolve("stock.zdl"), FX20_STOCK_ZDL)
+        java.nio.file.Files.writeString(dir.resolve("pay.zdl"), FX20_PAY_ZDL)
+        val zflUri = uriOf(dir.resolve("order.zfl"))
+        val text = FX20_FLOW.replace("call getPayment returns Payment", "call Pay.PayService.getPayment returns Payment").replace(Regex("""\s*do getPayment \{[^}]*\}"""), "")
+        initialize()
+        open(zflUri, "zfl", text)
+        val uri = """"textDocument":{"uri":"$zflUri"}"""
+
+        val diagnostics = awaitDiagnostics(zflUri) { list -> list.any { "which may fail" in it["message"].asString } }
+
+        assertTrue(diagnostics.none { it["severity"].asInt == 1 }, diagnostics.toString())
+        assertTrue(diagnostics.none { "unknown action" in it["message"].asString || "has no service" in it["message"].asString || "which the flow declares" in it["message"].asString })
+        val info = diagnostics.single { "which may fail" in it["message"].asString }
+        assertEquals(3, info["severity"].asInt)
+        assertEquals("'expire' calls 'Pay.PayService.getPayment', which may fail: PaymentLookupFailed, PaymentGone, and no 'on' of the call handles it.", info["message"].asString)
+        val hints = request("textDocument/inlayHint", """{$uri,"range":{"start":{"line":0,"character":0},"end":{"line":99,"character":0}}}""").asJsonArray
+        assertEquals("may fail: PaymentLookupFailed, PaymentGone", hints.single().asJsonObject["label"].asString.trim())
+        assertFalse(request("zenwave/flowExploration", """{$uri}""").asJsonObject["semantics"].asJsonObject.has("unlessRace"), "off by default")
+        val viewIds = request("zenwave/eventFlowViews", """{$uri}""").asJsonObject["variants"].asJsonArray.map { it.asJsonObject["id"].asString }
+        val walkIds = request("zenwave/flowWalk", """{$uri}""").asJsonObject["variants"].asJsonArray.map { it.asJsonObject["variantId"].asString }
+        assertEquals(viewIds.size, viewIds.toSet().size)
+        assertTrue(walkIds.all { it in viewIds }, "walk $walkIds, views $viewIds")
     }
 
     @Test
@@ -1493,6 +1619,69 @@ class ZenwaveLspWireTest {
             entity CustomerOrder {
                 customer Customer
                 total Integer
+            }
+        """.trimIndent()
+
+        val FX20_STOCK_ZDL = """
+            @aggregate
+            @lifecycle(field: status, initial: RESERVED)
+            entity Reservation { orderId String required unique  status ReservationStatus }
+            enum ReservationStatus { RESERVED, RELEASED }
+            input StockInput { orderId String }
+            service StockService for (Reservation) {
+                @transition(to: RESERVED)
+                reserve(StockInput) Reservation
+                @transition(from: RESERVED, to: RELEASED)
+                release(StockInput) Reservation
+                @transition(from: RESERVED, to: RELEASED)
+                expire(StockInput) Reservation
+            }
+        """.trimIndent()
+
+        val FX20_PAY_ZDL = """
+            @aggregate
+            @lifecycle(field: status, initial: STARTED)
+            entity Payment { orderId String required unique  status PaymentStatus }
+            enum PaymentStatus { STARTED, DONE }
+            input PayInput { orderId String }
+            service PayService for (Payment) {
+                @transition(to: STARTED)
+                pay(PayInput) Payment
+                getPayment(PayInput) Payment? | PaymentLookupFailed | PaymentGone
+            }
+        """.trimIndent()
+
+        val FX20_FLOW = """
+            systems {
+                @zdl("stock.zdl")
+                Stock { service StockService { commands: reserve, release, expire } }
+                @zdl("pay.zdl")
+                Pay { service PayService { commands: pay, getPayment } }
+            }
+            flow F {
+                view V by Reservation.orderId { Reservation Payment.orderId }
+                start Go { orderId String }
+                when Go do reserve {
+                    service Stock.StockService
+                    emits Reserved
+                }
+                when Reserved do pay {
+                    service Pay.PayService
+                    emits Paid
+                }
+                timer after Reserved "10 minutes" do expire {
+                    service Stock.StockService
+                    call getPayment returns Payment
+                    on { Payment: not none } noop("payment owns the end")
+                    emits Expired
+                }
+                do getPayment {
+                    service Pay.PayService
+                }
+                end {
+                    paid: Paid { Reservation: RESERVED }
+                    expired: Expired { Reservation: RELEASED }
+                }
             }
         """.trimIndent()
 

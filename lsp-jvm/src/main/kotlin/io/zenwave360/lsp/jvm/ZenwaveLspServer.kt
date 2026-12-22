@@ -19,7 +19,13 @@ import io.zenwave360.lsp.core.visualization.VisualizationJson
 import io.zenwave360.lsp.core.visualization.ZenwaveErrorCodes
 import io.zenwave360.lsp.core.visualization.ZenwaveCustomRequests as CustomRequestMethods
 import io.zenwave360.lsp.core.visualization.ZenwaveCustomNotifications
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlin.time.Duration.Companion.milliseconds
 import org.eclipse.lsp4j.CodeActionKind
 import org.eclipse.lsp4j.CodeActionOptions
 import org.eclipse.lsp4j.CodeActionParams
@@ -69,7 +75,9 @@ import org.eclipse.lsp4j.services.TextDocumentService
 import org.eclipse.lsp4j.services.WorkspaceService
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ForkJoinPool
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /**
@@ -177,6 +185,14 @@ interface ZenwaveCustomRequests {
 /** How long a ZFL waits after an edit before its links are checked again, so a burst of edits is checked once. */
 private const val LINK_DEBOUNCE_MS = 250L
 
+/** Half of the processors, so that the checks of many open flows leave the others to the requests. The threads end when idle. */
+private fun linkCheckThreads(): ExecutorService {
+    val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
+    return ThreadPoolExecutor(threads, threads, 10, TimeUnit.SECONDS, LinkedBlockingQueue()) { work ->
+        Thread(work, "zenwave-link-checks").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
+}
+
 private const val WATCHED_FILES = "**/*.{zdl,zfl,zw,avsc,yml,yaml,json}"
 
 class ZenwaveLspServer(
@@ -184,6 +200,12 @@ class ZenwaveLspServer(
 ) : LanguageServer, TextDocumentService, WorkspaceService, LanguageClientAware, ZenwaveCustomRequests {
 
     private val documentTexts = ConcurrentHashMap<String, String>()
+
+    /**
+     * Where the links are checked. Not on the common pool, which answers the requests: the checks of many open flows would hold
+     * its threads.
+     */
+    private val linkChecks = CoroutineScope(SupervisorJob() + linkCheckThreads().asCoroutineDispatcher())
     private val gson = com.google.gson.Gson()
     private var client: LanguageClient? = null
     private var shutdownRequested = false
@@ -365,6 +387,16 @@ class ZenwaveLspServer(
                 .filter { DtoMapper.kindRequested(it.kind, params.context?.only) }
                 .map { Either.forRight<org.eclipse.lsp4j.Command, org.eclipse.lsp4j.CodeAction>(DtoMapper.toCodeAction(it)) }
         )
+
+    override fun inlayHint(params: org.eclipse.lsp4j.InlayHintParams): CompletableFuture<List<org.eclipse.lsp4j.InlayHint>> =
+        CompletableFuture.supplyAsync {
+            runBlocking { server.inlayHints(params.textDocument.uri, params.range?.let { DtoMapper.fromLspRange(it) }) }.map { hint ->
+                org.eclipse.lsp4j.InlayHint(org.eclipse.lsp4j.Position(hint.position.line, hint.position.character), Either.forLeft(hint.label)).apply {
+                    hint.tooltip?.let { tooltip = Either.forLeft(it) }
+                    paddingLeft = hint.paddingLeft
+                }
+            }
+        }
 
     override fun definition(params: DefinitionParams): CompletableFuture<Either<List<org.eclipse.lsp4j.Location>, List<org.eclipse.lsp4j.LocationLink>>> {
         val locations = runBlocking {
@@ -564,7 +596,11 @@ class ZenwaveLspServer(
         synchronized(reloadLock) {
             reloadChain = reloadChain.thenRunAsync {
                 try {
-                    runBlocking { server.reloadWorkspace(manifestUri, revision) }.forEach(::publishDiagnosticsIfHandled)
+                    runBlocking { server.reloadWorkspace(manifestUri, revision) }.forEach {
+                        publishDiagnosticsIfHandled(it)
+                        // FX-R9: a `zenwave:` link may reach another ZDL now, or none
+                        publishLinkDiagnostics(it.ref.uri)
+                    }
                 } catch (failure: Exception) {
                     client?.logMessage(MessageParams(MessageType.Warning, "Could not reload the workspace manifest: ${failure.message}"))
                 }
@@ -608,6 +644,9 @@ class ZenwaveLspServer(
             }
             if (moduleCapabilities.any { it.supportsCodeActions }) {
                 codeActionProvider = Either.forRight(CodeActionOptions(listOf(CodeActionKind.QuickFix)))
+            }
+            if (moduleCapabilities.any { it.languageId == "zfl" }) {
+                inlayHintProvider = Either.forLeft(true)
             }
             setDefinitionProvider(moduleCapabilities.any { it.supportsDefinition })
             setReferencesProvider(moduleCapabilities.any { it.supportsReferences })
@@ -667,15 +706,15 @@ class ZenwaveLspServer(
         if (!uri.endsWith(".zfl")) return
         // Numbered now, not when it runs: a later check of the same document, from its own edit or from a ZDL's, supersedes this one.
         val check = server.beginLinkCheck(uri)
-        val executor = if (debounceMs > 0) CompletableFuture.delayedExecutor(debounceMs, TimeUnit.MILLISECONDS) else ForkJoinPool.commonPool()
-        CompletableFuture.runAsync({
+        linkChecks.launch {
             try {
-                val diagnostics = runBlocking { server.diagnosticsWithLinks(uri, check) } ?: return@runAsync
-                client?.publishDiagnostics(DtoMapper.toPublishDiagnostics(uri, diagnostics))
-            } catch (failure: Exception) {
+                server.publishDiagnosticsWithLinks(uri, check, debounceMs.milliseconds) { client?.publishDiagnostics(DtoMapper.toPublishDiagnostics(uri, it)) }
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Throwable) {
                 client?.logMessage(MessageParams(MessageType.Warning, "Could not check the links of $uri: ${failure.message}"))
             }
-        }, executor)
+        }
     }
 
     /** FV-R2: the open ZFLs that link [uri] are checked again when it opens, changes or closes. */
@@ -684,7 +723,7 @@ class ZenwaveLspServer(
     }
 
     private fun publishDiagnosticsIfHandled(snapshot: DocumentSnapshot) {
-        val diagnostics = diagnostics(snapshot.ref.uri)
+        val diagnostics = DtoMapper.toPublishDiagnostics(snapshot.ref.uri, server.diagnosticsBeforeLinkCheck(snapshot.ref.uri)).diagnostics
         if (!server.canHandle(snapshot)) {
             if (snapshot.ref.uri.endsWith(".json") || snapshot.ref.uri.endsWith(".yml") || snapshot.ref.uri.endsWith(".yaml")) {
                 return

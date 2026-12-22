@@ -36,6 +36,7 @@ internal class RecordingConnection {
         ).forEach { name ->
             connection[name] = { handler: dynamic -> handlers[name] = handler }
         }
+        connection["languages"] = jsonObject("inlayHint" to jsonObject("on" to { handler: dynamic -> handlers["inlayHint"] = handler }))
         connection["onRequest"] = { method: String, handler: dynamic -> handlers[method] = handler }
         connection["sendDiagnostics"] = { params: dynamic -> diagnostics.add(params) }
         connection["onNotification"] = { method: String, handler: dynamic -> handlers[method] = handler }
@@ -1037,7 +1038,10 @@ flow CheckoutFlow {
             val stuck = diagnosticsOf(recording, shopFlowUri).single { it.code == "zfl.explore.E1" }
             assertEquals(2, stuck.severity, "warning")
             assertEquals(shopFlow.lines().indexOfFirst { "when PaymentDeclined do cancelOrder" in it }, stuck.range.start.line)
-            val trace = (stuck.relatedInformation as Array<dynamic>).toList()
+            assertTrue((stuck.message as String).startsWith("the flow stops with no end reached"), stuck.message as String)
+            val related = (stuck.relatedInformation as Array<dynamic>).toList()
+            assertTrue((related[0].message as String).startsWith("how: ") && (related[1].message as String).startsWith("expected: "))
+            val trace = related.drop(2)
             assertEquals(
                 listOf("placeOrder", "authorizePayment", "cancelOrder"),
                 trace.drop(1).map { (it.message as String).substringAfter(": ").substringBefore(" ") },
@@ -1101,9 +1105,62 @@ flow CheckoutFlow {
             edit(3, shopFlow + "\n\n")
             first.then { server.linksPublishing!! }
         }.then {
-            val withChecks = recording.diagnostics.filter { it.uri == shopFlowUri }
-                .filter { (it.diagnostics as Array<dynamic>).any { d -> d.code == "zfl.explore.E1" } }
-            assertEquals(1, withChecks.size, "only the latest edit was checked: ${recording.diagnostics.size} publications")
+            val withFindings = recording.diagnostics.filter { it.uri == shopFlowUri }
+                .map { (it.diagnostics as Array<dynamic>).any { d -> d.code == "zfl.explore.E1" } }
+            // One at once for each edit, with what was found before, and one for the only check
+            assertEquals(listOf(true, true, true), withFindings, "only the latest edit was checked")
+        }
+    }
+
+    // FX-R9: a flow whose ZDL the manifest did not declare is checked again when the manifest does.
+    @Test
+    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+    fun aManifestThatDeclaresTheZdlOfAnOpenFlowClearsItsMissingZdl(): Promise<Unit> {
+        val fs = nodeFsOrNull()
+        val path = nodePathOrNull()
+        // The browser run has no file system to change the manifest in.
+        if (fs == null || path == null) return Promise.resolve(Unit)
+        val root = fs.mkdtempSync(path.join(js("globalThis.process.getBuiltinModule('node:os')").tmpdir(), "zenwave-js-reload-")) as String
+        fun write(relative: String, text: String): String {
+            val file = path.join(root, relative) as String
+            fs.mkdirSync(path.dirname(file), jsonObject("recursive" to true))
+            fs.writeFileSync(file, text)
+            return "file:///" + file.replace("\\", "/").trimStart('/')
+        }
+        fun declare(version: String) = write(
+            "zenwave-architecture.yml",
+            listOf(
+                "config:", "  contentResolution: [workspace]", "  sources:", "    workspace:",
+                "      basePathExpression: \"\${service.id}\"",
+                "domains:", "  sales:", "    services:", "      orders:", "        id: orders", "        specs:",
+                "          - { type: zdl, path: shop.zdl, version: $version }", "",
+            ).joinToString("\n"),
+        )
+        write("orders/shop.zdl", "entity Order {\n    total Integer\n}\n")
+        val manifestUri = declare("0.0.9")
+        val flowUri = "vscode-vfs://github/acme/shop/order.zfl"
+        val (server, recording) = listening()
+        suspend fun awaitPublished(what: String, wanted: (List<String?>) -> Boolean) {
+            repeat(50) {
+                val last = recording.diagnostics.lastOrNull { it.uri == flowUri }
+                if (last != null && wanted((last.diagnostics as Array<dynamic>).map { it.code as String? })) return
+                pause(20).await()
+            }
+            fail("never published: $what")
+        }
+        return GlobalScope.promise {
+            recording.call("onInitialize", jsonObject("initializationOptions" to jsonObject("zenwave" to jsonObject("projectManifestUri" to manifestUri))))
+            server.workspaceOpening!!.await()
+            recording.call(
+                "onDidOpenTextDocument",
+                textDocumentItem(flowUri, "zfl", 1, "systems {\n    @zdl(\"zenwave:/orders/0.1.0/shop.zdl\")\n    Shop {\n    }\n}\n"),
+            )
+            awaitPublished("the missing ZDL") { "zfl.zdl-not-found" in it }
+
+            declare("0.1.0")
+            recording.call("onDidChangeWatchedFiles", jsonObject("changes" to arrayOf(jsonObject("uri" to manifestUri, "type" to 2))))
+
+            awaitPublished("the flow without it") { "zfl.zdl-not-found" !in it }
         }
     }
 
@@ -1184,6 +1241,186 @@ flow CheckoutFlow {
                 ),
                 created,
             )
+        }
+    }
+
+    private val fx20StockZdl = """
+        @aggregate
+        @lifecycle(field: status, initial: RESERVED)
+        entity Reservation { orderId String required unique  status ReservationStatus }
+        enum ReservationStatus { RESERVED, RELEASED }
+        input StockInput { orderId String }
+        service StockService for (Reservation) {
+            @transition(to: RESERVED)
+            reserve(StockInput) Reservation
+            @transition(from: RESERVED, to: RELEASED)
+            release(StockInput) Reservation
+            @transition(from: RESERVED, to: RELEASED)
+            expire(StockInput) Reservation
+        }
+    """.trimIndent()
+
+    private val fx20PayZdl = """
+        @aggregate
+        @lifecycle(field: status, initial: STARTED)
+        entity Payment { orderId String required unique  status PaymentStatus }
+        enum PaymentStatus { STARTED, DONE }
+        input PayInput { orderId String }
+        service PayService for (Payment) {
+            @transition(to: STARTED)
+            pay(PayInput) Payment
+            getPayment(PayInput) Payment? | PaymentLookupFailed | PaymentGone
+        }
+    """.trimIndent()
+
+    private val fx20Flow = """
+        systems {
+            @zdl("stock.zdl")
+            Stock { service StockService { commands: reserve, release, expire } }
+            @zdl("pay.zdl")
+            Pay { service PayService { commands: pay, getPayment } }
+        }
+        flow F {
+            view V by Reservation.orderId { Reservation Payment.orderId }
+            start Go { orderId String }
+            when Go do reserve {
+                service Stock.StockService
+                emits Reserved
+            }
+            when Reserved do pay {
+                service Pay.PayService
+                emits Paid
+            }
+            timer after Reserved "10 minutes" do expire {
+                service Stock.StockService
+                call getPayment returns Payment
+                on { Payment: not none } noop("payment owns the end")
+                emits Expired
+            }
+            do getPayment {
+                service Pay.PayService
+            }
+            end {
+                paid: Paid { Reservation: RESERVED }
+                expired: Expired { Reservation: RELEASED }
+            }
+        }
+    """.trimIndent()
+
+    @Test
+    fun theNewSwitchesAreParametersTheGraphAndStoriesAreTheNewJsonAndACallHasAMayFailHint(): Promise<Unit> {
+        val created = mutableListOf<String>()
+        val recording = RecordingConnection()
+        ZenwaveJsLanguageServer(defaultCoreLanguageServer(), recording.connection, "1.2.3-test") { code, message, _ ->
+            created += "$code $message"
+            jsonObject("responseError" to code)
+        }.listen()
+        val initialized = recording.call("onInitialize", jsonObject("capabilities" to jsonObject()))
+        assertEquals(true, initialized.capabilities.inlayHintProvider)
+        val dir = "file:///workspace/fx20"
+        recording.call("onDidOpenTextDocument", textDocumentItem("$dir/stock.zdl", "zdl", 1, fx20StockZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem("$dir/pay.zdl", "zdl", 1, fx20PayZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem("$dir/order.zfl", "zfl", 1, fx20Flow))
+        fun params(extra: dynamic = js("({})")): dynamic {
+            val result = jsonObject("textDocument" to jsonObject("uri" to "$dir/order.zfl"))
+            js("Object.assign")(result, extra)
+            return result
+        }
+        val callLine = fx20Flow.lines().indexOfFirst { "call getPayment returns Payment" in it }
+
+        return flowExploration(recording, params(js("({semantics: {unlessRace: true, ruleChoice: 'perStep', crossContextRead: 'stale', joinOrdered: true, afterAsyncCall: 'sameStep'}})"))).then { result: dynamic ->
+            assertEquals("true", result.semantics.unlessRace)
+            assertEquals("perStep", result.semantics.ruleChoice)
+            assertEquals("stale", result.semantics.crossContextRead)
+            assertEquals("true", result.semantics.joinOrdered)
+            assertEquals("sameStep", result.semantics.afterAsyncCall)
+            val findings = (result.starts as Array<dynamic>).flatMap { (it.findings as Array<dynamic>?)?.toList().orEmpty() }
+            val story = findings.first { it.story != null }.story
+            assertEquals(listOf("expected", "how", "what"), js("Object.keys(story)").unsafeCast<Array<String>>().sorted())
+            (recording.call("zenwave/flowStateGraph", params()) as Promise<dynamic>)
+        }.then { graph: dynamic ->
+            val members = (graph.members as Array<dynamic>).toList()
+            assertEquals(listOf("Reservation", "Payment"), members.map { it.name as String })
+            assertTrue(members.all { it.many != null && it.states != null })
+            val edges = (graph.edges as Array<dynamic>).toList()
+            assertTrue(edges.all { it.diff != null && it.flowNodes != null && it.flowEdges != null })
+            assertEquals("payment owns the end", edges.first { it.noop != null }.noop.reason)
+            rejection(flowExploration(recording, params(js("({semantics: {unlessRace: 'maybe'}})"))))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, params(js("({semantics: {ruleChoice: 'never'}})"))))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, params(js("({semantics: {crossContextRead: 'fresh'}})"))))
+        }.then { _: dynamic ->
+            rejection(flowExploration(recording, params(js("({semantics: {asyncCall: 'ownStep'}})"))))
+        }.then { _: dynamic ->
+            assertEquals(
+                listOf(
+                    "-32602 semantics: unlessRace=maybe",
+                    "-32602 semantics: ruleChoice=never is not one of perTrace, perStep",
+                    "-32602 semantics: crossContextRead=fresh is not one of atomic, stale",
+                    "-32602 semantics: Unknown or fixed switch 'asyncCall'",
+                ),
+                created,
+            )
+            recording.call("inlayHint", params(js("({range: {start: {line: 0, character: 0}, end: {line: 99, character: 0}}})"))) as Promise<dynamic>
+        }.then { hints: dynamic ->
+            val list = (hints as Array<dynamic>).toList()
+            assertEquals(1, list.size)
+            assertEquals("may fail: PaymentLookupFailed, PaymentGone", (list[0].label as String).trim())
+            assertEquals(callLine, list[0].position.line)
+        }
+    }
+
+    @Test
+    fun anUnqualifiedCallToACommandTheFlowDoesNotDeclareIsAnErrorAndTheFlowIsStillExplored(): Promise<Unit> {
+        val (server, recording) = listening()
+        val dir = "file:///workspace/fx20u"
+        val uri = "$dir/order.zfl"
+        recording.call("onDidOpenTextDocument", textDocumentItem("$dir/stock.zdl", "zdl", 1, fx20StockZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem("$dir/pay.zdl", "zdl", 1, fx20PayZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem(uri, "zfl", 1, fx20Flow.replace(Regex("""\s*do getPayment \{[^}]*\}"""), "")))
+
+        return server.linksPublishing!!.then {
+            // each publication replaces the one before
+            val error = (recording.diagnostics.last { it.uri == uri }.diagnostics as Array<dynamic>).single { it.severity == 1 }
+            assertEquals("Action 'expire' calls unknown action 'getPayment'.", error.message)
+            flowExploration(recording, jsonObject("textDocument" to jsonObject("uri" to uri)))
+        }.then { result: dynamic ->
+            assertEquals("F", result.flow)
+        }
+    }
+
+    @Test
+    fun aQualifiedCallHasNoFalseDiagnosticsItsUnhandledFailuresAreAnInformationAndTheDefaultsAndVariantIdsHold(): Promise<Unit> {
+        val (server, recording) = listening()
+        val dir = "file:///workspace/fx20q"
+        val uri = "$dir/order.zfl"
+        recording.call("onDidOpenTextDocument", textDocumentItem("$dir/stock.zdl", "zdl", 1, fx20StockZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem("$dir/pay.zdl", "zdl", 1, fx20PayZdl))
+        recording.call("onDidOpenTextDocument", textDocumentItem(uri, "zfl", 1, fx20Flow.replace("call getPayment returns Payment", "call Pay.PayService.getPayment returns Payment").replace(Regex("""\s*do getPayment \{[^}]*\}"""), "")))
+        val params = jsonObject("textDocument" to jsonObject("uri" to uri), "range" to jsonObject("start" to jsonObject("line" to 0, "character" to 0), "end" to jsonObject("line" to 99, "character" to 0)))
+
+        return server.linksPublishing!!.then {
+            val diagnostics = diagnosticsOf(recording, uri)
+            assertTrue(diagnostics.none { it.severity == 1 }, JSON.stringify(diagnostics))
+            assertTrue(diagnostics.none { (it.message as String).let { m -> "unknown action" in m || "has no service" in m || "which the flow declares" in m } })
+            val info = diagnostics.single { "which may fail" in (it.message as String) }
+            assertEquals(3, info.severity)
+            assertEquals("'expire' calls 'Pay.PayService.getPayment', which may fail: PaymentLookupFailed, PaymentGone, and no 'on' of the call handles it.", info.message)
+            recording.call("inlayHint", params) as Promise<dynamic>
+        }.then { hints: dynamic ->
+            assertEquals("may fail: PaymentLookupFailed, PaymentGone", ((hints as Array<dynamic>).single().label as String).trim())
+            flowExploration(recording, params)
+        }.then { result: dynamic ->
+            assertEquals(null, result.semantics.unlessRace, "off by default")
+            recording.call("zenwave/eventFlowViews", params) as Promise<dynamic>
+        }.then { views: dynamic ->
+            val viewIds = (views.variants as Array<dynamic>).map { it.id as String }
+            assertEquals(viewIds.size, viewIds.toSet().size)
+            (recording.call("zenwave/flowWalk", params) as Promise<dynamic>).then { walk: dynamic ->
+                val walkIds = (walk.variants as Array<dynamic>).map { it.variantId as String }
+                assertTrue(walkIds.all { it in viewIds }, "walk $walkIds, views $viewIds")
+            }
         }
     }
 

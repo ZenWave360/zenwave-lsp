@@ -22,8 +22,8 @@ import io.zenwave360.lsp.core.visualization.ZenwaveErrorCodes
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.await
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.promise
+import kotlin.time.Duration.Companion.milliseconds
 import io.zenwave360.lsp.core.resource.ResourceJson
 import io.zenwave360.lsp.core.resource.ResourceRequestException
 import io.zenwave360.lsp.core.resource.ZenwaveResourceSettings
@@ -352,6 +352,10 @@ class ZenwaveJsLanguageServer(
         customRequests.forEach { (method, handler) ->
             connection.onRequest(method) { params: dynamic -> handler(params) }
         }
+        // Inlay hints (ZFL-X6): the fake connections of some tests have no `languages`.
+        if (isPresent(connection.languages) && isPresent(connection.languages.inlayHint)) {
+            connection.languages.inlayHint.on { params: dynamic -> inlayHint(params) }
+        }
         // The fake connections of some tests do not know these two.
         if (isPresent(connection.onDidChangeWatchedFiles)) {
             connection.onDidChangeWatchedFiles { params: dynamic -> didChangeWatchedFiles(params) }
@@ -468,7 +472,11 @@ class ZenwaveJsLanguageServer(
         workspaceOpening = GlobalScope.promise {
             try {
                 previous?.await()
-                server.reloadWorkspace(manifestUri, revision).forEach(::publishDiagnosticsIfHandled)
+                server.reloadWorkspace(manifestUri, revision).forEach {
+                    publishDiagnosticsIfHandled(it)
+                    // FX-R9: a `zenwave:` link may reach another ZDL now, or none
+                    publishLinkDiagnostics(it.ref.uri)
+                }
             } catch (error: Throwable) {
                 val console = connection.console
                 if (isPresent(console)) console.warn("Could not reload the workspace manifest: ${error.message}")
@@ -583,6 +591,21 @@ class ZenwaveJsLanguageServer(
         ).filter { codeActionKindRequested(it.kind, params.context?.only) }.map(::codeActionToJson).toTypedArray()
     }
 
+    fun inlayHint(params: dynamic): dynamic = answer {
+        val range = params.range
+        server.inlayHints(
+            params.textDocument.uri as String,
+            if (isPresent(range)) Range(positionFromJson(range.start), positionFromJson(range.end)) else null,
+        ).map { hint ->
+            jsonObject(
+                "position" to positionToJson(hint.position),
+                "label" to hint.label,
+                "tooltip" to hint.tooltip,
+                "paddingLeft" to hint.paddingLeft,
+            )
+        }.toTypedArray()
+    }
+
     fun references(params: dynamic): dynamic {
         val uri = params.textDocument.uri as String
         val semanticId = server.hover(uri, positionFromJson(params.position))?.documentSymbol?.referenceId
@@ -612,6 +635,7 @@ class ZenwaveJsLanguageServer(
             "referencesProvider" to moduleCapabilities.any { it.supportsReferences },
             "documentSymbolProvider" to moduleCapabilities.any { it.supportsHierarchy },
             "documentFormattingProvider" to moduleCapabilities.any { it.supportsFormatting },
+            "inlayHintProvider" to moduleCapabilities.any { it.languageId == "zfl" },
             "completionProvider" to if (moduleCapabilities.any { it.supportsCompletion }) {
                 jsonObject("resolveProvider" to false, "triggerCharacters" to arrayOf("(", ",", "\"", " "))
             } else {
@@ -672,8 +696,7 @@ class ZenwaveJsLanguageServer(
         // Numbered now, not when it runs: a later check of the same document, from its own edit or from a ZDL's, supersedes this one.
         val check = server.beginLinkCheck(uri)
         val publishing: Promise<Unit> = GlobalScope.promise {
-            if (debounceMs > 0) delay(debounceMs)
-            server.diagnosticsWithLinks(uri, check)?.let { diagnostics ->
+            server.publishDiagnosticsWithLinks(uri, check, debounceMs.milliseconds) { diagnostics ->
                 connection.sendDiagnostics(jsonObject("uri" to uri, "diagnostics" to diagnostics.map(::diagnosticToJson).toTypedArray()))
             }
         }
@@ -697,7 +720,7 @@ class ZenwaveJsLanguageServer(
         connection.sendDiagnostics(
             jsonObject(
                 "uri" to uri,
-                "diagnostics" to server.diagnostics(uri).map(::diagnosticToJson).toTypedArray(),
+                "diagnostics" to server.diagnosticsBeforeLinkCheck(uri).map(::diagnosticToJson).toTypedArray(),
             )
         )
     }

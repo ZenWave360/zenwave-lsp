@@ -46,6 +46,7 @@ import io.zenwave360.lsp.core.visualization.ModelVisualizations
 import io.zenwave360.lsp.core.visualization.PreviewResult
 import io.zenwave360.lsp.core.visualization.VisualizedDocument
 import io.zenwave360.lsp.core.zfl.parseOrganizeMode
+import io.zenwave360.lsp.core.zfl.preventsReading
 import io.zenwave360.lsp.core.xref.CrossReferenceContribution
 import io.zenwave360.lsp.core.xref.CrossReferenceIndex
 import io.zenwave360.lsp.core.xref.toForwardTarget
@@ -60,7 +61,10 @@ import io.zenwave360.lsp.core.index.platformWorkspaceDirectories
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlin.concurrent.Volatile
+import kotlin.time.Duration
+import kotlin.time.TimeSource
 
 class ZenwaveLanguageServer(
     private val modules: List<LanguageModule>,
@@ -86,6 +90,8 @@ class ZenwaveLanguageServer(
     /** Where the background reference index runs. */
     indexScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     indexSettings: BackgroundIndexSettings = BackgroundIndexSettings(),
+    /** What the delay of the checks of the links is measured with. */
+    timeSource: TimeSource = TimeSource.Monotonic,
 ) {
     private val lock = PlatformReadWriteLock()
     private var resourceSettings = ZenwaveResourceSettings()
@@ -144,8 +150,7 @@ class ZenwaveLanguageServer(
     private val linkState = mutableMapOf<String, Pair<List<String>, List<Boolean>>>()
     private val linkLock = PlatformReadWriteLock()
 
-    /** The number of the latest check of the links of each open document (see [beginLinkCheck]). */
-    private val linkChecks = mutableMapOf<String, Int>()
+    private val linkChecks = LinkChecks(timeSource)
 
     /** What a document contributes and the locations it lists, with whether each was known when it was worked out. */
     private class Contributed(val contributions: List<CrossReferenceContribution>, val links: List<String>, val flags: List<Boolean>)
@@ -198,6 +203,7 @@ class ZenwaveLanguageServer(
 
     fun open(snapshot: DocumentSnapshot) {
         sessionStore.open(snapshot)
+        linkChecks.edited(snapshot.ref.uri, snapshot.text)
         rebuildCache(snapshot.ref.uri)
         indexer.opened(snapshot.ref.uri)
         refreshLinkedTo(snapshot.ref.uri)
@@ -207,12 +213,16 @@ class ZenwaveLanguageServer(
         sessionStore.change(uri, text, version)
         sessionStore.get(uri)
             ?.takeIf { it.ref.version == version }
-            ?.let { rebuildCache(it.ref.uri) }
+            ?.let {
+                linkChecks.edited(uri, it.text)
+                rebuildCache(it.ref.uri)
+            }
     }
 
     fun close(uri: String) {
         sessionStore.close(uri)
-        linkLock.write { linkChecks.remove(uri) }
+        linkChecks.closed(uri)
+        modules.forEach { it.closed(uri) }
         lock.write {
             parsedCache.remove(FileUris.key(uri))
             importRuns.remove(uri)
@@ -288,6 +298,13 @@ class ZenwaveLanguageServer(
     fun diagnostics(uri: String): List<Diagnostic> =
         withEntry(uri) { entry, _ -> entry.diagnostics } ?: emptyList()
 
+    /**
+     * What to publish for a document as soon as it opens or changes, before its links are checked again: its [diagnostics] and what the
+     * last check of its links found, on the lines that did not change since. A finding on a line that did is left out, so none is
+     * shown at a wrong place.
+     */
+    fun diagnosticsBeforeLinkCheck(uri: String): List<Diagnostic> = diagnostics(uri) + linkChecks.shown(uri)
+
     fun hover(uri: String, position: Position): HoverResult? =
         withEntry(uri) { entry, snapshot ->
             entry.module?.takeUnless { entry.processingFailure != null }?.hover(snapshot, position, entry.parsedArtifact)
@@ -321,13 +338,9 @@ class ZenwaveLanguageServer(
 
     /**
      * Starts a check of the links of [uri] and returns its number: a check that is no longer the latest of its document, because
-     * the document or a ZDL it links changed, publishes nothing. Call it when the check is scheduled, not when it runs.
+     * the document or a ZDL it links changed or it was closed, publishes nothing. Call it when the check is scheduled, not when it runs.
      */
-    fun beginLinkCheck(uri: String): Int =
-        linkLock.write { ((linkChecks[uri] ?: 0) + 1).also { linkChecks[uri] = it } }
-
-    private fun isLatestLinkCheck(uri: String, check: Int): Boolean =
-        linkLock.read { linkChecks[uri] == check }
+    fun beginLinkCheck(uri: String): Int = linkChecks.begin(uri)
 
     /**
      * The diagnostics of an open document with those for its links to other documents: a ZFL `@zdl` naming a missing ZDL
@@ -337,18 +350,37 @@ class ZenwaveLanguageServer(
      * Reading is why this is apart from [diagnostics], which answers at once.
      */
     suspend fun diagnosticsWithLinks(uri: String, check: Int = beginLinkCheck(uri)): List<Diagnostic>? {
-        // A `zenwave:` document publishes its diagnostics together with its import problems (AR-R9), which this would replace.
-        if (uri.startsWith(ZENWAVE_SCHEME)) return null
-        val snapshot = sessionStore.get(uri) ?: return null
-        if (!isLatestLinkCheck(uri, check)) return null
-        val entry = getOrBuildCacheEntry(snapshot)
-        val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return null
-        val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact))
-        if (!isLatestLinkCheck(uri, check)) return null
-        val links = module.linkDiagnostics(snapshot, entry.parsedArtifact, related)
-        if (!isLatestLinkCheck(uri, check) || sessionStore.get(uri)?.ref?.version != snapshot.ref.version) return null
-        return entry.diagnostics + links
+        var result: List<Diagnostic>? = null
+        publishDiagnosticsWithLinks(uri, check) { result = it }
+        return result
     }
+
+    /**
+     * [diagnosticsWithLinks], given to [publish] while nothing can supersede [check]: once an edit or a close of the document is
+     * handled, no earlier check publishes. [publish] is not called when there is nothing to publish. A [pause] first lets a burst of
+     * edits be checked once; it is cut short for a document that has gone without a result for long, whose user never stops typing.
+     */
+    suspend fun publishDiagnosticsWithLinks(uri: String, check: Int = beginLinkCheck(uri), pause: Duration = Duration.ZERO, publish: (List<Diagnostic>) -> Unit) {
+        delay(linkChecks.shortened(pause, uri))
+        // A `zenwave:` document publishes its diagnostics together with its import problems (AR-R9), which this would replace.
+        if (uri.startsWith(ZENWAVE_SCHEME)) return
+        val snapshot = sessionStore.get(uri) ?: return
+        if (!linkChecks.isLatest(uri, check)) return
+        val entry = getOrBuildCacheEntry(snapshot)
+        val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return
+        val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact))
+        if (!linkChecks.isLatest(uri, check)) return
+        val links = module.keptWhileOpen(uri) { module.linkDiagnostics(snapshot, entry.parsedArtifact, related) }
+        linkChecks.publish(uri, check, snapshot.text, links, now = { sessionStore.get(uri)?.text }) { publish(diagnostics(uri) + it) }
+    }
+
+    /** What [work] made the module keep for a document is dropped if it was closed meanwhile. */
+    private inline fun <T> LanguageModule.keptWhileOpen(uri: String, work: () -> T): T =
+        try {
+            work()
+        } finally {
+            if (sessionStore.get(uri) == null) closed(uri)
+        }
 
     /** The documents [dependencies] name, from the editor when open and otherwise read; what cannot be reached is absent. */
     private suspend fun relatedDocuments(uri: String, dependencies: List<String>): RelatedDocuments {
@@ -407,11 +439,12 @@ class ZenwaveLanguageServer(
         uri: String, flow: String? = null, start: String? = null,
         finding: io.zenwave360.lsp.core.visualization.FlowFindingRef? = null, stateId: String? = null,
         semantics: Map<String, String>? = null, checks: List<String>? = null,
-    ): String = io.zenwave360.lsp.core.zfl.ZflExplorationViews.trace(explored(uri, flow, semantics, checks), start, finding, stateId)
+    ): String =
+        io.zenwave360.lsp.core.zfl.ZflExplorationViews.trace(explored(uri, flow, semantics, checks), start, finding, stateId)
 
     private suspend fun explored(uri: String, flow: String?, semantics: Map<String, String>?, checks: List<String>?): io.zenwave360.lsp.core.zfl.ZflExplored {
         val inputs = zflForFlowRequest(uri)
-        return inputs.module.explore(inputs.snapshot, inputs.entry.parsedArtifact, inputs.related, flow, semantics, checks)
+        return inputs.module.keptWhileOpen(uri) { inputs.module.explore(inputs.snapshot, inputs.entry.parsedArtifact, inputs.related, flow, semantics, checks) }
     }
 
     /**
@@ -423,7 +456,7 @@ class ZenwaveLanguageServer(
      */
     suspend fun flowWalk(uri: String, flow: String? = null): String {
         val inputs = zflForFlowRequest(uri)
-        return io.zenwave360.lsp.core.zfl.ZflWalkViews.toJson(inputs.module.walk(inputs.snapshot, inputs.entry.parsedArtifact, inputs.related, flow))
+        return io.zenwave360.lsp.core.zfl.ZflWalkViews.toJson(inputs.module.keptWhileOpen(uri) { inputs.module.walk(inputs.snapshot, inputs.entry.parsedArtifact, inputs.related, flow) })
     }
 
     private class FlowRequestInputs(
@@ -442,7 +475,7 @@ class ZenwaveLanguageServer(
         }
         val module = entry.module as? io.zenwave360.lsp.core.zfl.ZflLanguageModule
             ?: throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri is not a ZFL document")
-        if (entry.diagnostics.any { it.severity == io.zenwave360.lsp.core.contracts.DiagnosticSeverity.ERROR }) {
+        if (entry.diagnostics.any { it.preventsReading() }) {
             throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "$uri has errors", entry.diagnostics)
         }
         return FlowRequestInputs(module, snapshot, entry, relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact)))
@@ -453,6 +486,17 @@ class ZenwaveLanguageServer(
             entry.module?.takeUnless { entry.processingFailure != null || !it.capabilities.supportsCompletion }
                 ?.completion(snapshot, position, entry.parsedArtifact)
         } ?: emptyList()
+
+    /** The inlay hints of an open document inside [range] (all when null), from the ZDLs it links, open or read. */
+    suspend fun inlayHints(uri: String, range: Range? = null): List<io.zenwave360.lsp.core.contracts.InlayHint> {
+        val snapshot = sessionStore.get(uri) ?: return emptyList()
+        val entry = getOrBuildCacheEntry(snapshot)
+        val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return emptyList()
+        val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact))
+        return module.keptWhileOpen(uri) { module.inlayHints(snapshot, entry.parsedArtifact, related) }.filter { hint ->
+            range == null || (hint.position.line in range.start.line..range.end.line)
+        }
+    }
 
     /** The code actions for the diagnostics of an open document that touch [range]. */
     fun codeActions(uri: String, range: Range): List<CodeAction> =

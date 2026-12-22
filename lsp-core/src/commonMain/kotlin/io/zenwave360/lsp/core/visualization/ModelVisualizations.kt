@@ -9,6 +9,7 @@ import io.zenwave360.language.eventflow.application.FlowPositionsResult
 import io.zenwave360.language.eventflow.application.FlowVariantViewResult
 import io.zenwave360.language.eventflow.view.FlowLanes
 import io.zenwave360.language.eventflow.view.FlowVariantNode
+import io.zenwave360.language.eventflow.view.flowVariantTree
 import io.zenwave360.language.eventflow.view.Point
 import io.zenwave360.language.eventflow.application.GenerateMermaidFromZfl
 import io.zenwave360.language.eventflow.application.GenerateServiceViewFromZfl
@@ -91,11 +92,12 @@ class ModelVisualizations(private val pluginCatalogues: PluginCatalogues = Plugi
                 is FlowVariantViewResult.Found -> result.view
                 is FlowVariantViewResult.UnknownVariant -> throw InvalidRequestParamsException("unknown variant: ${result.id}")
             }
+            val variants = generator.variants(text)
             EventFlowViews(
                 flowGraph = flowGraph,
                 serviceGraph = GenerateServiceViewFromZfl().execute(text),
-                variants = generator.variants(text),
-                variantTree = generator.variantTree(text),
+                variants = variants,
+                variantTree = flowVariantTree(variants),
                 savedPositions = savedPositions,
                 lanes = requestedLanes,
             )

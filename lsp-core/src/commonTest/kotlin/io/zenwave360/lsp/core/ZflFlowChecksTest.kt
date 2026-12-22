@@ -165,11 +165,14 @@ class ZflFlowChecksTest {
         val stuck = diagnostics.single { it.code == "zfl.explore.E1" }
 
         assertEquals(DiagnosticSeverity.WARNING, stuck.severity)
-        assertTrue(stuck.message.startsWith("stuck: at rest no end was reached"), stuck.message)
+        // what happens is the message, how it gets there and what was expected are the first related information (FX-R19)
+        assertTrue(stuck.message.startsWith("the flow stops with no end reached"), stuck.message)
         assertEquals(lineOf(text, "when PaymentDeclined do cancelOrder"), stuck.range.start.line)
+        assertTrue(stuck.relatedInformation[0].message.startsWith("how: "), stuck.relatedInformation[0].message)
+        assertTrue(stuck.relatedInformation[1].message.startsWith("expected: "), stuck.relatedInformation[1].message)
         assertEquals(
             listOf("placeOrder", "authorizePayment", "cancelOrder"),
-            stuck.relatedInformation.map { it.message.substringAfter(": ").substringBefore(" →") }.drop(1),
+            stuck.relatedInformation.drop(2).map { it.message.substringAfter(": ").substringBefore(" →") }.drop(1),
         )
         val step = stuck.relatedInformation.last()
         assertEquals(zfl, step.uri)
@@ -234,14 +237,15 @@ class ZflFlowChecksTest {
 
     @Test
     fun anIncompleteExplorationIsOneInformationOnTheFlowLine() = runTest {
-        val join = """
-            when PaymentAuthorized and OrderPlaced do confirmOrder {
+        val timerAt = """
+            timer at Notification.orderId do cancelOrder {
                 service Shop.OrderService
-                emits OrderConfirmed
+                emits OrderCancelled
             }
         """
-        val text = flow(authorize + join, "confirmed: OrderConfirmed { Order: CONFIRMED }")
-        val zdl = writeTestFile("flowchecks/incomplete/shop.zdl", shopZdl)
+        val text = flow(happy + timerAt, happyEnd + "\ncancelled2: OrderCancelled", zdl = "shop.zdl")
+            .replace("Payment.orderId\n", "Payment.orderId\n    Notification.orderId\n")
+        val zdl = writeTestFile("flowchecks/incomplete/shop.zdl", shopZdl + "\n@aggregate\nentity Notification { orderId String required unique }\n")
         val zfl = writeTestFile("flowchecks/incomplete/order.zfl", text)
         val server = server().opened(zfl, text).opened(zdl, shopZdl)
 
@@ -249,7 +253,7 @@ class ZflFlowChecksTest {
 
         assertEquals(DiagnosticSeverity.INFO, information.severity)
         assertEquals(lineOf(text, "flow OrderFlow"), information.range.start.line)
-        assertTrue("`and` join not explored" in information.message, information.message)
+        assertTrue("timer at Notification" in information.message, information.message)
     }
 
     @Test
@@ -586,9 +590,12 @@ class ZflFlowChecksTest {
         assertTrue(e6.message.endsWith("(E6, flow OrderFlow, subject state:Payment.VOIDED)"), e6.message)
         assertEquals(DiagnosticSeverity.WARNING, e6.severity)
         assertEquals(lineOf(text, "Shop {"), e6.range.start.line)
-        val related = e6.relatedInformation.single()
+        val related = e6.relatedInformation.first()
         assertEquals(zdl, related.uri)
         assertEquals(lineOf(zdlText, "enum PaymentStatus"), related.range.start.line)
+        // spec:dsl-kotlin/flow-explorer#fx-r19: the rest of the story, on the diagnostic's own range
+        assertEquals(listOf("how: no trace of any start reaches it", "expected: a trace that reaches this state"), e6.relatedInformation.drop(1).map { it.message })
+        assertTrue(e6.relatedInformation.drop(1).all { it.uri == zfl && it.range == e6.range })
     }
 
     @Test
@@ -675,7 +682,9 @@ class ZflFlowChecksTest {
             mapOf("file:///a.zdl" to DocumentSnapshot(DocumentRef("file:///a.zdl", "zdl", 2), "entity B {}")),
         )
         fun key(version: Int = 1, text: String = "flow F {}", with: io.zenwave360.lsp.core.contracts.RelatedDocuments = related, semantics: Map<String, String>? = null, checks: List<String>? = null) =
-            io.zenwave360.lsp.core.zfl.ZflExplorationCache.key("file:///f.zfl", version, text, with, "F", semantics, checks)
+            io.zenwave360.lsp.core.zfl.ZflExplorationCache.key(
+                io.zenwave360.lsp.core.zfl.ZflCheckInputs(DocumentSnapshot(DocumentRef("file:///f.zfl", "zfl", version), text), with), "F", semantics, checks,
+            )
         val sample = io.zenwave360.language.zfl.explore.ZflExploration("F", null, emptyList(), emptyMap(), emptyList())
         var explored = 0
 

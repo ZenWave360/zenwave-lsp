@@ -5,6 +5,7 @@ import io.zenwave360.language.zfl.formatter.ZflFormatter
 import io.zenwave360.language.zfl.formatter.ZflSystemsOrganizationMode
 import io.zenwave360.lsp.core.contracts.CompletionItem
 import io.zenwave360.lsp.core.contracts.Diagnostic
+import io.zenwave360.lsp.core.contracts.InlayHint
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.DocumentSymbolRef
 import io.zenwave360.lsp.core.contracts.HierarchyNode
@@ -20,7 +21,6 @@ import io.zenwave360.lsp.core.contracts.KnownDocuments
 import io.zenwave360.lsp.core.contracts.RelatedDocuments
 import io.zenwave360.lsp.core.model.SemanticModel
 import io.zenwave360.lsp.core.parser.ZflParser
-import io.zenwave360.language.zfl.explore.ZflFlowExplorer
 import io.zenwave360.lsp.core.visualization.DocumentFailureKind
 import io.zenwave360.lsp.core.visualization.DocumentRequestException
 import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
@@ -36,7 +36,7 @@ class ZflLanguageModule(
     private val hierarchyBuilder = ZflHierarchyBuilder()
     private val crossReferenceContributor = ZflCrossReferenceContributor()
     private val formatter = ZflFormatter()
-    private val explorations = ZflExplorationCache()
+    internal val explorations = ZflExplorationCache()
 
     override val languageId: String = "zfl"
 
@@ -120,11 +120,19 @@ class ZflLanguageModule(
         val data = semanticModel.asZflMap()
         val missing = ZflNavigation(snapshot.ref.uri, snapshot.text, data).missingZdlDiagnostics(related)
         if (data["problems"].asZflList().isNotEmpty()) return missing
-        val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) } ?: return missing
-        val uri = snapshot.ref.uri
-        return missing + ZflFlowChecks(uri, snapshot.text, data, zflModel, related) { flow, zdls ->
-            explorations.getOrPut(ZflExplorationCache.key(uri, snapshot.ref.version, snapshot.text, related, flow.name, null, null)) { ZflFlowExplorer().explore(flow, zdls) }
-        }.diagnostics()
+        val zflModel = (semanticModel as? ZflSemanticModel)?.analyzed ?: return missing
+        return missing + ZflFlowChecks(snapshot, data, zflModel, related, explorations).diagnostics()
+    }
+
+    override fun closed(uri: String) = explorations.closed(uri)
+
+    /** `may fail: …` after each `call … returns` (ZFL-X6), from the ZDLs in [related]. A document with syntax errors has none. */
+    override fun inlayHints(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments): List<InlayHint> {
+        val semanticModel = parsedArtifact as SemanticModel
+        val data = semanticModel.asZflMap()
+        if (data["problems"].asZflList().isNotEmpty()) return emptyList()
+        val zflModel = (semanticModel as? ZflSemanticModel)?.analyzed ?: return emptyList()
+        return ZflFlowChecks.callFailureHints(snapshot.ref.uri, data, zflModel, related, snapshot.text, explorations)
     }
 
     /** The exploration of a flow of an open document against the ZDLs in [related] (FX-R7). */
@@ -137,17 +145,17 @@ class ZflLanguageModule(
         checks: List<String>?,
     ): ZflExplored {
         val semanticModel = parsedArtifact as SemanticModel
-        val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) }
+        val zflModel = (semanticModel as? ZflSemanticModel)?.analyzed
             ?: throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "${snapshot.ref.uri} could not be analysed")
-        return ZflFlowChecks.explore(snapshot.ref.uri, semanticModel.asZflMap(), zflModel, related, flow, semantics, checks, snapshot.ref.version, snapshot.text, explorations)
+        return ZflFlowChecks.explore(snapshot, semanticModel.asZflMap(), zflModel, related, flow, semantics, checks, explorations)
     }
 
     /** The walk of a flow of an open document against the ZDLs in [related] (FV-R4, FV-R5). */
     internal fun walk(snapshot: DocumentSnapshot, parsedArtifact: Any?, related: RelatedDocuments, flow: String?): ZflWalked {
         val semanticModel = parsedArtifact as SemanticModel
-        val zflModel = (semanticModel as? ZflSemanticModel)?.model?.let { ZflFlowChecks.analyze(it) }
+        val zflModel = (semanticModel as? ZflSemanticModel)?.analyzed
             ?: throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "${snapshot.ref.uri} could not be analysed")
-        return ZflFlowChecks.walk(snapshot.ref.uri, semanticModel.asZflMap(), zflModel, related, flow, snapshot.ref.version, snapshot.text, explorations)
+        return ZflFlowChecks.walk(snapshot, semanticModel.asZflMap(), zflModel, related, flow, explorations)
     }
 
     override fun definitionDependencies(snapshot: DocumentSnapshot, position: Position, parsedArtifact: Any?): List<String> {
@@ -186,7 +194,7 @@ class ZflLanguageModule(
         mode: ZflSystemsOrganizationMode = ZflSystemsOrganizationMode.FULL,
     ): String? {
         val diagnostics = if (parsedArtifact != null) diagnostics(snapshot, parsedArtifact) else diagnostics(snapshot)
-        if (diagnostics.any { it.severity == DiagnosticSeverity.ERROR }) {
+        if (diagnostics.any { it.preventsReading() }) {
             return null
         }
         return DslZflParser().organizeSystems(snapshot.text, mode)
@@ -233,19 +241,37 @@ class ZflLanguageModule(
 
     /**
      * What the semantic analysis finds beyond the syntax, such as `@rules(...)` naming a rule the flow does not declare
-     * (ZFL-R12). Only warnings and notes are shown: the analysis never turns a document that parses into an error here.
+     * (ZFL-R12). Of its errors only a call to an action the flow does not declare is shown (ZFL-X8): the others would turn flows
+     * that parse, and that are served today, into errors.
      */
     private fun semanticWarnings(snapshot: DocumentSnapshot, semanticModel: SemanticModel): List<Diagnostic> {
         val zflModel = (semanticModel as? ZflSemanticModel)?.model ?: return emptyList()
-        val diagnostics = try {
-            ZflSemanticAnalyzer().analyze(zflModel).diagnostics
+        val analyzed = try {
+            ZflSemanticAnalyzer().analyze(zflModel)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             return emptyList()
         }
         val lines = snapshot.text.lines()
-        return diagnostics.filter { it.severity != DslSeverity.ERROR }.mapNotNull { diagnostic ->
+        val unknownCalls = analyzed.diagnostics.filter { it.severity == DslSeverity.ERROR }.distinct().flatMap { diagnostic ->
+            val (caller, action) = UNKNOWN_CALL.find(diagnostic.message)?.destructured ?: return@flatMap emptyList()
+            // The analyzer places it at the command, or at the flow; the call says where the name is.
+            analyzed.flows.flatMap { flow -> flow.commands.filter { it.name == caller && flow.commands.none { command -> command.name == action } } }
+                .flatMap { it.calls() }.filter { it.target == null && it.action == action }.mapNotNull { it.line }.distinct().map { line ->
+                    val lineText = lines.getOrNull(line - 1).orEmpty()
+                    val start = Regex("""\bcall\s+(${Regex.escape(action)})\b""").find(lineText)?.let { it.range.last + 1 - action.length } ?: 0
+                    Diagnostic(
+                        uri = snapshot.ref.uri,
+                        range = Range(Position(line - 1, start), Position(line - 1, tokenEnd(lineText, start))),
+                        severity = DiagnosticSeverity.ERROR,
+                        message = diagnostic.message,
+                        code = SEMANTIC_CODE,
+                        data = mapOf("language" to languageId),
+                    )
+                }
+        }.distinct()
+        return unknownCalls + analyzed.diagnostics.filter { it.severity != DslSeverity.ERROR }.mapNotNull { diagnostic ->
             val ref = diagnostic.sourceRef ?: return@mapNotNull null
             val line = ref.line - 1
             val lineText = lines.getOrNull(line).orEmpty()
@@ -257,12 +283,18 @@ class ZflLanguageModule(
                 range = Range(Position(line, start), Position(line, end)),
                 severity = if (diagnostic.severity == DslSeverity.WARNING) DiagnosticSeverity.WARNING else DiagnosticSeverity.INFO,
                 message = diagnostic.message,
-                code = "zfl.semantic",
+                code = SEMANTIC_CODE,
                 data = mapOf("language" to languageId),
             )
         }
     }
 }
+
+private const val SEMANTIC_CODE = "zfl.semantic"
+private val UNKNOWN_CALL = Regex("""^Action '([^']*)' calls unknown action '([^']*)'""")
+
+/** Whether a document with this diagnostic cannot be read: an error of its syntax, not one of what a readable flow says. */
+internal fun Diagnostic.preventsReading(): Boolean = severity == DiagnosticSeverity.ERROR && code != SEMANTIC_CODE
 
 /** The end of the name (qualified ones included) or quoted string that starts at [start] of [line]; one character when none does. */
 internal fun tokenEnd(line: String, start: Int): Int {

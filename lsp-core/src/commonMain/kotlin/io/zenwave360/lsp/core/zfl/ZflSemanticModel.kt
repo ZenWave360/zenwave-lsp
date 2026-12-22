@@ -15,6 +15,9 @@ class ZflSemanticModel(
     internal val model: ZflModel
 ) : SemanticModel {
 
+    /** The flows as the checks and the requests about them read them, or null when they cannot be analysed. */
+    internal val analyzed: io.zenwave360.language.zfl.semantic.ZflSemanticModel? by lazy { ZflFlowChecks.analyze(model) }
+
     override val data: Map<String, Any?>
         get() = model
 
