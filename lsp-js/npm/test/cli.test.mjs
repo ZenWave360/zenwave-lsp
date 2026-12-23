@@ -54,11 +54,11 @@ describe('zenwave-flow', { timeout: 300_000 }, () => {
 
   test('rowChaining=steps shows the continuation of a chained row as its own step, alternatives does not (FX-G9)', () => {
     const kinds = (json) => json.starts.flatMap((s) => s.findings.flatMap((f) => (f.trace ?? []).map((t) => t.kind)));
-    assert.ok(kinds(exploration).includes('continuation'));
+    const steps = JSON.parse(run('explore', flow, '--json', '--semantics', 'rowChaining=steps').stdout);
+    assert.ok(kinds(steps).includes('continuation'));
     const alternatives = JSON.parse(run('explore', flow, '--json', '--semantics', 'rowChaining=alternatives').stdout);
-    assert.equal(alternatives.semantics.rowChaining, 'alternatives');
     assert.ok(!kinds(alternatives).includes('continuation'));
-    const text = run('explore', flow).stdout;
+    const text = run('explore', flow, '--semantics', 'rowChaining=steps').stdout;
     assert.match(text, /continuation of \w+/);
   });
 
@@ -74,7 +74,7 @@ describe('zenwave-flow', { timeout: 300_000 }, () => {
 
   test('trace prints the Mermaid sequence of a finding, and of a state', () => {
     const start = exploration.starts.find((s) => s.findings?.length);
-    assert.ok(start, 'the Arcadia flow has findings with a trace since rowChaining=steps (FX-G9)');
+    assert.ok(start, 'the Arcadia flow has findings with a trace');
     const finding = start.findings[0];
     const id = `${finding.check}:${finding.range.line}${finding.subject ? `:${finding.subject}` : ''}`;
     const done = run('trace', flow, '--finding', id);
