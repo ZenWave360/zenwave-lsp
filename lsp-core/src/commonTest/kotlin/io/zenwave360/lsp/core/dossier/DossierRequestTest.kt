@@ -45,17 +45,31 @@ class DossierRequestTest {
         val reads = mutableListOf<String>()
         val unreadable = mutableSetOf<String>()
 
+        /** Folders of the workspace folder with nothing in them. */
+        var empty = 0
+
+        /** `A` and `a` are the same file, as on Windows. */
+        var ignoresCase = false
+
+        override suspend fun realPath(path: String): String? {
+            val files = texts.keys.map(LoaderDocumentReader::loaderLocation)
+            return files.firstOrNull { it.equals(path, ignoresCase) } ?: files.firstOrNull { it.startsWith("$path/", ignoresCase) }?.take(path.length)
+        }
+
         override suspend fun entries(path: String): List<DirectoryEntry>? {
             val prefix = path.trimEnd('/') + "/"
+            if (path.trimEnd('/') in unreadable) return null
+            if ("/empty" in path) return emptyList()
             val below = texts.keys.map(LoaderDocumentReader::loaderLocation).filter { it.startsWith(prefix, ignoreCase = true) }.map { it.drop(prefix.length) }
             if (below.isEmpty()) return null
-            return below.map { it.substringBefore('/') }.distinct().map { name -> DirectoryEntry(name, below.any { it.startsWith("$name/") }) }
+            return below.map { it.substringBefore('/') }.distinct().map { name -> DirectoryEntry(name, below.any { it.startsWith("$name/") }) } +
+                if (path.trimEnd('/').endsWith("/architecture")) List(empty) { DirectoryEntry("empty$it", true) } else emptyList()
         }
 
         override suspend fun read(uri: String): String {
             reads += uri
             if (uri in unreadable) throw IllegalStateException("access denied")
-            return texts.entries.firstOrNull { FileUris.key(it.key) == FileUris.key(uri) }?.value ?: throw IllegalStateException("$uri does not exist")
+            return texts.entries.firstOrNull { FileUris.key(it.key).equals(FileUris.key(uri), ignoresCase) }?.value ?: throw IllegalStateException("$uri does not exist")
         }
     }
 
@@ -209,7 +223,77 @@ class DossierRequestTest {
         assertEquals(listOf("business-flows/buy.zfl"), server(disk, "file:///ws/other", WS).ask().paths("ZFL"))
         assertEquals(listOf("business-flows/buy.zfl"), server(disk, "file:///ws", WS).ask().paths("ZFL"), "the innermost one")
         assertEquals(listOf("../other/flows/other.zfl", "business-flows/buy.zfl"), server(disk, "file:///ws").ask().paths("ZFL"))
-        assertEquals(listOf("business-flows/buy.zfl"), server(disk, "file:///elsewhere").ask().paths("ZFL"), "its own folder when no workspace folder has it")
+            }
+
+    @Test
+    fun outsideTheWorkspaceOnlyTheFolderOfTheDossierFileIsLookedAt() = runTest {
+        val disk = shop()
+        disk.texts += mapOf(
+            "$WS/business-flows/more/far.zfl" to zfl("\"far.zdl\"", "FarFlow"),
+            "$WS/business-flows/docs/adr/0001.md" to "# One",
+            "$WS/use-cases/drafts/use-cases/idea.md" to useCase("x.zdl"),
+        )
+        val server = server(disk, "file:///elsewhere")
+        server.open("$WS/business-flows/more/open.zfl", zfl("\"far.zdl\"", "OpenFlow"))
+        server.open("$WS/business-flows/new.zfl", zfl("\"../../orders/orders.zdl\"", "NewFlow"))
+        val near = server.ask(uri = "$WS/business-flows/a.dossier.json")
+        assertEquals(listOf("../use-cases/buy.md", "buy.zfl", "new.zfl", "../../orders/orders.zdl"), near.paths())
+        assertEquals(emptyList(), near.problems)
+        assertEquals(emptyList(), server.ask().paths())
+        assertEquals(listOf("business-flows/buy.zfl", order), server.ask(""","selection":{"files":["business-flows/buy.zfl"]}""").paths())
+    }
+
+    @Test
+    fun aSearchHasALimitOfFoldersAndOfFilesAndSaysIt() = runTest {
+        val folders = shop()
+        folders.empty = DossierFinder.MAX_FOLDERS
+        folders.texts["$WS/a/flows/deep.zfl"] = zfl("\"deep.zdl\"")
+        val first = server(folders).ask()
+        assertEquals(listOf("only the first 2000 folders of the workspace folder were looked at"), first.problems.map { it.substringAfter(": ").substringBefore(':') })
+        assertEquals(listOf("business-flows/buy.zfl"), first.paths("ZFL"), "the nearest first")
+        assertEquals(listOf("business-flows/buy.zfl", "a/flows/deep.zfl"), server(folders).ask(""","selection":{"files":["a/flows/deep.zfl"]}""").paths("ZFL"))
+
+        val files = shop()
+        repeat(DossierFinder.MAX_FILES + 5) { files.texts["$WS/docs/adr/$it.md"] = "# $it" }
+        val answer = server(files).ask(""","document":false""")
+        assertEquals(DossierFinder.MAX_FILES, answer.paths().size)
+        assertEquals(listOf("only the first 500 files were read"), answer.problems.map { it.substringAfter(": ").substringBefore(':') })
+        assertEquals(DossierFinder.MAX_FILES - 3, files.reads.count { "/adr/" in it })
+    }
+
+    @Test
+    fun aFileHasOneIdWhateverTheCaseOfItsLinksWhereTheFileSystemIgnoresIt() = runTest {
+        fun disk() = shop().also {
+            it.texts["$WS/business-flows/more (1).zfl"] = zfl("\"../../Orders/ORDERS.zdl\"", "MoreFlow")
+            it.texts["$WS/use-cases/buy.md"] = useCase("../Business-Flows/BUY.zfl#BuyFlow", "../business-flows/More%20%281%29.zfl#MoreFlow", "../../ORDERS/orders.zdl#Order")
+        }
+        val windows = disk().apply { ignoresCase = true }
+        val server = server(windows)
+        for (step in listOf("closed", "open with another case")) {
+            val answer = server.ask(""","selection":{"files":["../orders/Orders.zdl","Business-flows/buy.zfl"]}""")
+            assertEquals(listOf("use-cases/buy.md", "business-flows/buy.zfl", "business-flows/more (1).zfl", order), answer.paths(), step)
+            assertEquals(emptyList(), answer.problems, step)
+            assertEquals(listOf("use-cases/buy.md"), answer.node("business-flows/more (1).zfl#MoreFlow")!!.usedBy)
+            assertEquals("file:///ws/orders/orders.zdl", answer.getValue("sources").jsonArray[3].jsonObject.text("uri"))
+            assertEquals(step != "closed", answer.node("$order#events.OrderLost") != null)
+            server.open("file:///ws/Orders/ORDERS.zdl", zdl("Order") + "\nevent OrderLost { code String }")
+        }
+
+        val linux = server(disk()).ask()
+        assertEquals(listOf("use-cases/buy.md", "business-flows/buy.zfl", "business-flows/more (1).zfl", order), linux.paths())
+        assertEquals(1, linux.problems.count { it.startsWith("business-flows/more (1).zfl: ") && "ORDERS.zdl" in it }, linux.problems.toString())
+        assertEquals(3, linux.problems.count { it.startsWith("use-cases/buy.md: ") }, linux.problems.toString())
+    }
+
+    @Test
+    fun aDossierUriWithAnotherCaseIsInItsWorkspaceFolder() = runTest {
+        val disk = shop().apply { ignoresCase = true }
+        val answer = server(disk, "file:///WS/architecture").ask(uri = "file:///ws/Architecture/a.dossier.json")
+        assertEquals(listOf("use-cases/buy.md", "business-flows/buy.zfl", order), answer.paths())
+        assertEquals("$WS/use-cases/buy.md", answer.getValue("sources").jsonArray[0].jsonObject.text("uri"))
+        assertEquals(emptyList(), answer.problems)
+        disk.ignoresCase = false
+        assertEquals(emptyList(), server(disk).ask(""","selection":{}""", "file:///ws/Architecture/a.dossier.json").paths())
     }
 
     @Test
@@ -451,6 +535,7 @@ class DossierRequestTest {
             ""","document":"no"""" to "document must be a boolean",
             ""","title":7""" to "title must be a string",
             ""","versions":[{}]""" to "versions cannot be read",
+            ""","selection":${"{\"items\":[".repeat(3000)}${"]}".repeat(3000)}""" to "the params have more than 200 levels",
             ""","candidates":[7]""" to "candidates must be an array of strings",
         )
         for ((params, reason) in cases) assertContains(assertFailsWith<InvalidRequestParamsException>(params) { server.ask(params) }.message!!, reason)
@@ -459,11 +544,38 @@ class DossierRequestTest {
     }
 
     @Test
+    fun aDossierFileIsAbsentOnlyWhenItsFolderSaysSo() = runTest {
+        val disk = shop()
+        val server = server(disk)
+        suspend fun failure(uri: String) = assertFailsWith<DocumentRequestException> { server.ask(uri = uri) }.message!!
+        assertEquals(listOf("../use-cases/buy.md"), server.ask(uri = "$WS/nowhere/a.dossier.json").paths("USE_CASE"))
+        disk.unreadable += "/ws/architecture/business-flows"
+        assertEquals("$WS/business-flows/a.dossier.json cannot be read: it is not certain that it does not exist", failure("$WS/business-flows/a.dossier.json"))
+        disk.unreadable.clear()
+        // A loader that looks for another file, or a link that leads nowhere.
+        disk.texts["$WS/A.dossier.json"] = "{}"
+        assertContains(failure("$WS/a.dossier.json"), "it is not certain")
+        assertEquals(listOf("use-cases/buy.md"), server.ask().paths("USE_CASE"))
+    }
+
+    @Test
+    fun aByteOrderMarkIsNotPartOfAFile() = runTest {
+        val disk = shop()
+        disk.texts.keys.toList().forEach { disk.texts[it] = "\uFEFF" + disk.texts[it] }
+        disk.texts[DOSSIER] = "\uFEFF" + """{"preset":"architects"}"""
+        val answer = server(disk).ask()
+        assertEquals("architects", answer.getValue("selection").jsonObject.text("preset"))
+        assertEquals(emptyList(), answer.problems)
+        disk.texts[DOSSIER] = "\uFEFF"
+        assertEquals("stakeholders", server(disk).ask().getValue("selection").jsonObject.text("preset"))
+    }
+
+    @Test
     fun aDossierFileThatCannotBeReadIsAnErrorWithTheReason() = runTest {
         val disk = shop()
         val server = server(disk)
         suspend fun failure(uri: String = DOSSIER) = assertFailsWith<DocumentRequestException> { server.ask(uri = uri) }
-        for ((text, reason) in listOf("{ not json" to "JSON", "[]" to "a dossier file is a JSON object", """{"version":2}""" to "version 2")) {
+        for ((text, reason) in listOf("{ not json" to "JSON", "[]" to "a dossier file is a JSON object", """{"version":2}""" to "version 2", "[".repeat(5000) to "more than 200 levels")) {
             disk.texts[DOSSIER] = text
             assertEquals(DocumentFailureKind.DOCUMENT_UNREADABLE, failure().kind)
             assertContains(failure().message!!, reason)

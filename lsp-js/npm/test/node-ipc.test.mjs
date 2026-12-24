@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { createServer } from 'node:http';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1505,6 +1505,41 @@ describe('zenwave/dossier (DOS-R23, DOS-R24) over Node IPC', { timeout: 120_000 
     assert.equal(invalid.code, INVALID_PARAMS);
     assert.match(invalid.message, /version 2/);
     assert.equal((await requestFailure(server, 'zenwave/dossier', {})).message, 'textDocument.uri is required');
+    const deep = await requestFailure(server, 'zenwave/dossier', { textDocument: { uri: uri(file) }, selection: JSON.parse('{"items":['.repeat(1500) + ']}'.repeat(1500)) });
+    assert.equal(deep.code, INVALID_PARAMS);
+    assert.match(deep.message, /more than 200 levels/);
+  });
+
+  // The same test is in ZenwaveLspWireTest.
+  test('a folder with # in its name, a link to a folder above and a link with another case', async () => {
+    const write = (path, text) => {
+      mkdirSync(join(root, path, '..'), { recursive: true });
+      writeFileSync(join(root, path), text);
+    };
+    const windows = process.platform === 'win32';
+    const ws = 'arcadia-editions-architecture/c#';
+    const zfl = (zdl) => `systems {\n  @zdl("${zdl}") Shop { service OrderService for (Order) { commands: createOrder } }\n}\nflow BuyFlow {\n  @actor(C) start Buy { code String }\n  when Buy do createOrder { service Shop.OrderService emits OrderCreated }\n  end { completed: OrderCreated }\n}\n`;
+    write(`${ws}/flows/buy#1.zfl`, zfl('../models/orders.zdl'));
+    write(`${ws}/flows/other.zfl`, zfl(windows ? '../Models/ORDERS.zdl' : '../models/orders.zdl').replace('BuyFlow', 'OtherFlow'));
+    write(`${ws}/models/orders.zdl`, '@aggregate entity Order { code String }\nservice OrderService for (Order) { createOrder(Order) Order withEvents OrderCreated }\nevent OrderCreated { code String }\n');
+    write(`${ws}/secret.txt`, 'secret');
+    write(`${ws}/a.dossier.json`, '\uFEFF{"preset":"architects"}');
+    symlinkSync(join(root, ws), join(root, ws, 'loop'), 'junction');
+    const there = (name, params) => server.connection.sendRequest('zenwave/dossier', { textDocument: { uri: uri(`${ws}/${name}`) }, document: false, ...params });
+    const paths = (answer) => answer.sources.map((source) => source.path).filter((path) => !path.startsWith('..'));
+
+    const saved = await there('a.dossier.json');
+    assert.equal(saved.selection.preset, 'architects');
+    assert.deepEqual(paths(saved), ['flows/buy#1.zfl', 'flows/other.zfl', 'models/orders.zdl']);
+    assert.deepEqual(saved.outline.problems, []);
+    assert.equal((await there('new.dossier.json')).selection.preset, 'stakeholders');
+    const secret = await there('a.dossier.json', { selection: { files: ['secret.txt#a.md'] } });
+    assert.deepEqual(secret.outline.problems.map((problem) => problem.message), ['the file does not exist']);
+    if (windows) {
+      const other = await server.connection.sendRequest('zenwave/dossier', { textDocument: { uri: uri(`${ws}/new.dossier.json`).replace('arcadia-editions-architecture', 'Arcadia-Editions-Architecture') } });
+      assert.deepEqual(paths(other), paths(saved));
+    }
+    rmSync(join(root, ws), { recursive: true, force: true });
   });
 });
 

@@ -5,6 +5,7 @@ import io.zenwave360.lsp.core.catalogue.PluginCatalogues
 import io.zenwave360.lsp.core.dossier.DossierFinder
 import io.zenwave360.lsp.core.dossier.DossierHost
 import io.zenwave360.lsp.core.dossier.DossierRequest
+import io.zenwave360.lsp.core.dossier.FileSpellings
 import io.zenwave360.lsp.core.contracts.CodeAction
 import io.zenwave360.lsp.core.contracts.CompletionItem
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
@@ -484,7 +485,10 @@ class ZenwaveLanguageServer(
             throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri is not a .dossier.json file")
         }
         val selection = request.selection ?: savedDossier(uri)
-        val files = DossierFinder(uri, DossierFinder.folderOf(uri, workspaceFolders), dossierHost).find(selection.files, request.candidates)
+        val spellings = FileSpellings(workspaceDirectories)
+        val dossier = spellings.inFolder(uri)
+        val folder = DossierFinder.folderOf(dossier, workspaceFolders.map { spellings.of(it) })
+        val files = DossierFinder(dossier, folder, dossierHost, spellings).find(selection.files, request.candidates)
         return request.answer(files, selection)
     }
 
@@ -492,17 +496,29 @@ class ZenwaveLanguageServer(
     private suspend fun savedDossier(uri: String): DossierSelection {
         fun unreadable(reason: String): Nothing = throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "$uri cannot be read: $reason")
         val text = when (val read = dossierHost.read(uri)) {
-            is ClosedRead.Text -> read.text
-            ClosedRead.Missing -> ""
-            // Not the default: a client would write it over what the file has.
+            is ClosedRead.Text -> read.text.removePrefix(DossierFinder.BOM)
+            // Not the default when the file may be there: a client would write it over what the file has.
+            ClosedRead.Missing -> if (isAbsent(uri)) "" else unreadable("it is not certain that it does not exist")
             ClosedRead.Failed -> unreadable("it is not open and the server cannot open it")
         }
         if (text.isBlank()) return DossierSelection()
         return try {
-            DossierSelection.fromJson(text)
+            DossierRequest.selection(text)
         } catch (e: IllegalArgumentException) {
             unreadable(DossierRequest.firstLine(e))
         }
+    }
+
+    /** The nearest folder above it that can be listed does not have it, or not the folder it would be in. */
+    private suspend fun isAbsent(uri: String): Boolean {
+        var path = LoaderDocumentReader.loaderLocation(uri)
+        while ('/' in path) {
+            val name = path.substringAfterLast('/')
+            val entries = workspaceDirectories.entries(path.removeSuffix(name))
+            if (entries != null) return entries.none { it.name.equals(name, ignoreCase = true) }
+            path = path.substringBeforeLast('/')
+        }
+        return false
     }
 
     private val dossierHost = object : DossierHost {

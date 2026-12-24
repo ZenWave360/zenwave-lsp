@@ -35,19 +35,31 @@ internal suspend fun resolveNodeFs(): dynamic {
     return fs
 }
 
-actual fun platformWorkspaceDirectories(): WorkspaceDirectories = WorkspaceDirectories { path ->
-    val fs = nodeFs()
-    if (fs == null || fs == undefined) {
-        null
-    } else {
-        try {
-            val options: dynamic = js("({ withFileTypes: true })")
-            val dirents = fs.readdirSync(path, options).unsafeCast<Array<dynamic>>()
-            dirents.map { DirectoryEntry(it.name as String, it.isDirectory() as Boolean) }
+actual fun platformWorkspaceDirectories(): WorkspaceDirectories = object : WorkspaceDirectories {
+    override suspend fun entries(path: String): List<DirectoryEntry>? = withFs { fs ->
+        val options: dynamic = js("({ withFileTypes: true })")
+        val dirents = fs.readdirSync(path, options).unsafeCast<Array<dynamic>>()
+        dirents.map { DirectoryEntry(it.name as String, it.isDirectory() as Boolean) }
+    }
+
+    // The native one: the other keeps the case of the letters as they are asked for.
+    override suspend fun realPath(path: String): String? = withFs { fs -> fs.realpathSync.native(path) as String }
+
+    private suspend fun <T> withFs(read: (dynamic) -> T): T? {
+        val fs = nodeFs()
+        if (fs == null || fs == undefined) return null
+        return try {
+            read(fs)
         } catch (e: Throwable) {
             null
         }
     }
+}
+
+internal actual suspend fun readLocalFile(path: String): String {
+    val fs = nodeFs()
+    if (fs == null || fs == undefined) error("there are no files here")
+    return fs.readFileSync(path, "utf8") as String
 }
 
 actual suspend fun yieldToEventLoop() {

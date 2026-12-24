@@ -39,6 +39,7 @@ internal class DossierRequest(params: String) {
     private val action: DossierAction?
 
     init {
+        if (isTooDeep(params)) invalid("the params have more than $MAX_DEPTH levels")
         val all = Json.parseToJsonElement(params) as? JsonObject ?: invalid("the params must be an object")
         uri = (all["textDocument"] as? JsonObject)?.string("textDocument", "uri") ?: invalid("textDocument.uri is required")
         selection = all["selection"].orNull()?.let {
@@ -100,6 +101,31 @@ internal class DossierRequest(params: String) {
 
     companion object {
         private val docs = DslDocs()
+
+        /** No dossier is near it, and what reads JSON calls itself for each level. */
+        private const val MAX_DEPTH = 200
+
+        /** The selection of a dossier file. An [IllegalArgumentException] says why [text] is not one. */
+        fun selection(text: String): DossierSelection {
+            require(!isTooDeep(text)) { "it has more than $MAX_DEPTH levels" }
+            return DossierSelection.fromJson(text)
+        }
+
+        private fun isTooDeep(json: String): Boolean {
+            var depth = 0
+            var quoted = false
+            var i = 0
+            while (i < json.length) {
+                when (json[i]) {
+                    '\\' -> i++
+                    '"' -> quoted = !quoted
+                    '{', '[' -> if (!quoted && ++depth > MAX_DEPTH) return true
+                    '}', ']' -> if (!quoted) depth--
+                }
+                i++
+            }
+            return false
+        }
 
         /** Every field of `dsl-docs`, except the null ones, as in the other requests. */
         private val JSON = Json { encodeDefaults = true; explicitNulls = false }

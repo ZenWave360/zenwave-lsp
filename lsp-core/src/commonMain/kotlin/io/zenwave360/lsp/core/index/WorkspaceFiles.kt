@@ -3,17 +3,23 @@ package io.zenwave360.lsp.core.index
 import io.zenwave360.lsp.core.platform.FileUris
 import io.zenwave360.lsp.core.platform.LoaderDocumentReader
 
-/** One entry of a directory. Symbolic links are reported as neither directories nor followed. */
+/** One entry of a directory. A link to a directory, a Windows junction too, is not reported as a directory, so it is not followed. */
 class DirectoryEntry(val name: String, val isDirectory: Boolean)
 
 /** The platform's way to list a local directory; the one thing the file-set scan needs from the file system. */
 fun interface WorkspaceDirectories {
     /** The entries of the directory at [path], or null when it cannot be read or this platform has no file system. */
     suspend fun entries(path: String): List<DirectoryEntry>?
+
+    /** The path that the file system gives to the file or directory at [path], without links and as it is written there; null when it is not there. */
+    suspend fun realPath(path: String): String? = null
 }
 
 /** The local directories of this platform: the JVM file system, Node's `fs`, nothing in a browser. */
 expect fun platformWorkspaceDirectories(): WorkspaceDirectories
+
+/** The text of the local file at [path], which is used as it is: a `#` in it is part of a name. */
+internal expect suspend fun readLocalFile(path: String): String
 
 /** Gives the event loop (JS) or the other threads (JVM) a turn. Resumes at once when nothing is waiting. */
 expect suspend fun yieldToEventLoop()
@@ -49,18 +55,29 @@ object WorkspaceFileRules {
     fun encodeSegment(name: String): String = FileUris.encodeSegment(name)
 }
 
-/** Lists the supported files under a workspace folder, giving way through [tick] between directories. */
+/** Lists the supported files under a workspace folder, giving way through [tick] between directories. It lists up to [maxDirectories]. */
 internal class WorkspaceScanner(
     private val directories: WorkspaceDirectories,
     private val extensions: Set<String>,
     private val skips: (String) -> Boolean = WorkspaceFileRules::skipsDirectory,
+    private val maxDirectories: Int = Int.MAX_VALUE,
 ) {
+    /** The last scan left directories without listing. */
+    var stopped = false
+        private set
+
     suspend fun scan(folderUri: String, tick: suspend () -> Unit): List<String> {
         val root = LoaderDocumentReader.loaderLocation(folderUri).trimEnd('/', '\\')
         val found = mutableListOf<String>()
         val pending = ArrayDeque<Pair<String, String>>()
         pending.add(root to folderUri.trimEnd('/'))
+        var listed = 0
+        stopped = false
         while (pending.isNotEmpty()) {
+            if (listed++ == maxDirectories) {
+                stopped = true
+                break
+            }
             val (path, uri) = pending.removeFirst()
             tick()
             val entries = directories.entries(path)?.sortedBy { it.name } ?: continue

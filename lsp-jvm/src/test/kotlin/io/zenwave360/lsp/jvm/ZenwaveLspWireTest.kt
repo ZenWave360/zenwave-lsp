@@ -1013,6 +1013,35 @@ class ZenwaveLspWireTest {
         assertEquals(-32602, invalid["code"].asInt)
         assertTrue("version 2" in invalid["message"].asString, invalid.toString())
         assertEquals("textDocument.uri is required", errorOf("zenwave/dossier", "{}")["message"].asString)
+        assertEquals(-32602, errorOf("zenwave/dossier", """{$dossier,"selection":${"{\"items\":[".repeat(200)}${"]}".repeat(200)}}""")["code"].asInt)
+
+        // A folder with `#` in its name, a link to a folder above and a link with another case.
+        val windows = java.io.File.separatorChar == '\\'
+        val odd = architecture.resolve("c#")
+        fun write(path: String, text: String) = odd.resolve(path).let { java.nio.file.Files.createDirectories(it.parent); java.nio.file.Files.writeString(it, text) }
+        fun zfl(name: String, zdl: String) = """
+            systems { @zdl("$zdl") Shop { service OrderService for (Order) { commands: createOrder } } }
+            flow $name {
+                @actor(C) start Buy { code String }
+                when Buy do createOrder { service Shop.OrderService emits OrderCreated }
+                end { completed: OrderCreated }
+            }
+        """.trimIndent()
+        write("flows/buy#1.zfl", zfl("BuyFlow", "../models/orders.zdl"))
+        write("flows/other.zfl", zfl("OtherFlow", if (windows) "../Models/ORDERS.zdl" else "../models/orders.zdl"))
+        write("models/orders.zdl", "@aggregate entity Order { code String }\nservice OrderService for (Order) { createOrder(Order) Order withEvents OrderCreated }\nevent OrderCreated { code String }\n")
+        write("a.dossier.json", "\uFEFF{\"preset\":\"architects\"}")
+        val loop = odd.resolve("loop")
+        if (windows) assertEquals(0, ProcessBuilder("cmd", "/c", "mklink", "/J", loop.toString(), odd.toString()).redirectErrorStream(true).start().also { it.inputStream.readBytes() }.waitFor())
+        else java.nio.file.Files.createSymbolicLink(loop, odd)
+        try {
+            val saved = request("zenwave/dossier", """{"textDocument":{"uri":"${uri(odd.resolve("a.dossier.json"))}"},"document":false}""").asJsonObject
+            assertEquals("architects", saved["selection"].asJsonObject["preset"].asString)
+            assertEquals(listOf("flows/buy#1.zfl", "flows/other.zfl", "models/orders.zdl"), saved["sources"].asJsonArray.map { it.asJsonObject["path"].asString }.filterNot { it.startsWith("..") })
+            assertEquals(0, saved["outline"].asJsonObject["problems"].asJsonArray.size(), saved["outline"].asJsonObject["problems"].toString())
+        } finally {
+            java.nio.file.Files.delete(loop)
+        }
         root.toFile().deleteRecursively()
     }
 

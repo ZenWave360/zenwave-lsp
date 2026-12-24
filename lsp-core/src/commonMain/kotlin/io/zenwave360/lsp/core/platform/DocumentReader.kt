@@ -2,6 +2,7 @@ package io.zenwave360.lsp.core.platform
 
 import io.zenwave360.jsonrefparser.io.DocumentLoader
 import io.zenwave360.jsonrefparser.io.defaultLoaders
+import io.zenwave360.lsp.core.index.readLocalFile
 import io.zenwave360.lsp.core.resource.ZenwaveResourceService
 
 /**
@@ -36,6 +37,8 @@ class LoaderDocumentReader(
         if (refusesHttp(location) || refusesHttp(location.trimStart { it == '/' || it == '\\' })) throw httpRefused(uri)
         val loader = loaders.firstOrNull { it.canLoad(location) }
             ?: throw DocumentUnreachableException(shown(uri), "no reader handles this scheme")
+        // The Node loader ends a path at `#`, but here it is decoded: it is part of the name of a file or a folder.
+        if ('#' in location) return readLocalFile(location)
         // Client-requested document reads are trusted: the user may have opened a file on a network share.
         return loader.load(location)
     }
