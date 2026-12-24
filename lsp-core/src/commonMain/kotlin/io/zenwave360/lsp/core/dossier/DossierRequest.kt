@@ -100,12 +100,9 @@ internal class DossierRequest(params: String) {
         }
     }
 
-    /**
-     * The answer for [found], the files of the dossier, and [saved], the selection to use when the request has none. [compared] is
-     * [since] with the paths of [found].
-     */
-    suspend fun answer(found: DossierFiles, saved: DossierSelection, compared: DossierSince?): String {
-        val input = DossierInput(found.files.map { it.source }, saved, title, date, versions, found.base, compared)
+    /** The answer for [found], the files of the dossier, and [saved], the selection to use when the request has none. */
+    suspend fun answer(found: DossierFiles, saved: DossierSelection): String {
+        val input = DossierInput(found.files.map { it.source }, saved, title, date, versions, found.base, found.since)
         // The only thread of the JS server attends to others before the models are read.
         yieldToEventLoop()
         val result = docs.dossierRequest(input, action, document)

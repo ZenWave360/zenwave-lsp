@@ -35,8 +35,8 @@ internal interface DossierHost {
 /** A file of a dossier. Its [uri] is the one a client opens; the path of [source] is relative to the folder of the dossier file. */
 internal class DossierFile(val uri: String, val source: DocsSource)
 
-/** The [files] of a dossier. [base] is where the folder of the dossier file is, from the root and not encoded. */
-internal class DossierFiles(val base: String, val files: List<DossierFile>, val problems: List<DossierProblem>)
+/** The [files] of a dossier. [base] is where the folder of the dossier file is, from the root and not encoded. [since] has the paths of [files]. */
+internal class DossierFiles(val base: String, val files: List<DossierFile>, val problems: List<DossierProblem>, val since: DossierSince?)
 
 /**
  * Finds and reads the files of the dossier file [dossier] (spec:flows/dossier#dos-r23), by convention in the workspace folder
@@ -45,42 +45,69 @@ internal class DossierFiles(val base: String, val files: List<DossierFile>, val 
  *
  * A model that a flow or a use case names and that is not there is not a problem here: `dsl-docs` says it, with the name.
  */
-internal class DossierFinder(private val dossier: String, private val folder: String?, private val host: DossierHost, private val spellings: FileSpellings) {
+internal class DossierFinder(
+    private val dossier: String,
+    private val folder: String?,
+    private val host: DossierHost,
+    private val spellings: FileSpellings,
+    private val maxFiles: Int = MAX_FILES,
+) {
     private val home = Place.of(dossier).parent
     private val root = folder?.let(Place::of)
     private val files = linkedMapOf<SourceKind, MutableList<DossierFile>>()
     private val seen = mutableSetOf<String>()
+
+    /** Each file that was read, by the address it was found with, and the ones that each file names. */
+    private val read = mutableMapOf<String, String>()
+    private val named = mutableMapOf<String, MutableList<String>>()
+    private val leftOut = linkedSetOf<String>()
     private val problems = mutableListOf<DossierProblem>()
 
     /** The documents that are open with another spelling than the one used here. */
     private val openAs = mutableMapOf<String, String>()
     private var slice = TimeSource.Monotonic.markNow()
 
-    /** [added] are the paths added by hand; [candidates], the files the client found, which go instead of listing the folders. */
-    suspend fun find(added: List<String>, candidates: List<String>?): DossierFiles {
+    /**
+     * [added] are the paths added by hand; [candidates], the files the client found, which go instead of listing the folders; [since], the
+     * version to compare with.
+     *
+     * What matters most is read first, for when there are too many files: the ones added by hand, the use cases with what they link, each
+     * flow with its models, the glossary and the ADRs. The order of the answer does not depend on it.
+     */
+    suspend fun find(added: List<String>, candidates: List<String>?, since: DossierSince?): DossierFiles {
         val present = present(candidates)
         val zfl = present.filter { it.isA(".zfl") }
         val markdown = present.filter { it.isA(".md") }
         val useCaseFolders = zfl.map { Place.of(it).parent }.filter { if (root == null) it == home else it.isInside(root) }.map { it.parent.child(USE_CASES) }.toSet()
+        val useCases = markdown.filter { Place.of(it).parent in useCaseFolders }
+        val others = listOf(SourceKind.GLOSSARY, SourceKind.ADR).flatMap { kind -> markdown.filter { markdownKind(it) == kind }.map { kind to it } }
         val byHand = added.mapNotNull { byHand(it) }
-        fun List<String>.of(kind: SourceKind) = filter { markdownKind(it) == kind }
 
-        val linked = mutableListOf<Link>()
-        for (uri in markdown.filter { Place.of(it).parent in useCaseFolders }) add(SourceKind.USE_CASE, uri, linked)
-        for ((kind, uri) in byHand) if (kind == SourceKind.USE_CASE) add(kind, uri, linked)
+        val links = byHand.flatMap { (kind, uri) -> add(kind, uri) }
+        val linked = links + useCases.flatMap { add(SourceKind.USE_CASE, it) }
+        for (link in linked) follow(link)
+        for (uri in zfl) add(SourceKind.ZFL, uri).forEach { follow(it) }
+        for ((kind, uri) in others) add(kind, uri)
 
-        val models = mutableListOf<Link>()
-        for (uri in zfl + byHand.of(SourceKind.ZFL)) add(SourceKind.ZFL, uri, models)
-        for (link in linked.filter { it.uri.isA(".zfl") }) follow(SourceKind.ZFL, link, models)
-
-        for (link in models + linked.filter { it.uri.isA(".zdl") }) follow(SourceKind.ZDL, link)
-        for (uri in byHand.of(SourceKind.ZDL)) add(SourceKind.ZDL, uri)
-
-        for (kind in listOf(SourceKind.ADR, SourceKind.GLOSSARY)) for (uri in markdown.of(kind) + byHand.of(kind)) add(kind, uri)
-        return DossierFiles(home.segments.joinToString("/"), ORDER.flatMap { files[it].orEmpty() }, problems)
+        if (leftOut.isNotEmpty()) problem(DossierProblemKind.SOURCE, "only $maxFiles files were read and ${some(leftOut)} left out: put the dossier file in a smaller workspace folder")
+        if (root == null && files.isEmpty()) problem(DossierProblemKind.SOURCE, "the dossier file is outside every workspace folder, so only its own folder was looked at: open the folder of the project or add the files by hand")
+        val ordered = ordered(useCases + zfl + (others + byHand).map { it.second })
+        val compared = since?.let { compared(it, ordered.map { file -> file.source.path }.toSet()) }
+        return DossierFiles(home.segments.joinToString("/"), ordered, problems, compared)
     }
 
-    private fun List<Pair<SourceKind, String>>.of(kind: SourceKind) = filter { it.first == kind }.map { it.second }
+    /** By kind, and in each kind the files in the order of [found], then the ones that others name. */
+    private fun ordered(found: List<String>): List<DossierFile> {
+        val roots = found.mapNotNull { read[it] }
+        fun namedBy(kind: SourceKind, by: List<String>) = files[kind].orEmpty().map { it.uri }.toSet().let { uris -> by.filter { it in uris } }.flatMap { named[it].orEmpty() }
+        val useCases = roots + namedBy(SourceKind.USE_CASE, roots)
+        // The models of the flows go before the ones that a use case names, and those before the ones added by hand.
+        val order = mapOf(SourceKind.ZDL to namedBy(SourceKind.ZFL, useCases) + namedBy(SourceKind.USE_CASE, roots) + roots)
+        return KINDS.flatMap { kind ->
+            val position = (order[kind] ?: useCases).withIndex().reversed().associate { it.value to it.index }
+            files[kind].orEmpty().sortedBy { position[it.uri] ?: Int.MAX_VALUE }
+        }
+    }
 
     /** The files of the workspace folder in a fixed order: those on disk, or the ones the client found, and those open, also when not saved. */
     private suspend fun present(candidates: List<String>?): List<String> {
@@ -140,27 +167,31 @@ internal class DossierFinder(private val dossier: String, private val folder: St
         }
     }
 
-    /** A file named in another one. */
-    private class Link(val uri: String, val fallbacks: List<String> = emptyList())
+    /** A file, the first of [uris] that can be read, named in the file [from]. */
+    private class Link(val from: String, val uris: List<String>)
 
-    /** Reads a file that was found or added by hand; when that is not possible it is a problem. */
-    private suspend fun add(kind: SourceKind, found: String, links: MutableList<Link>? = null) {
+    /** Reads a file that was found or added by hand, and gives its links; when that is not possible it is a problem. */
+    private suspend fun add(kind: SourceKind, found: String): List<Link> {
         val uri = spellings.of(found)
-        if (FileUris.key(uri) in seen || isFull()) return
-        when (val read = read(uri)) {
-            is ClosedRead.Text -> keep(kind, uri, read.text, links)
+        read[found] = uri
+        if (FileUris.key(uri) in seen || isFull(uri)) return emptyList()
+        when (val text = read(uri)) {
+            is ClosedRead.Text -> return keep(kind, uri, text.text)
             ClosedRead.Missing -> problem(DossierProblemKind.SOURCE, "the file does not exist", pathOf(uri))
             ClosedRead.Failed -> problem(DossierProblemKind.UNREADABLE, "the file cannot be read", pathOf(uri))
         }
+        return emptyList()
     }
 
-    /** Reads the first location of [link] that can be read, as a flow does with its `@zdl` (NAV-R9). */
-    private suspend fun follow(kind: SourceKind, link: Link, links: MutableList<Link>? = null) {
-        for (uri in listOf(link.uri) + link.fallbacks) {
+    /** Reads the first location of [link] that can be read, as a flow does with its `@zdl` (NAV-R9), and what it names. */
+    private suspend fun follow(link: Link) {
+        for (uri in link.uris) {
             if (FileUris.key(uri) !in seen) {
-                if (isFull()) return
-                keep(kind, uri, (read(uri) as? ClosedRead.Text ?: continue).text, links)
+                if (isFull(uri)) return
+                val text = (read(uri) as? ClosedRead.Text ?: continue).text
+                keep(if (uri.isA(".zfl")) SourceKind.ZFL else SourceKind.ZDL, uri, text).forEach { follow(it) }
             }
+            named.getOrPut(link.from) { mutableListOf() } += uri
             return
         }
     }
@@ -171,20 +202,24 @@ internal class DossierFinder(private val dossier: String, private val folder: St
         return if (read is ClosedRead.Text) ClosedRead.Text(read.text.removePrefix(BOM)) else read
     }
 
-    private fun isFull(): Boolean {
-        if (files.values.sumOf { it.size } < MAX_FILES) return false
-        problem(DossierProblemKind.SOURCE, "only the first $MAX_FILES files were read: put the dossier file in a smaller workspace folder")
+    private fun isFull(next: String): Boolean {
+        if (files.values.sumOf { it.size } < maxFiles) return false
+        leftOut += pathOf(next)
         return true
     }
 
-    private suspend fun keep(kind: SourceKind, uri: String, text: String, links: MutableList<Link>?) {
+    /** How many [paths] there are and the names of a few. */
+    private fun some(paths: Collection<String>): String =
+        "${paths.size} (${paths.take(3).joinToString(", ")}${if (paths.size > 3) ", …" else ""}) ${if (paths.size == 1) "was" else "were"}"
+
+    private suspend fun keep(kind: SourceKind, uri: String, text: String): List<Link> {
         seen += FileUris.key(uri)
         files.getOrPut(kind) { mutableListOf() } += DossierFile(uri, source(kind, uri, text))
-        when (kind) {
-            SourceKind.USE_CASE -> LINK.findAll(text).mapNotNull { linked(uri, it.groupValues[1]) }.toList().forEach { links?.add(Link(spellings.of(it))) }
+        return when (kind) {
+            SourceKind.USE_CASE -> links(text).mapNotNull { linked(uri, text.substring(it)) }.map { Link(uri, listOf(spellings.of(it))) }
             SourceKind.ZFL -> host.zdlAlternatives(uri, text).map { group -> group.filter { it.isA(".zdl") }.map { spellings.of(canonical(it)) } }.filter { it.isNotEmpty() }
-                .forEach { links?.add(Link(it.first(), it.drop(1))) }
-            else -> {}
+                .map { Link(uri, it) }
+            else -> emptyList()
         }
     }
 
@@ -196,40 +231,67 @@ internal class DossierFinder(private val dossier: String, private val folder: St
     private suspend fun source(kind: SourceKind, uri: String, text: String) = DocsSource(
         kind, pathOf(uri),
         when (kind) {
-            SourceKind.USE_CASE -> respelled(uri, text, LINK) { linked(uri, it) }
-            SourceKind.ZFL -> respelled(uri, text, QUOTED) { reference -> resolve(uri, reference).takeIf { it.isA(".zdl") } }
+            SourceKind.USE_CASE -> respelled(uri, text, links(text)) { linked(uri, it) }
+            SourceKind.ZFL -> respelled(uri, text, zdlReferences(text)) { reference -> resolve(uri, reference).takeIf { it.isA(".zdl") } }
             else -> text
         },
     )
 
-    /** The version to compare with, by the paths of the sources. It is not of the disk: [since] has the text of each file. */
-    suspend fun since(since: DossierSince): DossierSince = DossierSince(
-        since.label,
-        since.sources.map { file ->
+    /**
+     * The version to compare with, by the paths of the sources. It is not of the disk: [since] has the text of each file. With too many
+     * files the ones of [present] go first, and the others are not known, which is not the same as not being there then.
+     */
+    private suspend fun compared(since: DossierSince, present: Set<String>): DossierSince {
+        val all = since.sources.map { file ->
             breathe()
-            val uri = sinceUri(file.path)
-            source(if (file.kind == SourceKind.USE_CASE) markdownKind(uri) ?: file.kind else file.kind, uri, file.content.removePrefix(BOM))
-        },
-        since.missing.map { pathOf(sinceUri(it)) },
-    )
+            sinceUri(file.path) to file
+        }
+        val (read, others) = all.sortedBy { (uri, _) -> pathOf(uri) !in present }.let { it.take(maxFiles) to it.drop(maxFiles).map { (uri, _) -> pathOf(uri) } }
+        if (others.isNotEmpty()) problem(DossierProblemKind.SOURCE, "only $maxFiles files of ${since.label} were compared and ${some(others)} left out")
+        return DossierSince(
+            since.label,
+            read.map { (uri, file) ->
+                breathe()
+                source(if (file.kind == SourceKind.USE_CASE) markdownKind(uri) ?: file.kind else file.kind, uri, file.content.removePrefix(BOM))
+            },
+            since.missing.map { pathOf(sinceUri(it)) } + others,
+        )
+    }
 
     private suspend fun sinceUri(path: String): String = if (ResourceReferenceResolver.hasScheme(path)) canonical(path) else spellings.of(resolve(dossier, encoded(path)))
 
-    /** [text], of the file [uri], where what [reference] captures and [target] resolves is written with the spelling of its file. */
-    private suspend fun respelled(uri: String, text: String, reference: Regex, target: (String) -> String?): String {
+    /** [text], of the file [uri], where what is at [references] and [target] resolves is written with the spelling of its file. */
+    private suspend fun respelled(uri: String, text: String, references: List<IntRange>, target: (String) -> String?): String {
         val result = StringBuilder()
         var end = 0
-        for (match in reference.findAll(text)) {
-            val written = match.groupValues[1]
+        for (reference in references) {
+            val written = text.substring(reference)
             val named = target(written) ?: continue
             val file = spellings.of(named).takeIf { it != named } ?: continue
-            val start = match.range.first + match.value.indexOf(written)
             val path = encoded(Place.of(file).path(Place.of(uri).parent).joinToString("/")).replace("(", "%28").replace(")", "%29")
-            result.append(text, end, start).append(path)
-            end = start + written.substringBefore('#').length
+            result.append(text, end, reference.first).append(path)
+            end = reference.first + written.substringBefore('#').length
         }
         return if (end == 0) text else result.append(text, end, text.length).toString()
     }
+
+    /** Where the targets of the Markdown links of [text] are. */
+    private fun links(text: String): List<IntRange> = LINK.findAll(text).map { it.range.first + 2 until it.range.last }.toList()
+
+    /** Where the strings of each `@zdl(…)` of a flow are, without their quotes. */
+    private fun zdlReferences(text: String): List<IntRange> = ZDL.findAll(text).flatMap { annotation ->
+        val strings = mutableListOf<IntRange>()
+        var i = annotation.range.last + 1
+        while (i < text.length && text[i] != ')') {
+            if (text[i] == '"' || text[i] == '\'') {
+                val close = text.indexOf(text[i], i + 1).takeIf { it > 0 } ?: break
+                strings += i + 1 until close
+                i = close
+            }
+            i++
+        }
+        strings
+    }.toList()
 
     private fun problem(kind: DossierProblemKind, message: String, source: String? = null) {
         val problem = DossierProblem(DossierSeverity.WARNING, kind, message, source)
@@ -263,9 +325,9 @@ internal class DossierFinder(private val dossier: String, private val folder: St
         private val SLICE = 4.milliseconds
         private const val USE_CASES = "use-cases"
         private val EXTENSIONS = setOf(".zfl", ".md")
-        private val ORDER = listOf(SourceKind.USE_CASE, SourceKind.ZFL, SourceKind.ZDL, SourceKind.ADR, SourceKind.GLOSSARY)
-        private val LINK = Regex("\\]\\(([^)\\s]*)\\)")
-        private val QUOTED = Regex("[\"']([^\"'\\n]*)[\"']")
+        private val KINDS = listOf(SourceKind.USE_CASE, SourceKind.ZFL, SourceKind.ZDL, SourceKind.ADR, SourceKind.GLOSSARY)
+        private val LINK = Regex("\\]\\([^)\\s]*\\)")
+        private val ZDL = Regex("@zdl\\s*\\(")
 
         /** The one of [workspaceFolders] that holds [uri], the innermost, or null when none does. */
         fun folderOf(uri: String, workspaceFolders: List<String>): String? =

@@ -1,7 +1,11 @@
 package io.zenwave360.lsp.core.dossier
 
+import io.zenwave360.language.docs.DocsSource
+import io.zenwave360.language.docs.DossierSince
+import io.zenwave360.language.docs.SourceKind
 import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
+import io.zenwave360.lsp.core.index.ClosedRead
 import io.zenwave360.lsp.core.index.DirectoryEntry
 import io.zenwave360.lsp.core.index.WorkspaceDirectories
 import io.zenwave360.lsp.core.platform.DocumentReader
@@ -17,6 +21,7 @@ import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
 import io.zenwave360.lsp.core.xref.InMemoryCrossReferenceIndex
 import io.zenwave360.lsp.core.zdl.ZdlLanguageModule
 import io.zenwave360.lsp.core.zfl.ZflLanguageModule
+import io.zenwave360.lsp.core.zfl.resolveZdlUri
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -135,6 +140,17 @@ class DossierRequestTest {
 
     private val order = "../orders/orders.zdl"
 
+    /** The files with a limit of [maxFiles]. The text of a flow is the path of its model. */
+    private suspend fun find(disk: Disk, maxFiles: Int, added: List<String> = emptyList(), since: DossierSince? = null): DossierFiles {
+        val host = object : DossierHost {
+            override val directories = disk
+            override fun openDocuments() = emptyList<String>()
+            override suspend fun read(uri: String) = ClosedRead.Text(disk.read(uri))
+            override fun zdlAlternatives(uri: String, text: String) = listOf(listOf(resolveZdlUri(uri, text)))
+        }
+        return DossierFinder(DOSSIER, WS, host, FileSpellings(disk), maxFiles).find(added, null, since)
+    }
+
     // ---- finding the files -------------------------------------------------------------------
 
     @Test
@@ -241,7 +257,10 @@ class DossierRequestTest {
         val near = server.ask(uri = "$WS/business-flows/a.dossier.json")
         assertEquals(listOf("../use-cases/buy.md", "buy.zfl", "new.zfl", "../../orders/orders.zdl"), near.paths())
         assertEquals(emptyList(), near.problems)
-        assertEquals(emptyList(), server.ask().paths())
+        val nothing = server.ask()
+        assertEquals(emptyList(), nothing.paths())
+        assertEquals(listOf("null: the dossier file is outside every workspace folder, so only its own folder was looked at"), nothing.problems.map { it.substringBeforeLast(": open") })
+        assertEquals(emptyList(), server(shop().also { it.texts.clear(); it.texts["$WS/readme.txt"] = "" }).ask().problems, "inside a workspace folder")
         assertEquals(listOf("business-flows/buy.zfl", order), server.ask(""","selection":{"files":["business-flows/buy.zfl"]}""").paths())
     }
 
@@ -257,10 +276,32 @@ class DossierRequestTest {
 
         val files = shop()
         repeat(DossierFinder.MAX_FILES + 5) { files.texts["$WS/docs/adr/$it.md"] = "# $it" }
-        val answer = server(files).ask(""","document":false""")
+        files.texts["file:///ws/orders/docs/adr/9.md"] = "# By hand"
+        val answer = server(files).ask(""","document":false,"selection":{"files":["../orders/docs/adr/9.md"]}""")
         assertEquals(DossierFinder.MAX_FILES, answer.paths().size)
-        assertEquals(listOf("only the first 500 files were read"), answer.problems.map { it.substringAfter(": ").substringBefore(':') })
+        assertEquals(listOf("use-cases/buy.md", "business-flows/buy.zfl", order), answer.paths().take(3))
+        assertEquals("../orders/docs/adr/9.md", answer.paths().last())
+        assertEquals(1, answer.problems.size, answer.problems.toString())
+        assertContains(answer.problems.single(), Regex("only 500 files were read and 9 \\(docs/adr/\\d+.md, docs/adr/\\d+.md, docs/adr/\\d+.md, …\\) were left out: "))
         assertEquals(DossierFinder.MAX_FILES - 3, files.reads.count { "/adr/" in it })
+    }
+
+    @Test
+    fun withTooManyFilesWhatIsAddedByHandAndEachFlowWithItsModelsGoFirst() = runTest {
+        val disk = shop()
+        for (i in 1..5) disk.texts += mapOf("$WS/a/f$i.zfl" to "f$i.zdl", "$WS/a/f$i.zdl" to "")
+        disk.texts["$WS/business-flows/buy.zfl"] = "../../orders/orders.zdl"
+        disk.texts["file:///ws/lending/loans.zdl"] = ""
+        val found = find(disk, 8, listOf("../lending/loans.zdl"))
+        assertEquals(
+            listOf("use-cases/buy.md", "a/f1.zfl", "a/f2.zfl", "business-flows/buy.zfl", "a/f1.zdl", "a/f2.zdl", order, "../lending/loans.zdl"),
+            found.files.map { it.source.path },
+        )
+        assertEquals(
+            listOf("only 8 files were read and 3 (a/f3.zfl, a/f4.zfl, a/f5.zfl) were left out: put the dossier file in a smaller workspace folder"),
+            found.problems.map { it.message },
+        )
+        assertEquals(emptyList(), find(disk, 14, listOf("../lending/loans.zdl")).problems)
     }
 
     @Test
@@ -280,6 +321,16 @@ class DossierRequestTest {
             assertEquals(step != "closed", answer.node("$order#events.OrderLost") != null)
             server.open("file:///ws/Orders/ORDERS.zdl", zdl("Order") + "\nevent OrderLost { code String }")
         }
+
+        // Only a reference of a `@zdl`, whatever is before it.
+        val path = "../../Orders/ORDERS.zdl"
+        val odd = disk().apply { ignoresCase = true }
+        odd.texts["$WS/business-flows/more (1).zfl"] = "// the shop's flow\n" + zfl("'../../none (1).zdl', \"$path\"", "MoreFlow")
+            .replace("flow MoreFlow", "/** It's in \"$path\" and '$path' */\nflow MoreFlow")
+        val described = server(odd).ask()
+        assertEquals(emptyList(), described.problems)
+        assertEquals(listOf(order), described.paths("ZDL"))
+        assertContains(described.getValue("document").jsonObject.text("content"), "It's in \"$path\" and '$path'")
 
         val linux = server(disk()).ask()
         assertEquals(listOf("use-cases/buy.md", "business-flows/buy.zfl", "business-flows/more (1).zfl", order), linux.paths())
@@ -551,6 +602,18 @@ class DossierRequestTest {
         assertNull(unknown.node("$order#events.OrderCreated")!!["change"])
         assertContains(missing, "Not compared, there is no `v1` for: `$order`")
         assertEquals(1, unknown.problems.count { "there is no v1" in it }, unknown.problems.toString())
+    }
+
+    @Test
+    fun theOtherVersionHasTheLimitOfTheSources() = runTest {
+        val disk = shop().also { it.texts["$WS/business-flows/buy.zfl"] = "../../orders/orders.zdl" }
+        fun old(path: String) = DocsSource(SourceKind.ZDL, path, "")
+        val since = DossierSince("v1", listOf(old("old/a.zdl"), old("old/b.zdl"), old("old/c.zdl"), old(order)), listOf("./gone.zdl"))
+        val found = find(disk, 3, since = since)
+        assertEquals(listOf(order, "old/a.zdl", "old/b.zdl"), found.since!!.sources.map { it.path })
+        assertEquals(listOf("gone.zdl", "old/c.zdl"), found.since.missing)
+        assertEquals(listOf("only 3 files of v1 were compared and 1 (old/c.zdl) was left out"), found.problems.map { it.message })
+        assertEquals(emptyList(), find(disk, 4, since = since).problems)
     }
 
     @Test

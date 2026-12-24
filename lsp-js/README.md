@@ -113,7 +113,8 @@ skipping dot-directories, `node_modules`, `target`, `build` and `dist`; the ZDLs
 that folder; and `selection.files`. A document open in the editor goes before the file, and counts as found when it was never saved.
 Only `.zfl`, `.zdl` and `.md` files are read. A link to a folder is not followed.
 
-At most 2000 folders are looked at and 500 files read; past either, `outline.problems` says so. A dossier file outside every workspace
+At most 2000 folders are looked at and 500 files read, and as many of `since`; past any, `outline.problems` says so. The files of
+`selection.files` are read first, then the use cases and what they link, each flow with its models, the glossary and the ADRs. A dossier file outside every workspace
 folder has only the files of its own folder, without the folders inside it, the `.md` of the `use-cases/` beside that folder when it has a
 `.zfl`, what they name, and `selection.files`. Where the file system does not tell `A` from `a`, a file has the path it has on disk,
 whatever its links say.
