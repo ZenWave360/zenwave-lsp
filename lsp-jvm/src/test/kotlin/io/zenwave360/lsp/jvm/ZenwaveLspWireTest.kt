@@ -1005,6 +1005,23 @@ class ZenwaveLspWireTest {
         assertFalse(checked.has("document"))
         assertTrue(checked["selection"].asJsonObject.has("items"))
 
+        // What changed since another version, that the client read.
+        val zdl = "$api/orders-checkout-domain-model.zdl"
+        fun since(change: (String) -> String) = com.google.gson.JsonObject().apply {
+            addProperty("label", "v1.0")
+            add("files", com.google.gson.JsonArray().apply {
+                answer["sources"].asJsonArray.map { it.asJsonObject }.forEach { source ->
+                    val text = java.nio.file.Files.readString(java.nio.file.Path.of(java.net.URI(source["uri"].asString)))
+                    add(com.google.gson.JsonObject().apply { add("path", source["path"]); addProperty("text", if (source["path"].asString == zdl) change(text) else text) })
+                }
+            })
+        }
+        fun compared(change: (String) -> String) =
+            request("zenwave/dossier", """{$dossier,"selection":{"preset":"architects"},"since":${since(change)}}""").asJsonObject["document"].asJsonObject["content"].asString
+        assertTrue(Regex("## Changes since `v1\\.0`\\s+No changes in the use cases") in compared { it })
+        assertTrue("- Removed: `beginOrderCheckout`" in compared { it.replace("startOrderCheckout(", "beginOrderCheckout(") })
+        assertEquals("since.files must be an array", errorOf("zenwave/dossier", """{$dossier,"since":{"label":"v1.0"}}""")["message"].asString)
+
         java.nio.file.Files.writeString(file, "{ not json")
         val (code, data) = requestError("zenwave/dossier", "{$dossier}")
         assertEquals(-32803, code)

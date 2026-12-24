@@ -4,6 +4,7 @@ import io.zenwave360.language.docs.DocsSource
 import io.zenwave360.language.docs.DossierProblem
 import io.zenwave360.language.docs.DossierProblemKind
 import io.zenwave360.language.docs.DossierSeverity
+import io.zenwave360.language.docs.DossierSince
 import io.zenwave360.language.docs.SourceKind
 import io.zenwave360.lsp.core.config.ResourceReferenceResolver
 import io.zenwave360.lsp.core.index.ClosedRead
@@ -178,25 +179,41 @@ internal class DossierFinder(private val dossier: String, private val folder: St
 
     private suspend fun keep(kind: SourceKind, uri: String, text: String, links: MutableList<Link>?) {
         seen += FileUris.key(uri)
-        // `dsl-docs` finds a file by its exact path, so a link with another spelling of the file is given with the one of the source.
-        var content = text
+        files.getOrPut(kind) { mutableListOf() } += DossierFile(uri, source(kind, uri, text))
         when (kind) {
-            SourceKind.USE_CASE -> {
-                val targets = LINK.findAll(text).map { it.groupValues[1] }.filterNot { "://" in it }.associateWith { href -> resolve(uri, encoded(FileUris.decode(href.substringBefore('#')))) }
-                    .filterValues { it.isA(".zfl") || it.isA(".zdl") }
-                targets.values.forEach { links?.add(Link(spellings.of(it))) }
-                content = respelled(uri, text, LINK) { targets[it] }
-            }
-            SourceKind.ZFL -> {
-                val groups = host.zdlAlternatives(uri, text).map { group -> group.filter { it.isA(".zdl") }.map(::canonical) }.filter { it.isNotEmpty() }
-                groups.map { group -> group.map { spellings.of(it) } }.forEach { links?.add(Link(it.first(), it.drop(1))) }
-                val named = groups.flatten().toSet()
-                content = respelled(uri, text, QUOTED) { reference -> resolve(uri, reference).takeIf { it in named } }
-            }
+            SourceKind.USE_CASE -> LINK.findAll(text).mapNotNull { linked(uri, it.groupValues[1]) }.toList().forEach { links?.add(Link(spellings.of(it))) }
+            SourceKind.ZFL -> host.zdlAlternatives(uri, text).map { group -> group.filter { it.isA(".zdl") }.map { spellings.of(canonical(it)) } }.filter { it.isNotEmpty() }
+                .forEach { links?.add(Link(it.first(), it.drop(1))) }
             else -> {}
         }
-        files.getOrPut(kind) { mutableListOf() } += DossierFile(uri, DocsSource(kind, pathOf(uri), content))
     }
+
+    /** The model that a use case, [uri], links with [href]. */
+    private fun linked(uri: String, href: String): String? =
+        if ("://" in href) null else resolve(uri, encoded(FileUris.decode(href.substringBefore('#')))).takeIf { it.isA(".zfl") || it.isA(".zdl") }
+
+    /** `dsl-docs` finds a file by its exact path, so a link with another spelling of the file is given with the one of the source. */
+    private suspend fun source(kind: SourceKind, uri: String, text: String) = DocsSource(
+        kind, pathOf(uri),
+        when (kind) {
+            SourceKind.USE_CASE -> respelled(uri, text, LINK) { linked(uri, it) }
+            SourceKind.ZFL -> respelled(uri, text, QUOTED) { reference -> resolve(uri, reference).takeIf { it.isA(".zdl") } }
+            else -> text
+        },
+    )
+
+    /** The version to compare with, by the paths of the sources. It is not of the disk: [since] has the text of each file. */
+    suspend fun since(since: DossierSince): DossierSince = DossierSince(
+        since.label,
+        since.sources.map { file ->
+            breathe()
+            val uri = sinceUri(file.path)
+            source(if (file.kind == SourceKind.USE_CASE) markdownKind(uri) ?: file.kind else file.kind, uri, file.content.removePrefix(BOM))
+        },
+        since.missing.map { pathOf(sinceUri(it)) },
+    )
+
+    private suspend fun sinceUri(path: String): String = if (ResourceReferenceResolver.hasScheme(path)) canonical(path) else spellings.of(resolve(dossier, encoded(path)))
 
     /** [text], of the file [uri], where what [reference] captures and [target] resolves is written with the spelling of its file. */
     private suspend fun respelled(uri: String, text: String, reference: Regex, target: (String) -> String?): String {

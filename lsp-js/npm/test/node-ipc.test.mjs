@@ -1486,6 +1486,25 @@ describe('zenwave/dossier (DOS-R23, DOS-R24) over Node IPC', { timeout: 120_000 
     assert.equal(useCase(await ask({ document: false, selection: checked.selection })).checked, false);
   });
 
+  // The same test is in ZenwaveLspWireTest.
+  test('it says what changed since another version, that the client read', async () => {
+    const answer = await ask({ selection: { preset: 'architects' } });
+    const files = answer.sources.map(({ path, uri }) => ({ path, text: readFileSync(fileURLToPath(uri), 'utf8') }));
+    const compared = (more) => ask({ selection: { preset: 'architects' }, since: { label: 'v1.0', ...more } });
+    const same = await compared({ files });
+    assert.match(same.document.content, /## Changes since `v1\.0`\s+No changes in the use cases/);
+    const zdl = '../arcadia-editions-modulith-api/orders-checkout-domain-model.zdl';
+    const old = files.map((file) => (file.path === zdl ? { ...file, text: file.text.replace('startOrderCheckout(', 'beginOrderCheckout(') } : file));
+    const changed = await compared({ files: old });
+    assert.match(changed.document.content, /- Removed: `beginOrderCheckout`/);
+    assert.ok(JSON.stringify(changed.outline).includes('"change":"NEW"'));
+    const missing = await compared({ files: files.filter((file) => file.path !== zdl), missing: [zdl] });
+    assert.ok(missing.document.content.includes(`there is no \`v1.0\` for: \`${zdl}\``));
+    const invalid = await requestFailure(server, 'zenwave/dossier', { textDocument: { uri: uri(file) }, since: { label: 'v1.0' } });
+    assert.equal(invalid.code, INVALID_PARAMS);
+    assert.equal(invalid.message, 'since.files must be an array');
+  });
+
   test('a use case that is open and was never saved is there', async () => {
     const added = uri('arcadia-editions-architecture/use-cases/a new one.md');
     await server.connection.sendNotification('textDocument/didOpen', {

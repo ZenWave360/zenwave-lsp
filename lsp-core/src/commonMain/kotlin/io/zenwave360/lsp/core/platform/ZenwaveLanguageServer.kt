@@ -488,8 +488,9 @@ class ZenwaveLanguageServer(
         val spellings = FileSpellings(workspaceDirectories)
         val dossier = spellings.inFolder(uri)
         val folder = DossierFinder.folderOf(dossier, workspaceFolders.map { spellings.of(it) })
-        val files = DossierFinder(dossier, folder, dossierHost, spellings).find(selection.files, request.candidates)
-        return request.answer(files, selection)
+        val finder = DossierFinder(dossier, folder, dossierHost, spellings)
+        val files = finder.find(selection.files, request.candidates)
+        return request.answer(files, selection, request.since?.let { finder.since(it) })
     }
 
     /** The selection a dossier file has; the default one when it does not exist or is empty. */

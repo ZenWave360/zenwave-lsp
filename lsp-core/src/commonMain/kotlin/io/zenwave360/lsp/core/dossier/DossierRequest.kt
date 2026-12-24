@@ -1,5 +1,6 @@
 package io.zenwave360.lsp.core.dossier
 
+import io.zenwave360.language.docs.DocsSource
 import io.zenwave360.language.docs.Dossier
 import io.zenwave360.language.docs.DossierAction
 import io.zenwave360.language.docs.DossierInput
@@ -7,8 +8,10 @@ import io.zenwave360.language.docs.DossierOutline
 import io.zenwave360.language.docs.DossierPreset
 import io.zenwave360.language.docs.DossierProblem
 import io.zenwave360.language.docs.DossierSelection
+import io.zenwave360.language.docs.DossierSince
 import io.zenwave360.language.docs.DossierVersion
 import io.zenwave360.language.docs.DslDocs
+import io.zenwave360.language.docs.SourceKind
 import io.zenwave360.lsp.core.index.yieldToEventLoop
 import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
 import kotlinx.serialization.DeserializationStrategy
@@ -36,6 +39,9 @@ internal class DossierRequest(params: String) {
 
     /** The files the client found, which go instead of listing the folders: a web client's server cannot list them. */
     val candidates: List<String>?
+
+    /** The version to compare with (spec:flows/dossier#dos-r14), with the paths as the client wrote them. */
+    val since: DossierSince?
     private val action: DossierAction?
 
     init {
@@ -53,12 +59,30 @@ internal class DossierRequest(params: String) {
         date = all.string(null, "date")
         versions = all["versions"].orNull()?.let { decode(ListSerializer(DossierVersion.serializer()), it, "versions") }.orEmpty()
         document = all.boolean(null, "document") ?: true
-        candidates = all["candidates"].orNull()?.let { value ->
-            (value as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf { uri -> uri.isString }?.content ?: invalid("candidates must be an array of strings") }
-                ?: invalid("candidates must be an array of strings")
-        }
+        candidates = all["candidates"].orNull()?.let { strings(it, "candidates") }
+        since = all["since"].orNull()?.let(::since)
         action = all["action"].orNull()?.let(::action)
     }
+
+    private fun since(value: JsonElement): DossierSince {
+        val since = value as? JsonObject ?: invalid("since must be an object")
+        val files = since["files"] as? JsonArray ?: invalid("since.files must be an array")
+        return DossierSince(
+            since.string("since", "label") ?: invalid("since.label is required"),
+            files.mapIndexed { i, element ->
+                val name = "since.files[$i]"
+                val file = element as? JsonObject ?: invalid("$name must be an object")
+                val path = file.string(name, "path") ?: invalid("$name.path is required")
+                val kind = KINDS[path.substringAfterLast('.').lowercase()] ?: invalid("$name.path must be the path of a .zfl, .zdl or .md file")
+                DocsSource(kind, path, file.string(name, "text") ?: invalid("$name.text is required"))
+            },
+            since["missing"].orNull()?.let { strings(it, "since.missing") }.orEmpty(),
+        )
+    }
+
+    private fun strings(value: JsonElement, name: String): List<String> =
+        (value as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf { item -> item.isString }?.content ?: invalid("$name must be an array of strings") }
+            ?: invalid("$name must be an array of strings")
 
     /** What the client asks for one element, or for the whole selection. */
     private fun action(value: JsonElement): DossierAction {
@@ -76,9 +100,12 @@ internal class DossierRequest(params: String) {
         }
     }
 
-    /** The answer for [found], the files of the dossier, and [saved], the selection to use when the request has none. */
-    suspend fun answer(found: DossierFiles, saved: DossierSelection): String {
-        val input = DossierInput(found.files.map { it.source }, saved, title, date, versions, found.base)
+    /**
+     * The answer for [found], the files of the dossier, and [saved], the selection to use when the request has none. [compared] is
+     * [since] with the paths of [found].
+     */
+    suspend fun answer(found: DossierFiles, saved: DossierSelection, compared: DossierSince?): String {
+        val input = DossierInput(found.files.map { it.source }, saved, title, date, versions, found.base, compared)
         // The only thread of the JS server attends to others before the models are read.
         yieldToEventLoop()
         val result = docs.dossierRequest(input, action, document)
@@ -101,6 +128,8 @@ internal class DossierRequest(params: String) {
 
     companion object {
         private val docs = DslDocs()
+
+        private val KINDS = mapOf("zfl" to SourceKind.ZFL, "zdl" to SourceKind.ZDL, "md" to SourceKind.USE_CASE)
 
         /** No dossier is near it, and what reads JSON calls itself for each level. */
         private const val MAX_DEPTH = 200

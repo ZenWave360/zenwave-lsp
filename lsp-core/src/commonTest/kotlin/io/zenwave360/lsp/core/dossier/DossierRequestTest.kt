@@ -23,9 +23,11 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -511,6 +513,56 @@ class DossierRequestTest {
         assertEquals(Json.parseToJsonElement(items), selection["items"])
     }
 
+    private fun file(path: String, text: String) = buildJsonObject { put("path", path); put("text", text) }
+
+    /** The answer compared with [files], and what its document says of the changes. */
+    private suspend fun ZenwaveLanguageServer.since(vararg files: JsonObject, missing: String = "[]"): Pair<JsonObject, String> {
+        val answer = ask(""","selection":{"preset":"architects"},"since":{"label":"v1","files":${JsonArray(files.toList())},"missing":$missing}""")
+        return answer to answer.getValue("document").jsonObject.text("content").substringAfter("## Changes since `v1`").substringBefore("\n## ").trim()
+    }
+
+    @Test
+    fun aDossierSaysWhatChangedSinceAnotherVersion() = runTest {
+        val disk = shop()
+        disk.texts["$WS/docs/adr/0001.md"] = "# One"
+        val useCase = file("use-cases/buy.md", disk.texts.getValue("$WS/use-cases/buy.md"))
+        val flow = file("business-flows/buy.zfl", disk.texts.getValue("$WS/business-flows/buy.zfl"))
+        val adr = file("docs/adr/0001.md", "# Another one")
+        fun model(text: String, path: String = order) = file(path, text)
+        val server = server(disk)
+
+        val (same, nothing) = server.since(useCase, flow, adr, model(zdl("Order")))
+        assertEquals("No changes in the use cases, the flows and the models.", nothing)
+        assertNull(same.node("$order#events.OrderCreated")!!["change"])
+        assertEquals(nothing, server.since(useCase, flow, model("\uFEFF" + zdl("Order").replace("\n", "\r\n"), """./docs\..\../orders/./orders.zdl""")).second, "however it is written")
+
+        val before = zdl("Order").replace("event OrderCreated { code String }", "event OrderCreated { }") + "\nevent OrderLost { code String }"
+        val (changed, changes) = server.since(useCase, flow, model(before))
+        assertEquals("CHANGED", changed.node("$order#events.OrderCreated")!!.text("change"))
+        assertContains(changes, "OrderLost")
+        assertEquals("NEW", server.since(flow, model(before)).first.node("use-cases/buy.md")!!.text("change"))
+        // The comparison is of what the editor has, and the server keeps nothing of it.
+        server.open("file:///ws/orders/orders.zdl", before)
+        assertEquals("No changes in the use cases, the flows and the models.", server.since(useCase, flow, model(before)).second)
+        assertFalse("Changes since" in server.ask().getValue("document").jsonObject.text("content"))
+        server.close("file:///ws/orders/orders.zdl")
+
+        val (unknown, missing) = server.since(useCase, flow, missing = """["../orders/../orders/orders.zdl"]""")
+        assertNull(unknown.node("$order#events.OrderCreated")!!["change"])
+        assertContains(missing, "Not compared, there is no `v1` for: `$order`")
+        assertEquals(1, unknown.problems.count { "there is no v1" in it }, unknown.problems.toString())
+    }
+
+    @Test
+    fun theOtherVersionHasThePathsOfTheSourcesWhateverTheirCase() = runTest {
+        val disk = shop().apply { ignoresCase = true }
+        val then = zfl("\"../../Orders/orders.ZDL\"")
+        val (_, changes) = server(disk).since(
+            file("Use-Cases/buy.md", disk.texts.getValue("$WS/use-cases/buy.md").replace("buy.zfl", "BUY.zfl")), file("business-flows/BUY.zfl", then), file("../ORDERS/orders.zdl", zdl("Order")),
+        )
+        assertEquals("No changes in the use cases, the flows and the models.", changes)
+    }
+
     @Test
     fun theTitleTheDateAndTheVersionsAreInTheDocument() = runTest {
         val versions = """[{"repository":"architecture","commit":"a38d14e","uncommitted":true,"later":1}]"""
@@ -536,11 +588,19 @@ class DossierRequestTest {
             ""","title":7""" to "title must be a string",
             ""","versions":[{}]""" to "versions cannot be read",
             ""","selection":${"{\"items\":[".repeat(3000)}${"]}".repeat(3000)}""" to "the params have more than 200 levels",
+            ""","since":"v1"""" to "since must be an object",
+            ""","since":{"files":[]}""" to "since.label is required",
+            ""","since":{"label":"v1"}""" to "since.files must be an array",
+            ""","since":{"label":"v1","files":[7]}""" to "since.files[0] must be an object",
+            ""","since":{"label":"v1","files":[{"text":""}]}""" to "since.files[0].path is required",
+            ""","since":{"label":"v1","files":[{"path":"a.zdl"}]}""" to "since.files[0].text is required",
+            ""","since":{"label":"v1","files":[{"path":"a.yml","text":""}]}""" to "since.files[0].path must be the path of a .zfl, .zdl or .md file",
+            ""","since":{"label":"v1","files":[],"missing":[7]}""" to "since.missing must be an array of strings",
             ""","candidates":[7]""" to "candidates must be an array of strings",
         )
         for ((params, reason) in cases) assertContains(assertFailsWith<InvalidRequestParamsException>(params) { server.ask(params) }.message!!, reason)
         for (params in listOf("null", "[]", "{}", """{"textDocument":{"uri":7}}""")) assertFailsWith<InvalidRequestParamsException>(params) { server.dossier(params) }
-        server.ask(""","selection":null,"action":null,"title":null,"date":null,"versions":null,"document":null,"candidates":null""")
+        server.ask(""","selection":null,"action":null,"title":null,"date":null,"versions":null,"document":null,"candidates":null,"since":null""")
     }
 
     @Test
