@@ -34,7 +34,8 @@ internal interface DossierHost {
 /** A file of a dossier. Its [uri] is the one a client opens; the path of [source] is relative to the folder of the dossier file. */
 internal class DossierFile(val uri: String, val source: DocsSource)
 
-internal class DossierFiles(val files: List<DossierFile>, val problems: List<DossierProblem>)
+/** The [files] of a dossier. [base] is where the folder of the dossier file is, from the root and not encoded. */
+internal class DossierFiles(val base: String, val files: List<DossierFile>, val problems: List<DossierProblem>)
 
 /**
  * Finds and reads the files of the dossier file [dossier] (spec:flows/dossier#dos-r23), by convention in the workspace folder
@@ -69,7 +70,7 @@ internal class DossierFinder(private val dossier: String, private val folder: St
         for (uri in byHand.of(SourceKind.ZDL)) add(SourceKind.ZDL, uri)
 
         for (kind in listOf(SourceKind.ADR, SourceKind.GLOSSARY)) for (uri in markdown.of(kind) + byHand.of(kind)) add(kind, uri)
-        return DossierFiles(ORDER.flatMap { files[it].orEmpty() }, problems)
+        return DossierFiles(home.segments.joinToString("/"), ORDER.flatMap { files[it].orEmpty() }, problems)
     }
 
     private fun List<Pair<SourceKind, String>>.of(kind: SourceKind) = filter { it.first == kind }.map { it.second }
@@ -119,8 +120,8 @@ internal class DossierFinder(private val dossier: String, private val folder: St
         }
     }
 
-    /** A file named in another one, [from]. */
-    private class Link(val from: String, val uri: String, val fallbacks: List<String> = emptyList())
+    /** A file named in another one. */
+    private class Link(val uri: String, val fallbacks: List<String> = emptyList())
 
     /** Reads a file that was found or added by hand; when that is not possible it is a problem. */
     private suspend fun add(kind: SourceKind, uri: String, links: MutableList<Link>? = null) {
@@ -136,33 +137,21 @@ internal class DossierFinder(private val dossier: String, private val folder: St
     private suspend fun follow(kind: SourceKind, link: Link, links: MutableList<Link>? = null) {
         for (uri in listOf(link.uri) + link.fallbacks) {
             if (FileUris.key(uri) !in seen) keep(kind, uri, (host.read(uri) as? ClosedRead.Text ?: continue).text, links)
-            return checkWayBack(link.from, uri)
+            return
         }
     }
 
     private fun keep(kind: SourceKind, uri: String, text: String, links: MutableList<Link>?) {
         seen += FileUris.key(uri)
-        val content = if (kind == SourceKind.USE_CASE) plainLinks(text) else text
-        files.getOrPut(kind) { mutableListOf() } += DossierFile(uri, DocsSource(kind, pathOf(uri), content))
+        files.getOrPut(kind) { mutableListOf() } += DossierFile(uri, DocsSource(kind, pathOf(uri), text))
         when (kind) {
-            SourceKind.USE_CASE -> LINK.findAll(text).map { it.groupValues[2] }.filterNot { "://" in it }.forEach { href ->
+            SourceKind.USE_CASE -> LINK.findAll(text).map { it.groupValues[1] }.filterNot { "://" in it }.forEach { href ->
                 val target = resolve(uri, FileUris.decode(href.substringBefore('#')).split('/', '\\').joinToString("/", transform = FileUris::encodeSegment))
-                if (target.isA(".zfl") || target.isA(".zdl")) links?.add(Link(uri, target))
+                if (target.isA(".zfl") || target.isA(".zdl")) links?.add(Link(target))
             }
             SourceKind.ZFL -> host.zdlAlternatives(uri, text).map { group -> group.filter { it.isA(".zdl") }.map(::canonical) }.filter { it.isNotEmpty() }
-                .forEach { links?.add(Link(uri, it.first(), it.drop(1))) }
+                .forEach { links?.add(Link(it.first(), it.drop(1))) }
             else -> {}
-        }
-    }
-
-    /**
-     * `dsl-docs` resolves a link from the paths alone, so one that leaves the folder of the dossier file and comes back into it,
-     * as `../flows/a.zfl` when that folder is `flows`, does not lead to `a.zfl` there.
-     */
-    private fun checkWayBack(from: String, to: String) {
-        val target = Place.of(to)
-        if (target.shared(home) > target.shared(Place.of(from).parent)) {
-            problem(DossierProblemKind.LINK, "its link to ${pathOf(to)} comes back into the folder of the dossier file, which is not followed: put the dossier file in a folder above", pathOf(from))
         }
     }
 
@@ -194,19 +183,11 @@ internal class DossierFinder(private val dossier: String, private val folder: St
         private val SLICE = 4.milliseconds
         private const val USE_CASES = "use-cases"
         private val ORDER = listOf(SourceKind.USE_CASE, SourceKind.ZFL, SourceKind.ZDL, SourceKind.ADR, SourceKind.GLOSSARY)
-        private val LINK = Regex("(\\]\\()([^)\\s]*)(?=\\))")
+        private val LINK = Regex("\\]\\(([^)\\s]*)\\)")
 
         /** The workspace folder that holds [uri], the innermost one; its own folder when none does. */
         fun folderOf(uri: String, workspaceFolders: List<String>): String =
             workspaceFolders.filter { Place.of(uri).isInside(Place.of(it)) }.maxByOrNull { Place.of(it).segments.size } ?: uri.substringBeforeLast('/')
-
-        /** The links of a use case as `dsl-docs` reads them: it decodes `%20` only. */
-        private fun plainLinks(text: String): String = LINK.replace(text) { match ->
-            val href = match.groupValues[2]
-            val path = FileUris.decode(href.substringBefore('#'))
-            val plain = "://" !in href && path.none { it in "()#%" || it < ' ' }
-            if (plain) match.groupValues[1] + path.replace(" ", "%20") + href.substring(href.substringBefore('#').length) else match.value
-        }
     }
 }
 

@@ -9,6 +9,8 @@ import io.zenwave360.lsp.core.platform.FileUris
 import io.zenwave360.lsp.core.platform.InMemoryDocumentSessionStore
 import io.zenwave360.lsp.core.platform.LoaderDocumentReader
 import io.zenwave360.lsp.core.platform.ZenwaveLanguageServer
+import io.zenwave360.lsp.core.resource.AbsoluteHttpExchange
+import io.zenwave360.lsp.core.resource.ZenwaveResourceSettings
 import io.zenwave360.lsp.core.visualization.DocumentFailureKind
 import io.zenwave360.lsp.core.visualization.DocumentRequestException
 import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
@@ -57,12 +59,12 @@ class DossierRequestTest {
         }
     }
 
-    private fun TestScope.server(disk: Disk, vararg folders: String = arrayOf(WS)) = ZenwaveLanguageServer(
+    private fun TestScope.server(disk: Disk, vararg folders: String = arrayOf(WS), http: (String) -> String = { error("fetched $it") }) = ZenwaveLanguageServer(
         modules = listOf(ZdlLanguageModule(), ZflLanguageModule()),
         sessionStore = InMemoryDocumentSessionStore(),
         crossReferenceIndex = InMemoryCrossReferenceIndex(),
         documentReader = disk,
-        absoluteHttp = { url -> error("fetched $url") },
+        absoluteHttp = { url -> AbsoluteHttpExchange(200, null, http(url)) },
         workspaceDirectories = disk,
         indexScope = backgroundScope,
     ).also { it.startBackgroundIndex(folders.toList()) }
@@ -84,6 +86,8 @@ class DossierRequestTest {
         fun find(nodes: JsonArray): JsonObject? = nodes.map { it.jsonObject }.firstNotNullOfOrNull { if (it.text("id") == id) it else find(it.getValue("children").jsonArray) }
         return find(getValue("outline").jsonObject.getValue("parts").jsonArray)
     }
+
+    private val JsonObject.usedBy get() = getValue("usedBy").jsonArray.map { it.jsonPrimitive.content }
 
     private fun JsonObject.isChecked(id: String) = node(id)!!.getValue("checked").jsonPrimitive.boolean
 
@@ -149,7 +153,7 @@ class DossierRequestTest {
         assertEquals("file:///ws/orders/orders.zdl", answer.getValue("sources").jsonArray[4].jsonObject.text("uri"))
         assertEquals(emptyList(), answer.problems)
         assertTrue(answer.isChecked("use-cases/buy.md"))
-        assertEquals(listOf("use-cases/buy.md"), answer.node("business-flows/buy.zfl")!!.getValue("usedBy").jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(listOf("use-cases/buy.md"), answer.node("business-flows/buy.zfl#BuyFlow")!!.usedBy)
         assertContains(answer.getValue("document").jsonObject.text("content"), "createOrder")
     }
 
@@ -161,10 +165,17 @@ class DossierRequestTest {
     }
 
     @Test
-    fun aLinkBackIntoTheFolderOfTheDossierFileIsExplained() = runTest {
-        val answer = server(shop()).ask(uri = "$WS/business-flows/a.dossier.json")
-        assertEquals(listOf("../use-cases/buy.md", "buy.zfl", "../../orders/orders.zdl"), answer.paths())
-        assertEquals(1, answer.problems.count { it.startsWith("../use-cases/buy.md: its link to buy.zfl comes back into the folder") }, answer.problems.toString())
+    fun aLinkBackIntoTheFolderOfTheDossierFileIsFollowed() = runTest {
+        val disk = shop()
+        val near = server(disk).ask(uri = "$WS/business-flows/a.dossier.json")
+        assertEquals(listOf("../use-cases/buy.md", "buy.zfl", "../../orders/orders.zdl"), near.paths())
+        assertEquals(emptyList(), near.problems)
+        assertEquals(listOf("../use-cases/buy.md"), near.node("buy.zfl#BuyFlow")!!.usedBy)
+
+        disk.texts["file:///ws/orders/use-cases/pay.md"] = useCase("../orders.zdl#Order", title = "Pay")
+        val across = server(disk).ask(""","selection":{"files":["../architecture/business-flows/buy.zfl","use-cases/pay.md"]}""", "file:///ws/orders/a.dossier.json")
+        assertEquals(listOf("use-cases/pay.md", "../architecture/business-flows/buy.zfl", "orders.zdl"), across.paths())
+        assertEquals(emptyList(), across.problems)
     }
 
     @Test
@@ -208,6 +219,32 @@ class DossierRequestTest {
         val answer = server(disk).ask()
         assertEquals(listOf(order), answer.paths("ZDL"))
         assertEquals(emptyList(), answer.problems)
+    }
+
+    @Test
+    fun eachFlowReadsTheFirstZdlOfItsOwnListThatIsThere() = runTest {
+        val disk = shop()
+        disk.texts["$WS/business-flows/buy.zfl"] = zfl("\"../../orders/orders.zdl\", \"../../orders/old.zdl\"")
+        disk.texts["$WS/business-flows/rebuy.zfl"] = zfl("\"../../orders/old.zdl\", \"../../orders/orders.zdl\"", "RebuyFlow")
+        disk.texts["file:///ws/orders/old.zdl"] = zdl("Order")
+        disk.texts["$WS/use-cases/buy.md"] = useCase("../business-flows/rebuy.zfl#RebuyFlow")
+        val answer = server(disk).ask()
+        assertEquals(listOf(order, "../orders/old.zdl"), answer.paths("ZDL"))
+        assertEquals(emptyList(), answer.problems)
+        assertEquals(listOf("use-cases/buy.md"), answer.node("../orders/old.zdl")!!.usedBy)
+        assertEquals(emptyList(), answer.node(order)!!.usedBy)
+    }
+
+    @Test
+    fun aRemoteZdlOfAnAllowedDomainIsReadAndJoinedToItsFlow() = runTest {
+        val disk = shop()
+        disk.texts["$WS/business-flows/buy.zfl"] = zfl("\"https://example.com/orders.zdl\"")
+        val server = server(disk, http = { zdl("Order") })
+        server.applyResourceSettings(ZenwaveResourceSettings(allowedDomains = listOf("example.com")))
+        val answer = server.ask()
+        assertEquals(listOf("https://example.com/orders.zdl"), answer.paths("ZDL"))
+        assertEquals(emptyList(), answer.problems)
+        assertEquals(listOf("use-cases/buy.md"), answer.node("https://example.com/orders.zdl")!!.usedBy)
     }
 
     @Test
@@ -352,7 +389,7 @@ class DossierRequestTest {
 
         val unchecked = server.ask(""","document":false,"action":{"check":{"id":"use-cases/buy.md","checked":false}}""")
         assertFalse(unchecked.isChecked("use-cases/buy.md"))
-        assertFalse(unchecked.isChecked("business-flows/buy.zfl"))
+        assertFalse(unchecked.isChecked("business-flows/buy.zfl#BuyFlow"))
         // Nothing is kept: the next request starts from what the client sends.
         assertTrue(server.ask(""","document":false""").isChecked("use-cases/buy.md"))
         assertFalse(server.ask(""","document":false,"selection":${unchecked["selection"]}""").isChecked("use-cases/buy.md"))
@@ -369,10 +406,25 @@ class DossierRequestTest {
 
     @Test
     fun anElementThatNoLongerExistsIsAWarning() = runTest {
-        val items = """[{"id":"flows","checked":true,"items":[{"id":"business-flows/old.zfl","checked":true}]}]"""
+        val items = """[{"id":"flows","checked":true,"items":[{"id":"business-flows/old.zfl#OldFlow","checked":true}]}]"""
         val answer = server(shop()).ask(""","selection":{"items":$items}""")
         assertTrue(answer.problems.any { "no longer exists" in it }, answer.problems.toString())
-        assertTrue(answer.node("business-flows/buy.zfl")!!.getValue("new").jsonPrimitive.boolean)
+        assertTrue(answer.node("business-flows/buy.zfl#BuyFlow")!!.getValue("new").jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun theMarksOfTheSelectionGoBackAsTheyCame() = runTest {
+        val server = server(shop())
+        val checked = server.ask(""","document":false,"action":{"check":{"id":"business-flows/buy.zfl#BuyFlow","checked":false}}""").getValue("selection").jsonObject
+        assertContains(checked.toString(), """"byHand":true""")
+        val useCase = """"id":"use-cases/buy.md""""
+        val items = checked.getValue("items").toString().replace(useCase, """"new":true,$useCase""")
+        val answer = server.ask(""","document":false,"selection":{"items":$items,"ordered":true}""")
+        assertTrue(answer.node("use-cases/buy.md")!!.getValue("new").jsonPrimitive.boolean)
+        assertTrue(answer.node("business-flows/buy.zfl#BuyFlow")!!.getValue("byHand").jsonPrimitive.boolean)
+        val selection = answer.getValue("selection").jsonObject
+        assertTrue(selection.getValue("ordered").jsonPrimitive.boolean)
+        assertEquals(Json.parseToJsonElement(items), selection["items"])
     }
 
     @Test

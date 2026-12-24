@@ -111,7 +111,10 @@ exist or is empty. `document: false` skips the Markdown. The server finds the fi
 dossier file every `.zfl`, the `.md` of a `use-cases/` folder beside a folder with a `.zfl`, every `GLOSSARY.md` and `docs/adr/*.md`,
 skipping dot-directories, `node_modules`, `target`, `build` and `dist`; the ZDLs that the flows and the use cases name, also outside
 that folder; and `selection.files`. A document open in the editor goes before the file, and counts as found when it was never saved.
-Only `.zfl`, `.zdl` and `.md` files are read. `path` is relative to the folder of the dossier file, with `/`.
+Only `.zfl`, `.zdl` and `.md` files are read. `path` is relative to the folder of the dossier file, with `/`, and starts the ids of the elements: `business-flows/buy.zfl#BuyFlow`.
+
+The marks of the selection (`new`, `byHand` and `stale` of an item, `ordered`) are written by the server; send them back as they came.
+Leave `new` out of the file when saving it: from then on nothing is new.
 
 The worker, and any scheme but `file:`, has no folders to list and no files to read: there a dossier has the documents that are open,
 and `outline.problems` says so. A client that looks for the files itself opens them and sends their URIs in `candidates`, which are

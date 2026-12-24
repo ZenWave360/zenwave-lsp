@@ -1,6 +1,7 @@
 package io.zenwave360.lsp.core.dossier
 
 import io.zenwave360.language.docs.Dossier
+import io.zenwave360.language.docs.DossierAction
 import io.zenwave360.language.docs.DossierInput
 import io.zenwave360.language.docs.DossierOutline
 import io.zenwave360.language.docs.DossierPreset
@@ -35,7 +36,7 @@ internal class DossierRequest(params: String) {
 
     /** The files the client found, which go instead of listing the folders: a web client's server cannot list them. */
     val candidates: List<String>?
-    private val action: ((DossierInput) -> DossierSelection)?
+    private val action: DossierAction?
 
     init {
         val all = Json.parseToJsonElement(params) as? JsonObject ?: invalid("the params must be an object")
@@ -59,37 +60,32 @@ internal class DossierRequest(params: String) {
     }
 
     /** What the client asks for one element, or for the whole selection. */
-    private fun action(value: JsonElement): (DossierInput) -> DossierSelection {
+    private fun action(value: JsonElement): DossierAction {
         val (name, detail) = (value as? JsonObject)?.entries?.singleOrNull() ?: invalid("action must have one of check, full and preset")
-        fun change(flag: String, apply: (DossierInput, String, Boolean) -> DossierSelection): (DossierInput) -> DossierSelection {
+        fun change(flag: String, action: (String, Boolean) -> DossierAction): DossierAction {
             val fields = detail as? JsonObject ?: invalid("action.$name must be an object")
             val id = fields.string("action.$name", "id") ?: invalid("action.$name.id is required")
-            val on = fields.boolean("action.$name", flag) ?: invalid("action.$name.$flag is required")
-            return { apply(it, id, on) }
+            return action(id, fields.boolean("action.$name", flag) ?: invalid("action.$name.$flag is required"))
         }
         return when (name) {
-            "check" -> change("checked", docs::dossierCheck)
-            "full" -> change("full", docs::dossierFull)
-            "preset" -> decode(DossierPreset.serializer(), detail, "action.preset").let { preset -> { docs.dossierPreset(it, preset) } }
+            "check" -> change("checked", DossierAction::Check)
+            "full" -> change("full", DossierAction::Full)
+            "preset" -> DossierAction.Preset(decode(DossierPreset.serializer(), detail, "action.preset"))
             else -> invalid("action must have one of check, full and preset")
         }
     }
 
     /** The answer for [found], the files of the dossier, and [saved], the selection to use when the request has none. */
     suspend fun answer(found: DossierFiles, saved: DossierSelection): String {
-        val input = DossierInput(found.files.map { it.source }, saved, title, date, versions)
-        // The only thread of the JS server attends to others between these steps, each of which reads all the models.
+        val input = DossierInput(found.files.map { it.source }, saved, title, date, versions, found.base)
+        // The only thread of the JS server attends to others before the models are read.
         yieldToEventLoop()
-        val current = action?.let { input.copy(selection = it(input)) } ?: input
-        yieldToEventLoop()
-        val outline = docs.dossierOutline(current)
-        yieldToEventLoop()
-        val written = if (document) docs.dossier(current) else null
+        val result = docs.dossierRequest(input, action, document)
         fun with(problems: List<DossierProblem>) = found.problems + problems
         return buildJsonObject {
-            put("selection", Json.parseToJsonElement(current.selection.toJson()))
-            put("outline", JSON.encodeToJsonElement(DossierOutline.serializer(), outline.copy(problems = with(outline.problems))))
-            written?.let { put("document", JSON.encodeToJsonElement(Dossier.serializer(), it.copy(problems = with(it.problems)))) }
+            put("selection", Json.parseToJsonElement(result.selection.toJson()))
+            put("outline", JSON.encodeToJsonElement(DossierOutline.serializer(), result.outline.copy(problems = with(result.outline.problems))))
+            result.document?.let { put("document", JSON.encodeToJsonElement(Dossier.serializer(), it.copy(problems = with(it.problems)))) }
             put("sources", buildJsonArray {
                 found.files.forEach { file ->
                     add(buildJsonObject {
