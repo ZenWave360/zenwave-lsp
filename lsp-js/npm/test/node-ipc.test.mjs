@@ -3,10 +3,10 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, afterEach, before, describe, test } from 'node:test';
 import { createMessageConnection, IPCMessageReader, IPCMessageWriter } from 'vscode-jsonrpc/node.js';
 
@@ -30,6 +30,7 @@ const EXPECTED_CUSTOM_REQUESTS = [
   'zenwave/flowStateGraph',
   'zenwave/flowTrace',
   'zenwave/flowWalk',
+  'zenwave/dossier',
   'zenwave/conceptAt',
   'zenwave/workspaceStatus',
 ];
@@ -1436,6 +1437,74 @@ describe('Plugin catalogue (MP-R16) over Node IPC', { timeout: 120_000 }, () => 
     await start({ pluginCatalogue: 'not a catalogue' });
     assert.ok((await page()).includes(shippedSummary));
     assert.ok(server.logs.some((log) => log.message.includes('plugin catalogue')));
+  });
+});
+
+describe('zenwave/dossier (DOS-R23, DOS-R24) over Node IPC', { timeout: 120_000 }, () => {
+  let server;
+  let root;
+
+  before(async () => {
+    // A copy of Arcadia whose folders have spaces and accents. The same test is in ZenwaveLspWireTest.
+    root = mkdtempSync(join(tmpdir(), 'dossier español '));
+    cpSync(new URL('./fixtures/arcadia-dossier', import.meta.url), root, { recursive: true });
+    server = startServer(['--node-ipc']);
+    await server.connection.sendRequest('initialize', {
+      processId: process.pid, rootUri: null, capabilities: {},
+      workspaceFolders: [{ uri: uri('arcadia-editions-architecture'), name: 'architecture' }],
+    });
+    await server.connection.sendNotification('initialized', {});
+  });
+
+  after(() => {
+    if (server.child.exitCode === null) server.child.kill();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // As VS Code writes it: `file:///c%3A/...`, percent-encoded.
+  const uri = (path) => pathToFileURL(join(root, path)).href.replace(/^file:\/\/\/([A-Za-z]):/, (_, drive) => `file:///${drive.toLowerCase()}%3A`);
+  const file = 'arcadia-editions-architecture/arcadia.dossier.json';
+  const ask = (params) => server.connection.sendRequest('zenwave/dossier', { textDocument: { uri: uri(file) }, ...params });
+
+  test('finds the files, answers each action and keeps nothing', async () => {
+    const answer = await ask({ selection: { preset: 'architects' }, date: '2026-12-24' });
+    const api = ['orders-checkout', 'catalog-inventory', 'payments-processing', 'fulfillment-shipping', 'notifications-consumer', 'catalog-products'];
+    assert.deepEqual(answer.sources.map((source) => source.path), [
+      'use-cases/place-an-order.md', 'use-cases/put-a-product-on-sale.md', 'business-flows/place-order-flow.zfl',
+      ...api.map((name) => `../arcadia-editions-modulith-api/${name}-domain-model.zdl`),
+    ]);
+    for (const source of answer.sources) assert.ok(existsSync(fileURLToPath(source.uri)), source.uri);
+    assert.deepEqual(answer.outline.problems, []);
+    assert.ok(answer.document.content.includes('startOrderCheckout'));
+
+    const id = 'use-cases/place-an-order.md';
+    const checked = await ask({ document: false, action: { check: { id, checked: false } } });
+    assert.ok(!('document' in checked));
+    const useCase = (result) => result.outline.parts.find((part) => part.id === 'useCases').children.find((node) => node.id === id);
+    assert.equal(useCase(checked).checked, false);
+    assert.equal(useCase(await ask({ document: false })).checked, true, 'the file does not exist: the default');
+    assert.equal(useCase(await ask({ document: false, selection: checked.selection })).checked, false);
+  });
+
+  test('a use case that is open and was never saved is there', async () => {
+    const added = uri('arcadia-editions-architecture/use-cases/a new one.md');
+    await server.connection.sendNotification('textDocument/didOpen', {
+      textDocument: { uri: added, languageId: 'markdown', version: 1, text: '# A new one\n' },
+    });
+    assert.ok((await ask({ document: false })).sources.some((source) => source.path === 'use-cases/a new one.md'));
+    await server.connection.sendNotification('textDocument/didClose', { textDocument: { uri: added } });
+    assert.ok(!(await ask({ document: false })).sources.some((source) => source.path === 'use-cases/a new one.md'));
+  });
+
+  test('a file or a selection that cannot be read is an error with its reason', async () => {
+    writeFileSync(join(root, file), '{ not json');
+    const unreadable = await requestFailure(server, 'zenwave/dossier', { textDocument: { uri: uri(file) } });
+    assert.equal(unreadable.code, REQUEST_FAILED);
+    assert.equal(unreadable.data.kind, 'documentUnreadable');
+    const invalid = await requestFailure(server, 'zenwave/dossier', { textDocument: { uri: uri(file) }, selection: { version: 2 } });
+    assert.equal(invalid.code, INVALID_PARAMS);
+    assert.match(invalid.message, /version 2/);
+    assert.equal((await requestFailure(server, 'zenwave/dossier', {})).message, 'textDocument.uri is required');
   });
 });
 

@@ -1,0 +1,423 @@
+package io.zenwave360.lsp.core.dossier
+
+import io.zenwave360.lsp.core.contracts.DocumentRef
+import io.zenwave360.lsp.core.contracts.DocumentSnapshot
+import io.zenwave360.lsp.core.index.DirectoryEntry
+import io.zenwave360.lsp.core.index.WorkspaceDirectories
+import io.zenwave360.lsp.core.platform.DocumentReader
+import io.zenwave360.lsp.core.platform.FileUris
+import io.zenwave360.lsp.core.platform.InMemoryDocumentSessionStore
+import io.zenwave360.lsp.core.platform.LoaderDocumentReader
+import io.zenwave360.lsp.core.platform.ZenwaveLanguageServer
+import io.zenwave360.lsp.core.visualization.DocumentFailureKind
+import io.zenwave360.lsp.core.visualization.DocumentRequestException
+import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
+import io.zenwave360.lsp.core.xref.InMemoryCrossReferenceIndex
+import io.zenwave360.lsp.core.zdl.ZdlLanguageModule
+import io.zenwave360.lsp.core.zfl.ZflLanguageModule
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+private const val WS = "file:///ws/architecture"
+private const val DOSSIER = "$WS/shop.dossier.json"
+
+/** `zenwave/dossier`, spec:flows/dossier#dos-r4 #dos-r23 #dos-r24. */
+class DossierRequestTest {
+
+    private class Disk(vararg files: Pair<String, String>) : WorkspaceDirectories, DocumentReader {
+        val texts = files.toMap(mutableMapOf())
+        val reads = mutableListOf<String>()
+        val unreadable = mutableSetOf<String>()
+
+        override suspend fun entries(path: String): List<DirectoryEntry>? {
+            val prefix = path.trimEnd('/') + "/"
+            val below = texts.keys.map(LoaderDocumentReader::loaderLocation).filter { it.startsWith(prefix, ignoreCase = true) }.map { it.drop(prefix.length) }
+            if (below.isEmpty()) return null
+            return below.map { it.substringBefore('/') }.distinct().map { name -> DirectoryEntry(name, below.any { it.startsWith("$name/") }) }
+        }
+
+        override suspend fun read(uri: String): String {
+            reads += uri
+            if (uri in unreadable) throw IllegalStateException("access denied")
+            return texts.entries.firstOrNull { FileUris.key(it.key) == FileUris.key(uri) }?.value ?: throw IllegalStateException("$uri does not exist")
+        }
+    }
+
+    private fun TestScope.server(disk: Disk, vararg folders: String = arrayOf(WS)) = ZenwaveLanguageServer(
+        modules = listOf(ZdlLanguageModule(), ZflLanguageModule()),
+        sessionStore = InMemoryDocumentSessionStore(),
+        crossReferenceIndex = InMemoryCrossReferenceIndex(),
+        documentReader = disk,
+        absoluteHttp = { url -> error("fetched $url") },
+        workspaceDirectories = disk,
+        indexScope = backgroundScope,
+    ).also { it.startBackgroundIndex(folders.toList()) }
+
+    private fun ZenwaveLanguageServer.open(uri: String, text: String) = open(DocumentSnapshot(DocumentRef(uri, "", 1), text))
+
+    private suspend fun ZenwaveLanguageServer.ask(more: String = "", uri: String = DOSSIER): JsonObject =
+        Json.parseToJsonElement(dossier("""{"textDocument":{"uri":"$uri"}$more}""")).jsonObject
+
+    private fun JsonObject.paths(kind: String? = null) =
+        getValue("sources").jsonArray.map { it.jsonObject }.filter { kind == null || it.text("kind") == kind }.map { it.text("path") }
+
+    private fun JsonObject.text(name: String) = getValue(name).jsonPrimitive.content
+
+    private val JsonObject.problems: List<String>
+        get() = getValue("outline").jsonObject.getValue("problems").jsonArray.map { p -> p.jsonObject.let { "${it["source"]?.jsonPrimitive?.content}: ${it.text("message")}" } }
+
+    private fun JsonObject.node(id: String): JsonObject? {
+        fun find(nodes: JsonArray): JsonObject? = nodes.map { it.jsonObject }.firstNotNullOfOrNull { if (it.text("id") == id) it else find(it.getValue("children").jsonArray) }
+        return find(getValue("outline").jsonObject.getValue("parts").jsonArray)
+    }
+
+    private fun JsonObject.isChecked(id: String) = node(id)!!.getValue("checked").jsonPrimitive.boolean
+
+    private fun zdl(entity: String) = """
+        @aggregate entity $entity { code String }
+        service ${entity}Service for ($entity) { create$entity($entity) $entity withEvents ${entity}Created }
+        event ${entity}Created { code String }
+    """.trimIndent()
+
+    private fun zfl(zdl: String, name: String = "BuyFlow", entity: String = "Order") = """
+        systems {
+            @zdl($zdl) Shop { service ${entity}Service for ($entity) { commands: create$entity } }
+        }
+        flow $name {
+            @actor(Customer) start Buy { code String }
+            when Buy do create$entity { service Shop.${entity}Service emits ${entity}Created }
+            end { completed: ${entity}Created }
+        }
+    """.trimIndent()
+
+    private fun useCase(vararg links: String, title: String = "Buy") =
+        "# $title\n\n- **Actor:** Customer\n- **Goal:** get it\n- **Ends:**\n  - it is bought\n- **Model:** ${links.joinToString { "[it]($it)" }}\n"
+
+    private fun shop() = Disk(
+        "$WS/business-flows/buy.zfl" to zfl("\"../../orders/orders.zdl\""),
+        "$WS/use-cases/buy.md" to useCase("../business-flows/buy.zfl#BuyFlow"),
+        "file:///ws/orders/orders.zdl" to zdl("Order"),
+    )
+
+    private val order = "../orders/orders.zdl"
+
+    // ---- finding the files -------------------------------------------------------------------
+
+    @Test
+    fun theFilesAreFoundByConventionAndByTheirLinks() = runTest {
+        val disk = shop()
+        disk.texts += mapOf(
+            "$WS/use-cases/sell.md" to useCase("../../catalog/products.zdl#Product", title = "Sell"),
+            "$WS/use-cases/drafts/idea.md" to "# Not a use case",
+            "$WS/notes/use-cases/other.md" to "# No flows beside it",
+            "$WS/README.md" to "# Readme",
+            "$WS/GLOSSARY.md" to "| Identifier | Term | Definition |\n|---|---|---|\n| Order | Order | A purchase |\n",
+            "$WS/docs/adr/0001-one.md" to "# One",
+            "$WS/docs/guide.md" to "# Guide",
+            "$WS/more/flows/pay.zfl" to zfl("\"pay.zdl\"", "PayFlow", "Payment"),
+            "$WS/more/flows/pay.zdl" to zdl("Payment"),
+            "$WS/more/unused.zdl" to zdl("Unused"),
+            "file:///ws/catalog/products.zdl" to zdl("Product"),
+        )
+        for (skipped in listOf("node_modules/a", "build", "target", "dist", ".git")) disk.texts["$WS/$skipped/flows/no.zfl"] = zfl("\"no.zdl\"")
+
+        val answer = server(disk).ask()
+
+        assertEquals(
+            listOf(
+                "USE_CASE use-cases/buy.md", "USE_CASE use-cases/sell.md",
+                "ZFL business-flows/buy.zfl", "ZFL more/flows/pay.zfl",
+                "ZDL $order", "ZDL more/flows/pay.zdl", "ZDL ../catalog/products.zdl",
+                "ADR docs/adr/0001-one.md", "GLOSSARY GLOSSARY.md",
+            ),
+            answer.getValue("sources").jsonArray.map { it.jsonObject }.map { "${it.text("kind")} ${it.text("path")}" },
+        )
+        assertEquals("file:///ws/orders/orders.zdl", answer.getValue("sources").jsonArray[4].jsonObject.text("uri"))
+        assertEquals(emptyList(), answer.problems)
+        assertTrue(answer.isChecked("use-cases/buy.md"))
+        assertEquals(listOf("use-cases/buy.md"), answer.node("business-flows/buy.zfl")!!.getValue("usedBy").jsonArray.map { it.jsonPrimitive.content })
+        assertContains(answer.getValue("document").jsonObject.text("content"), "createOrder")
+    }
+
+    @Test
+    fun thePathsAreRelativeToTheFolderOfTheDossierFile() = runTest {
+        val answer = server(shop()).ask(uri = "$WS/docs/dossiers/a.dossier.json")
+        assertEquals(listOf("../../use-cases/buy.md", "../../business-flows/buy.zfl", "../../../orders/orders.zdl"), answer.paths())
+        assertEquals(emptyList(), answer.problems)
+    }
+
+    @Test
+    fun aLinkBackIntoTheFolderOfTheDossierFileIsExplained() = runTest {
+        val answer = server(shop()).ask(uri = "$WS/business-flows/a.dossier.json")
+        assertEquals(listOf("../use-cases/buy.md", "buy.zfl", "../../orders/orders.zdl"), answer.paths())
+        assertEquals(1, answer.problems.count { it.startsWith("../use-cases/buy.md: its link to buy.zfl comes back into the folder") }, answer.problems.toString())
+    }
+
+    @Test
+    fun windowsAndPercentEncodedAddressesGiveTheSamePathsAsOnLinux() = runTest {
+        fun disk(root: String) = Disk(
+            "$root/arquitectura espa\u00f1ola/flujos de negocio/comprar ya.zfl" to zfl("\"../../\u00f3rdenes api/\u00f3rdenes.zdl\""),
+            "$root/arquitectura espa\u00f1ola/use-cases/comprar.md" to useCase(
+                "../flujos%20de%20negocio/comprar%20ya.zfl#BuyFlow", "../../%C3%B3rdenes%20api/%C3%B3rdenes.zdl#Order", "../../\u00f3rdenes%20api/\u00f3rdenes.zdl#Order",
+            ),
+            "$root/\u00f3rdenes api/\u00f3rdenes.zdl" to zdl("Order"),
+        )
+        val folder = "arquitectura%20espa%C3%B1ola"
+        val linux = server(disk("file:///ws"), "file:///ws/$folder").ask(uri = "file:///ws/$folder/a.dossier.json")
+        assertEquals(listOf("use-cases/comprar.md", "flujos de negocio/comprar ya.zfl", "../\u00f3rdenes api/\u00f3rdenes.zdl"), linux.paths())
+        assertEquals(emptyList(), linux.problems)
+        assertEquals("file:///ws/%C3%B3rdenes%20api/%C3%B3rdenes.zdl", linux.getValue("sources").jsonArray[2].jsonObject.text("uri"))
+
+        for ((sent, opened) in listOf("file:///c%3A/ws" to "file:///c%3A/ws", "file:///C:/ws" to "file:///c%3A/ws")) {
+            val windows = server(disk("file:///c:/ws"), "$opened/$folder").ask(uri = "$sent/$folder/a.dossier.json")
+            assertEquals(linux.paths(), windows.paths())
+            assertEquals(linux["outline"], windows["outline"])
+            assertEquals(linux["document"], windows["document"])
+            assertEquals("file:///c:/ws/%C3%B3rdenes%20api/%C3%B3rdenes.zdl", windows.getValue("sources").jsonArray[2].jsonObject.text("uri"))
+        }
+    }
+
+    @Test
+    fun onlyTheWorkspaceFolderOfTheDossierFileIsListed() = runTest {
+        val disk = shop()
+        disk.texts["file:///ws/other/flows/other.zfl"] = zfl("\"other.zdl\"")
+        assertEquals(listOf("business-flows/buy.zfl"), server(disk, "file:///ws/other", WS).ask().paths("ZFL"))
+        assertEquals(listOf("business-flows/buy.zfl"), server(disk, "file:///ws", WS).ask().paths("ZFL"), "the innermost one")
+        assertEquals(listOf("../other/flows/other.zfl", "business-flows/buy.zfl"), server(disk, "file:///ws").ask().paths("ZFL"))
+        assertEquals(listOf("business-flows/buy.zfl"), server(disk, "file:///elsewhere").ask().paths("ZFL"), "its own folder when no workspace folder has it")
+    }
+
+    @Test
+    fun theFirstZdlOfAListThatIsThereIsTheOneRead() = runTest {
+        val disk = shop()
+        disk.texts["$WS/business-flows/buy.zfl"] = zfl("\"../../missing/orders.zdl\", \"../../orders/orders.zdl\", \"https://example.com/orders.zdl\"")
+        val answer = server(disk).ask()
+        assertEquals(listOf(order), answer.paths("ZDL"))
+        assertEquals(emptyList(), answer.problems)
+    }
+
+    @Test
+    fun aRemoteZdlOutsideTheAllowedDomainsIsNotFetched() = runTest {
+        val disk = shop()
+        disk.texts["$WS/business-flows/buy.zfl"] = zfl("\"https://example.com/orders.zdl\"")
+        val answer = server(disk).ask()
+        assertEquals(emptyList(), answer.paths("ZDL"))
+        assertEquals(1, answer.problems.count { "https://example.com/orders.zdl" in it }, answer.problems.toString())
+    }
+
+    @Test
+    fun aModelOfAMissingSiblingRepositoryIsOneWarning() = runTest {
+        val disk = shop()
+        disk.texts -= "file:///ws/orders/orders.zdl"
+        val answer = server(disk).ask()
+        assertEquals(listOf("use-cases/buy.md", "business-flows/buy.zfl"), answer.paths())
+        assertEquals(listOf("business-flows/buy.zfl"), answer.problems.filter { "orders.zdl" in it }.map { it.substringBefore(':') })
+    }
+
+    @Test
+    fun aFlowThatAUseCaseLinksInAnotherRepositoryBringsItsZdl() = runTest {
+        val disk = shop()
+        disk.texts["$WS/use-cases/buy.md"] = useCase("../../payments/flows/pay.zfl#PayFlow")
+        disk.texts["file:///ws/payments/flows/pay.zfl"] = zfl("\"../pay.zdl\"", "PayFlow", "Payment")
+        disk.texts["file:///ws/payments/pay.zdl"] = zdl("Payment")
+        val answer = server(disk).ask()
+        assertEquals(listOf("business-flows/buy.zfl", "../payments/flows/pay.zfl"), answer.paths("ZFL"))
+        assertEquals(listOf(order, "../payments/pay.zdl"), answer.paths("ZDL"))
+        assertEquals(emptyList(), answer.problems)
+    }
+
+    @Test
+    fun theFilesAddedByHandAreReadOnce() = runTest {
+        val disk = shop()
+        disk.texts += mapOf(
+            "$WS/docs/lend a book.md" to useCase("../../lending/loans.zdl#Loan", title = "Lend"),
+            "file:///ws/lending/loans.zdl" to zdl("Loan"),
+            "file:///ws/lending/docs/adr/0002.md" to "# Two",
+        )
+        val files = """["docs/lend a book.md","use-cases/buy.md","../lending/loans.zdl","../lending/docs/adr/0002.md","gone.zdl","api.yml","https://example.com/a.zdl"]"""
+        val answer = server(disk).ask(""","selection":{"files":$files}""")
+        assertEquals(listOf("use-cases/buy.md", "docs/lend a book.md"), answer.paths("USE_CASE"))
+        assertEquals(listOf(order, "../lending/loans.zdl"), answer.paths("ZDL"))
+        assertEquals(listOf("../lending/docs/adr/0002.md"), answer.paths("ADR"))
+        val unread = "a dossier only reads .zfl, .zdl and .md files, by their relative path"
+        assertEquals(listOf("api.yml: $unread", "https://example.com/a.zdl: $unread", "gone.zdl: the file does not exist"), answer.problems)
+        assertEquals(Json.parseToJsonElement(files), answer.getValue("selection").jsonObject["files"])
+    }
+
+    @Test
+    fun noOtherKindOfFileIsEverRead() = runTest {
+        val disk = shop()
+        val secrets = listOf("file:///ws/secret.pem", "file:///ws/.env", "file:///ws/api.yml")
+        secrets.forEach { disk.texts[it] = "secret" }
+        disk.texts["$WS/business-flows/buy.zfl"] = zfl("\"../../secret.pem#.zdl\", \"../../.env\"")
+        disk.texts["$WS/use-cases/buy.md"] = useCase("../../secret.pem", "../../secret.pem?.zdl", "../../api.yml#x.zdl", "file:///ws/secret.pem")
+        val server = server(disk)
+        server.ask(""","selection":{"files":["../secret.pem","../.env","../secret.pem#.zdl","../secret.pem%23.zdl"]}""")
+        assertEquals(emptyList(), disk.reads.filter { uri -> LoaderDocumentReader.loaderLocation(uri).let { path -> listOf(".zfl", ".zdl", ".md").none(path::endsWith) } })
+    }
+
+    @Test
+    fun aFileThatCannotBeReadIsAProblem() = runTest {
+        val disk = shop()
+        disk.unreadable += "$WS/use-cases/buy.md"
+        assertContains(server(disk).ask().problems, "use-cases/buy.md: the file cannot be read")
+    }
+
+    // ---- the editor --------------------------------------------------------------------------
+
+    @Test
+    fun theTextOfTheEditorGoesBeforeTheOneOnDisk() = runTest {
+        val server = server(shop())
+        server.open("file:///ws/orders/orders.zdl", zdl("Order") + "\nevent OrderLost { code String }")
+        server.open("$WS/use-cases/return.md", useCase("../business-flows/buy.zfl#BuyFlow", title = "Return it"))
+        server.open("$WS/business-flows/new.zfl", zfl("\"new.zdl\"", "NewFlow"))
+        server.open("$WS/build/flows/no.zfl", zfl("\"new.zdl\"", "NoFlow"))
+        val answer = server.ask()
+        assertTrue(answer.node("$order#events.OrderLost") != null)
+        assertEquals(listOf("use-cases/buy.md", "use-cases/return.md"), answer.paths("USE_CASE"), "one that was never saved")
+        assertEquals(listOf("business-flows/buy.zfl", "business-flows/new.zfl"), answer.paths("ZFL"))
+        assertContains(answer.getValue("document").jsonObject.text("content"), "Return it")
+
+        server.close("$WS/use-cases/return.md")
+        assertEquals(listOf("use-cases/buy.md"), server.ask().paths("USE_CASE"))
+    }
+
+    @Test
+    fun withoutASelectionTheTextOfTheFileIsUsedOpenOrSaved() = runTest {
+        val disk = shop()
+        val server = server(disk)
+        fun preset(answer: JsonObject) = answer.getValue("selection").jsonObject.text("preset")
+        assertEquals("stakeholders", preset(server.ask()), "the file does not exist yet")
+        disk.texts[DOSSIER] = """{"preset":"architects","version":1}"""
+        assertEquals("architects", preset(server.ask()))
+        server.open(DOSSIER, """{"preset":"stakeholders"}""")
+        assertEquals("stakeholders", preset(server.ask()))
+        assertEquals("architects", preset(server.ask(""","selection":{"preset":"architects"}""")))
+        server.change(DOSSIER, " \n", 2)
+        assertEquals("stakeholders", preset(server.ask()), "an empty file")
+    }
+
+    @Test
+    fun withoutFoldersToListTheOpenDocumentsAndTheCandidatesAreFound() = runTest {
+        val web = "vscode-vfs://github/shop/architecture"
+        val server = server(Disk(), web)
+        val dossier = "$web/a.dossier.json"
+        val unlisted = "null: the folders cannot be listed here, so only the files that are open, added by hand or named by others are found"
+        assertEquals(DocumentFailureKind.DOCUMENT_UNREADABLE, assertFailsWith<DocumentRequestException> { server.ask(uri = dossier) }.kind, "it may exist: the default is not taken for it")
+        assertEquals(listOf(unlisted), server.ask(""","selection":{}""", dossier).problems)
+
+        server.open("$web/flows/buy.zfl", zfl("\"../orders.zdl\""))
+        server.open("$web/orders.zdl", zdl("Order"))
+        server.open("$web/use-cases/buy.md", useCase("../flows/buy.zfl#BuyFlow"))
+        val answer = server.ask(""","selection":{}""", dossier)
+        assertEquals(listOf("use-cases/buy.md", "flows/buy.zfl", "orders.zdl"), answer.paths())
+        assertEquals("$web/orders.zdl", answer.getValue("sources").jsonArray[2].jsonObject.text("uri"))
+        assertEquals(listOf(unlisted), answer.problems)
+
+        val candidates = """["$web/flows/buy.zfl","$web/use-cases/buy.md","$web/use-cases/closed.md","$web/node_modules/flows/a.zfl","$web/README.md"]"""
+        val found = server.ask(""","selection":{},"candidates":$candidates""", dossier)
+        assertEquals(answer.paths(), found.paths())
+        assertEquals(listOf("use-cases/closed.md: the file cannot be read"), found.problems)
+    }
+
+    @Test
+    fun theCandidatesGoInsteadOfListingTheFolders() = runTest {
+        val disk = shop()
+        assertEquals(listOf("business-flows/buy.zfl", order), server(disk).ask(""","candidates":["$WS/business-flows/buy.zfl"]""").paths())
+        assertEquals(emptyList(), server(disk).ask(""","candidates":[]""").problems)
+    }
+
+    // ---- the request -------------------------------------------------------------------------
+
+    @Test
+    fun eachActionGivesTheSelectionAfterIt() = runTest {
+        val server = server(shop())
+        val first = server.ask(""","document":false""")
+        assertNull(first["document"])
+        assertNull(first.getValue("selection").jsonObject["items"], "the one of the preset, as it was sent")
+
+        val unchecked = server.ask(""","document":false,"action":{"check":{"id":"use-cases/buy.md","checked":false}}""")
+        assertFalse(unchecked.isChecked("use-cases/buy.md"))
+        assertFalse(unchecked.isChecked("business-flows/buy.zfl"))
+        // Nothing is kept: the next request starts from what the client sends.
+        assertTrue(server.ask(""","document":false""").isChecked("use-cases/buy.md"))
+        assertFalse(server.ask(""","document":false,"selection":${unchecked["selection"]}""").isChecked("use-cases/buy.md"))
+
+        val full = server.ask(""","action":{"full":{"id":"$order","full":true}},"selection":${unchecked["selection"]}""")
+        assertTrue(full.node(order)!!.getValue("full").jsonPrimitive.boolean)
+        assertTrue(full.isChecked("$order#events.OrderCreated"))
+        assertContains(full.getValue("document").jsonObject.text("content"), "OrderCreated")
+
+        val architects = server.ask(""","document":false,"action":{"preset":"architects"}""")
+        assertEquals("architects", architects.getValue("selection").jsonObject.text("preset"))
+        assertEquals("useCases,flows,blueprints,adrs,glossary", architects.getValue("outline").jsonObject.getValue("parts").jsonArray.joinToString(",") { it.jsonObject.text("id") })
+    }
+
+    @Test
+    fun anElementThatNoLongerExistsIsAWarning() = runTest {
+        val items = """[{"id":"flows","checked":true,"items":[{"id":"business-flows/old.zfl","checked":true}]}]"""
+        val answer = server(shop()).ask(""","selection":{"items":$items}""")
+        assertTrue(answer.problems.any { "no longer exists" in it }, answer.problems.toString())
+        assertTrue(answer.node("business-flows/buy.zfl")!!.getValue("new").jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun theTitleTheDateAndTheVersionsAreInTheDocument() = runTest {
+        val versions = """[{"repository":"architecture","commit":"a38d14e","uncommitted":true,"later":1}]"""
+        val content = server(shop()).ask(""","title":"The shop","date":"2026-12-24","versions":$versions""").getValue("document").jsonObject.text("content")
+        for (text in listOf("The shop", "2026-12-24", "a38d14e", "Draft")) assertContains(content, text)
+    }
+
+    @Test
+    fun malformedParamsAreRefusedWithAReason() = runTest {
+        val server = server(shop())
+        val cases = mapOf(
+            ""","selection":[]""" to "the selection cannot be read: a dossier file is a JSON object",
+            ""","selection":{"version":2}""" to "version 2",
+            ""","selection":{"preset":"managers"}""" to "the selection cannot be read",
+            ""","action":{}""" to "action must have one of check, full and preset",
+            ""","action":{"preset":"architects","full":{"id":"a","full":true}}""" to "action must have one of check, full and preset",
+            ""","action":{"remove":{}}""" to "action must have one of check, full and preset",
+            ""","action":{"check":{"checked":true}}""" to "action.check.id is required",
+            ""","action":{"check":{"id":"a","checked":"true"}}""" to "action.check.checked must be a boolean",
+            ""","action":{"full":{"id":"a"}}""" to "action.full.full is required",
+            ""","action":{"preset":"managers"}""" to "action.preset cannot be read",
+            ""","document":"no"""" to "document must be a boolean",
+            ""","title":7""" to "title must be a string",
+            ""","versions":[{}]""" to "versions cannot be read",
+            ""","candidates":[7]""" to "candidates must be an array of strings",
+        )
+        for ((params, reason) in cases) assertContains(assertFailsWith<InvalidRequestParamsException>(params) { server.ask(params) }.message!!, reason)
+        for (params in listOf("null", "[]", "{}", """{"textDocument":{"uri":7}}""")) assertFailsWith<InvalidRequestParamsException>(params) { server.dossier(params) }
+        server.ask(""","selection":null,"action":null,"title":null,"date":null,"versions":null,"document":null,"candidates":null""")
+    }
+
+    @Test
+    fun aDossierFileThatCannotBeReadIsAnErrorWithTheReason() = runTest {
+        val disk = shop()
+        val server = server(disk)
+        suspend fun failure(uri: String = DOSSIER) = assertFailsWith<DocumentRequestException> { server.ask(uri = uri) }
+        for ((text, reason) in listOf("{ not json" to "JSON", "[]" to "a dossier file is a JSON object", """{"version":2}""" to "version 2")) {
+            disk.texts[DOSSIER] = text
+            assertEquals(DocumentFailureKind.DOCUMENT_UNREADABLE, failure().kind)
+            assertContains(failure().message!!, reason)
+        }
+        disk.unreadable += DOSSIER
+        assertEquals(DocumentFailureKind.DOCUMENT_UNREADABLE, failure().kind)
+        assertEquals(DocumentFailureKind.UNSUPPORTED_DOCUMENT, failure("$WS/package.json").kind)
+    }
+}

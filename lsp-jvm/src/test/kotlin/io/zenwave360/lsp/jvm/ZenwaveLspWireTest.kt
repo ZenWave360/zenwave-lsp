@@ -978,6 +978,44 @@ class ZenwaveLspWireTest {
         assertEquals("documentNotFound", data!!.asJsonObject["kind"].asString)
     }
 
+    /** DOS-R23, DOS-R24, on a copy of Arcadia whose folders have spaces and accents. The same test is in node-ipc.test.mjs. */
+    @Test
+    fun aDossierIsFoundReadAndAnsweredFromTheFilesOnDisk() {
+        val root = java.nio.file.Files.createTempDirectory("dossier espa\u00f1ol")
+        java.io.File("../lsp-js/npm/test/fixtures/arcadia-dossier").copyRecursively(root.toFile())
+        val architecture = root.resolve("arcadia-editions-architecture")
+        // As VS Code writes it: `file:///c%3A/...`, percent-encoded.
+        fun uri(path: java.nio.file.Path) = path.toUri().toASCIIString().replace(Regex("^file:///([A-Za-z]):/")) { "file:///${it.groupValues[1].lowercase()}%3A/" }.trimEnd('/')
+        request("initialize", """{"processId":null,"rootUri":null,"workspaceFolders":[{"uri":"${uri(architecture)}","name":"architecture"}],"capabilities":{}}""")
+        val file = architecture.resolve("arcadia.dossier.json")
+        val dossier = """"textDocument":{"uri":"${uri(file)}"}"""
+
+        val answer = request("zenwave/dossier", """{$dossier,"selection":{"preset":"architects"},"date":"2026-12-24"}""").asJsonObject
+        val api = "../arcadia-editions-modulith-api"
+        assertEquals(
+            listOf("use-cases/place-an-order.md", "use-cases/put-a-product-on-sale.md", "business-flows/place-order-flow.zfl") +
+                listOf("orders-checkout", "catalog-inventory", "payments-processing", "fulfillment-shipping", "notifications-consumer", "catalog-products").map { "$api/$it-domain-model.zdl" },
+            answer["sources"].asJsonArray.map { it.asJsonObject["path"].asString },
+        )
+        answer["sources"].asJsonArray.forEach { assertTrue(java.nio.file.Files.exists(java.nio.file.Path.of(java.net.URI(it.asJsonObject["uri"].asString))), it.toString()) }
+        assertEquals(0, answer["outline"].asJsonObject["problems"].asJsonArray.size(), answer["outline"].asJsonObject["problems"].toString())
+        assertTrue("startOrderCheckout" in answer["document"].asJsonObject["content"].asString)
+
+        val checked = request("zenwave/dossier", """{$dossier,"document":false,"action":{"check":{"id":"use-cases/place-an-order.md","checked":false}}}""").asJsonObject
+        assertFalse(checked.has("document"))
+        assertTrue(checked["selection"].asJsonObject.has("items"))
+
+        java.nio.file.Files.writeString(file, "{ not json")
+        val (code, data) = requestError("zenwave/dossier", "{$dossier}")
+        assertEquals(-32803, code)
+        assertEquals("documentUnreadable", data!!.asJsonObject["kind"].asString)
+        val invalid = errorOf("zenwave/dossier", """{$dossier,"selection":{"version":2}}""")
+        assertEquals(-32602, invalid["code"].asInt)
+        assertTrue("version 2" in invalid["message"].asString, invalid.toString())
+        assertEquals("textDocument.uri is required", errorOf("zenwave/dossier", "{}")["message"].asString)
+        root.toFile().deleteRecursively()
+    }
+
     @Test
     fun definitionToAnApiDocumentWithNoRangeReachesTheClientAtTheStartOfTheFile() {
         initialize()

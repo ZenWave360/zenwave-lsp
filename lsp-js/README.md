@@ -73,6 +73,7 @@ hover, definition, references, document symbols and formatting. `capabilities.ex
 | `zenwave/flowTrace` | `{ textDocument: { uri }, flow?: string, start?: string, finding?: { check: string, line: number, subject?: string }, stateId?: string, semantics?, checks? }` | `{ mermaid, start, trace }`: a Mermaid `sequenceDiagram` (FX-R12) and its steps (as the `trace` of FX-R7). With `finding` (a finding of the result of `zenwave/flowExploration`: its `check` and `range.line`, and `subject` when several share them) it is the finding's trace with the last step marked with the check; with `stateId` (a node of the state graph) it is the shortest trace to that state, unmarked. Exactly one of the two. `flow` is needed when the document has several flows, `start` when the flow has several starts. `semantics` and `checks` are those of `zenwave/flowExploration`; a request with the same document version, ZDLs, flow, semantics and checks as the last check reuses its exploration instead of exploring again. `-32602` for an unknown finding or state, a finding with no trace, both or neither given, or a malformed param |
 | `textDocument/inlayHint` (standard LSP, `inlayHintProvider`) | `{ textDocument: { uri }, range }` | for a ZFL, `may fail: A, B` at the end of each `call … returns` line that is not async, the errors of the union its ZDL method declares (ZFL-X6), one hint per line: `[{ position, label, tooltip, paddingLeft }]` |
 | `zenwave/flowWalk` | `{ textDocument: { uri }, flow?: string }` | The walk of a flow over the lifecycles of its view (FV-R4, FV-R5), for FV-R8 and FV-R9: `{ flow, variants: [{ variantId, title, failing, findings, boundReached }], endLines: [{ line, outcome, members: [{ member, expected, atRest, reachesExpected, failingVariants }] }] }`. `variantId` is the EF-R25 variant id of `zenwave/eventFlowViews`, `line` is 1-based, a finding is `{ check, severity, message, line, member, command, states }`. A flow without a view has no variants and no end lines. `flow` is needed when the document has several flows; the ZDLs and the reuse of the last check are those of `zenwave/flowExploration`. `-32602` for an unknown flow or a malformed param |
+| `zenwave/dossier` | `{ textDocument: { uri }, selection?, action?: { check: { id, checked } } \| { full: { id, full } } \| { preset }, title?: string, date?: string, versions?: { repository, tag?, commit?, uncommitted? }[], document?: boolean, candidates?: string[] }` | The dossier of a `*.dossier.json` file (DOS-R24), which may not exist yet: `{ selection, outline: { parts, problems }, document?: { content, problems }, sources: { path, uri, kind }[] }`, the shapes of `dsl-docs`. `selection` is the one after `action`; the server keeps nothing. See below |
 
 Architecture manifests use `artifacts`, `docs`, and `consumers` grouping kinds; resource entries use the non-colliding
 `artifact` or `doc` kind, with the manifest artifact type or docs key in `uiHints.type` or `uiHints.key`. Consumer entries
@@ -102,6 +103,22 @@ defaults to `ALT_BLOCKS`. Null properties are omitted from every result.
 
 For a ZDL, `mode: "diagrams"` returns only individual `MERMAID` diagrams. Every representation has a `group` of
 `Services`, `Aggregates`, `State Machines`, `Events`, `Commands` or `Unused entities and enums`; absent kinds have no representation.
+
+### Dossier
+
+Without `selection`, `zenwave/dossier` uses the text of the dossier file, open or on disk, and the default one when the file does not
+exist or is empty. `document: false` skips the Markdown. The server finds the files (DOS-R23): in the workspace folder that holds the
+dossier file every `.zfl`, the `.md` of a `use-cases/` folder beside a folder with a `.zfl`, every `GLOSSARY.md` and `docs/adr/*.md`,
+skipping dot-directories, `node_modules`, `target`, `build` and `dist`; the ZDLs that the flows and the use cases name, also outside
+that folder; and `selection.files`. A document open in the editor goes before the file, and counts as found when it was never saved.
+Only `.zfl`, `.zdl` and `.md` files are read. `path` is relative to the folder of the dossier file, with `/`.
+
+The worker, and any scheme but `file:`, has no folders to list and no files to read: there a dossier has the documents that are open,
+and `outline.problems` says so. A client that looks for the files itself opens them and sends their URIs in `candidates`, which are
+taken instead of listing the folders.
+
+Malformed params, a `selection` that cannot be read included, are `-32602` with the reason. A dossier file that cannot be read is
+`-32803` `documentUnreadable`, and one with another extension `unsupportedDocument`.
 
 ### Plugin catalogue
 

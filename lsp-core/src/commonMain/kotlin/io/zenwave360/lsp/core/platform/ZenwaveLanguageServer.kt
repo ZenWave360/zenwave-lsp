@@ -1,6 +1,10 @@
 package io.zenwave360.lsp.core.platform
 
+import io.zenwave360.language.docs.DossierSelection
 import io.zenwave360.lsp.core.catalogue.PluginCatalogues
+import io.zenwave360.lsp.core.dossier.DossierFinder
+import io.zenwave360.lsp.core.dossier.DossierHost
+import io.zenwave360.lsp.core.dossier.DossierRequest
 import io.zenwave360.lsp.core.contracts.CodeAction
 import io.zenwave360.lsp.core.contracts.CompletionItem
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
@@ -85,8 +89,8 @@ class ZenwaveLanguageServer(
      * this at the client log; a test collects the line by passing its own.
      */
     var log: (String) -> Unit = {},
-    /** Lists local directories for the background reference index (NAV-R20). */
-    workspaceDirectories: WorkspaceDirectories = platformWorkspaceDirectories(),
+    /** Lists local directories for the background reference index (NAV-R20) and the files of a dossier. */
+    private val workspaceDirectories: WorkspaceDirectories = platformWorkspaceDirectories(),
     /** Where the background reference index runs. */
     indexScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     indexSettings: BackgroundIndexSettings = BackgroundIndexSettings(),
@@ -239,7 +243,14 @@ class ZenwaveLanguageServer(
      * supported languages, skipping dot-directories, `node_modules`, `target` and `build`; at most
      * [BackgroundIndexSettings.maxFiles] in the first pass. Returns at once. Open documents index themselves.
      */
-    fun startBackgroundIndex(workspaceFolders: List<String>) = indexer.start(workspaceFolders)
+    fun startBackgroundIndex(workspaceFolders: List<String>) {
+        this.workspaceFolders = workspaceFolders
+        indexer.start(workspaceFolders)
+    }
+
+    /** The folders the client opened, as it named them. */
+    @Volatile
+    private var workspaceFolders: List<String> = emptyList()
 
     /**
      * Files created, changed or deleted on disk, from `workspace/didChangeWatchedFiles`. An open document is never
@@ -457,6 +468,58 @@ class ZenwaveLanguageServer(
     suspend fun flowWalk(uri: String, flow: String? = null): String {
         val inputs = zflForFlowRequest(uri)
         return io.zenwave360.lsp.core.zfl.ZflWalkViews.toJson(inputs.module.keptWhileOpen(uri) { inputs.module.walk(inputs.snapshot, inputs.entry.parsedArtifact, inputs.related, flow) })
+    }
+
+    /**
+     * `zenwave/dossier` (spec:flows/dossier#dos-r24): the selection, the outline and the document of a dossier file, which may not
+     * exist yet, with the files they come from. [params] and the answer are the JSON of the request; nothing is kept of either.
+     *
+     * @throws InvalidRequestParamsException for malformed params, a selection that cannot be read included
+     * @throws DocumentRequestException when the request has no selection and the dossier file cannot be read
+     */
+    suspend fun dossier(params: String): String {
+        val request = DossierRequest(params)
+        val uri = request.uri
+        if (!uri.substringBefore('#').endsWith(".dossier.json")) {
+            throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri is not a .dossier.json file")
+        }
+        val selection = request.selection ?: savedDossier(uri)
+        val files = DossierFinder(uri, DossierFinder.folderOf(uri, workspaceFolders), dossierHost).find(selection.files, request.candidates)
+        return request.answer(files, selection)
+    }
+
+    /** The selection a dossier file has; the default one when it does not exist or is empty. */
+    private suspend fun savedDossier(uri: String): DossierSelection {
+        fun unreadable(reason: String): Nothing = throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "$uri cannot be read: $reason")
+        val text = when (val read = dossierHost.read(uri)) {
+            is ClosedRead.Text -> read.text
+            ClosedRead.Missing -> ""
+            // Not the default: a client would write it over what the file has.
+            ClosedRead.Failed -> unreadable("it is not open and the server cannot open it")
+        }
+        if (text.isBlank()) return DossierSelection()
+        return try {
+            DossierSelection.fromJson(text)
+        } catch (e: IllegalArgumentException) {
+            unreadable(DossierRequest.firstLine(e))
+        }
+    }
+
+    private val dossierHost = object : DossierHost {
+        override val directories get() = workspaceDirectories
+
+        override fun openDocuments() = sessionStore.getAll().map { it.ref.uri }
+
+        override suspend fun read(uri: String): ClosedRead = sessionStore.get(uri)?.let { ClosedRead.Text(it.text) }
+            // A `@zdl` may name a `zenwave:` or an allowed `http(s)` address, read as for the other requests about a flow.
+            ?: if (uri.startsWith("file:")) readClosedFile(uri) else readUnopened(uri)?.let { ClosedRead.Text(it) } ?: ClosedRead.Failed
+
+        override fun zdlAlternatives(uri: String, text: String): List<List<String>> {
+            val snapshot = sessionStore.get(uri)
+            val entry = if (snapshot != null) getOrBuildCacheEntry(snapshot) else buildCacheEntry(DocumentSnapshot(DocumentRef(uri, "", UNOPENED_VERSION), text))
+            if (entry.processingFailure != null) return emptyList()
+            return entry.module?.linkAlternatives(snapshot ?: DocumentSnapshot(DocumentRef(uri, "", UNOPENED_VERSION), text), entry.parsedArtifact).orEmpty()
+        }
     }
 
     private class FlowRequestInputs(

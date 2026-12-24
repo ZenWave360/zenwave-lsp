@@ -53,6 +53,7 @@ object WorkspaceFileRules {
 internal class WorkspaceScanner(
     private val directories: WorkspaceDirectories,
     private val extensions: Set<String>,
+    private val skips: (String) -> Boolean = WorkspaceFileRules::skipsDirectory,
 ) {
     suspend fun scan(folderUri: String, tick: suspend () -> Unit): List<String> {
         val root = LoaderDocumentReader.loaderLocation(folderUri).trimEnd('/', '\\')
@@ -68,7 +69,7 @@ internal class WorkspaceScanner(
                 val childPath = "$path/${entry.name}"
                 val childUri = "$uri/${WorkspaceFileRules.encodeSegment(entry.name)}"
                 if (entry.isDirectory) {
-                    if (!WorkspaceFileRules.skipsDirectory(entry.name)) pending.add(childPath to childUri)
+                    if (!skips(entry.name)) pending.add(childPath to childUri)
                 } else if (WorkspaceFileRules.hasSupportedExtension(entry.name, extensions)) {
                     found += childUri
                 }
