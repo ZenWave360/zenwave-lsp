@@ -249,6 +249,11 @@ class ZenwaveJsLanguageServer(
                 JSON.parse<dynamic>(server.flowWalk(uri, flow))
             }
         }
+        registerCustomRequest(ZenwaveCustomRequests.DOSSIER) { params ->
+            answer {
+                JSON.parse<dynamic>(server.dossier(if (isPresent(params)) JSON.stringify(params) else "null"))
+            }
+        }
         registerCustomRequest(ZenwaveCustomRequests.CONCEPT_AT) { params ->
             answer {
                 val uri = stringOrNull(if (isPresent(params)) params.uri else null)

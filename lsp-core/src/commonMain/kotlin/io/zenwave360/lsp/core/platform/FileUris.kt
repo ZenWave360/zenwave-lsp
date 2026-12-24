@@ -60,7 +60,7 @@ object FileUris {
         }
     }
 
-    private fun decode(value: String): String {
+    internal fun decode(value: String): String {
         if ('%' !in value) return value
         val bytes = ArrayList<Byte>(value.length)
         var index = 0
