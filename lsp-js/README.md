@@ -158,7 +158,7 @@ counts. Every `file` in the answer is a URI: a `file:` one as `file:///c:/my%20s
 other as the client sent it. In the graph lines and columns are 1-based, and what is not known is `null`, never left out. Columns count code points, not the
 UTF-16 units of LSP: a client converts them with the text of the line before it goes to a place.
 
-`problems` has the files that could not be read, whole or in part, ZDLs and ZFLs too; the others still give a map. When the folder cannot
+`problems` has the files that could not be read, whole or in part, ZDLs and ZFLs with syntax errors too; the others still give a map. When the folder cannot
 be listed and there are no `candidates`, it has the folder. As for a dossier, a web client looks for the files itself, opens them and sends
 their URIs in `candidates` (event models, ZDLs and ZFLs), which go instead of listing the folders.
 

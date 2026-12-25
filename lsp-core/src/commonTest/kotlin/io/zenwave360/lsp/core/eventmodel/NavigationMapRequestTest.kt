@@ -139,6 +139,23 @@ class NavigationMapRequestTest {
     }
 
     @Test
+    fun aBrokenZdlOrZflIsNamedOnceByItsUri() = runTest {
+        val disk = Disk(
+            MODEL to fence("Customer.Form"), "$WS/em/b.mmd" to model("Clerk.Desk"), ZDL to zdl(),
+            "$WS/models/a%20broken.zdl" to zdl(id = "urn:acme:stock").replace("service OrderService for (Order) {", "service {"),
+            "$WS/flows/a%20broken.zfl" to "flow {", "$WS/models/locked.zdl" to "",
+        )
+        disk.onRead = { if ("locked" in it) throw IllegalStateException("EBUSY: resource busy or locked") }
+        val server = server(disk)
+        val broken = listOf("$KEY/flows/a%20broken.zfl", "$KEY/models/a%20broken.zdl", "$KEY/models/locked.zdl")
+        assertEquals(broken, server.map().problems())
+
+        // The one of the event models, and as the editor has it.
+        server.open(ZDL, zdl().replace("service OrderService for (Order) {", "service {"), "zdl")
+        assertEquals(broken + "$KEY/models/shop%20one.zdl", server.map().problems())
+    }
+
+    @Test
     fun aDocumentThatIsNoEventModelIsAnErrorWithItsReason() = runTest {
         val server = server(Disk("$WS/README.md" to "# Nothing\n", ZDL to zdl()))
         suspend fun failure(uri: String) = assertFailsWith<DocumentRequestException> { server.map(uri) }.let { it.kind to it.message!!.removePrefix(uri) }
