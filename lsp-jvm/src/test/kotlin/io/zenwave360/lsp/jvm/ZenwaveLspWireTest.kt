@@ -978,6 +978,48 @@ class ZenwaveLspWireTest {
         assertEquals("documentNotFound", data!!.asJsonObject["kind"].asString)
     }
 
+    /** EM-R12, in folders with spaces and accents, addressed as VS Code does. The same test is in node-ipc.test.mjs. */
+    @Test
+    fun anEventModelInMarkdownIsCheckedAgainWhenItOrAZdlChangesAndItsDiagnosticsGoWithItsFences() {
+        val root = java.nio.file.Files.createTempDirectory("event models espa\u00f1ol")
+        fun uri(path: java.nio.file.Path) = path.toUri().toASCIIString().replace(Regex("^file:///([A-Za-z]):/")) { "file:///${it.groupValues[1].lowercase()}%3A/" }.trimEnd('/')
+        val workspace = java.nio.file.Files.createDirectories(root.resolve("my shop"))
+        val zdl = java.nio.file.Files.createDirectories(workspace.resolve("my models")).resolve("shop.zdl")
+        java.nio.file.Files.writeString(zdl, EVENT_MODEL_ZDL)
+        request("initialize", """{"processId":null,"rootUri":null,"workspaceFolders":[{"uri":"${uri(workspace)}","name":"shop"}],"capabilities":{}}""")
+        fun change(uri: String, version: Int, text: String) = notify("textDocument/didChange", JsonObject().apply {
+            add("textDocument", JsonObject().apply { addProperty("uri", uri); addProperty("version", version) })
+            add("contentChanges", JsonArray().apply { add(JsonObject().apply { addProperty("text", text) }) })
+        }.toString())
+        fun errors(list: List<JsonObject>) = list.filter { it["severity"].asInt == 1 }.map { "${it["source"].asString} ${it["code"].asString} ${it["range"].asJsonObject["start"].asJsonObject["line"].asInt}" }
+        val model = uri(workspace.resolve("order a piece.md"))
+        val line = EVENT_MODEL.lines().indexOf("tf 02 cmd Shop.placeOrders")
+
+        open(model, "markdown", EVENT_MODEL)
+        awaitDiagnostics(model) { errors(it) == listOf("zenwave em.command-missing $line") }
+
+        open(uri(zdl), "zdl", EVENT_MODEL_ZDL)
+        change(uri(zdl), 2, EVENT_MODEL_ZDL.replace("placeOrder(", "placeOrders("))
+        awaitDiagnostics(model) { errors(it) == listOf("zenwave em.command-missing ${EVENT_MODEL.lines().indexOf("tf 02 cmd Shop.placeOrder")}") }
+        notify("textDocument/didClose", """{"textDocument":{"uri":"${uri(zdl)}"}}""")
+        awaitDiagnostics(model) { errors(it) == listOf("zenwave em.command-missing $line") }
+        java.nio.file.Files.writeString(zdl, EVENT_MODEL_ZDL.replace("urn:acme:shop", "urn:acme:other"))
+        notify("workspace/didChangeWatchedFiles", """{"changes":[{"uri":"${uri(zdl)}","type":2}]}""")
+        awaitDiagnostics(model) { list -> errors(list).any { "em.module-missing" in it } }
+
+        assertTrue(request("textDocument/hover", """{"textDocument":{"uri":"$model"},"position":{"line":$line,"character":14}}""").isJsonNull)
+        assertEquals(0, request("textDocument/documentSymbol", """{"textDocument":{"uri":"$model"}}""").asJsonArray.size())
+        change(model, 2, "# Order\n")
+        awaitDiagnostics(model) { it.isEmpty() }
+
+        // Outside the workspace: the files are those of its own folder.
+        java.nio.file.Files.writeString(root.resolve("shop.zdl"), EVENT_MODEL_ZDL)
+        val outside = uri(root.resolve("outside.md"))
+        open(outside, "markdown", EVENT_MODEL)
+        awaitDiagnostics(outside) { errors(it) == listOf("zenwave em.command-missing $line") }
+        root.toFile().deleteRecursively()
+    }
+
     /** DOS-R23, DOS-R24, on a copy of Arcadia whose folders have spaces and accents. The same test is in node-ipc.test.mjs. */
     @Test
     fun aDossierIsFoundReadAndAnsweredFromTheFilesOnDisk() {
@@ -1768,6 +1810,22 @@ class ZenwaveLspWireTest {
                 }
             }
         """.trimIndent()
+
+        val EVENT_MODEL_ZDL = """
+            config { id "urn:acme:shop" }
+            @aggregate
+            entity Order { sku String }
+            input OrderInput { sku String }
+            service OrderService for (Order) {
+                placeOrder(OrderInput) Order withEvents OrderPlaced
+            }
+            event OrderPlaced { sku String }
+        """.trimIndent()
+
+        /** Two fences, the second one with a command that the ZDL lacks. */
+        val EVENT_MODEL = listOf("placeOrder", "placeOrders").joinToString("\n") { command ->
+            "## With $command\n\n```mermaid\neventmodeling\n\ntf 01 ui Customer.Form\ntf 02 cmd Shop.$command\ntf 03 evt Shop.OrderPlaced\n```\n"
+        }
 
         val SHOP_ZDL = """
             @aggregate

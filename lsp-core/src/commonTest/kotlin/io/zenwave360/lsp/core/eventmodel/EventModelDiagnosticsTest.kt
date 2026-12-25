@@ -1,0 +1,296 @@
+package io.zenwave360.lsp.core.eventmodel
+
+import io.zenwave360.lsp.core.contracts.Diagnostic
+import io.zenwave360.lsp.core.contracts.DiagnosticSeverity
+import io.zenwave360.lsp.core.contracts.DocumentRef
+import io.zenwave360.lsp.core.contracts.DocumentSnapshot
+import io.zenwave360.lsp.core.contracts.Position
+import io.zenwave360.lsp.core.contracts.Range
+import io.zenwave360.lsp.core.index.DirectoryEntry
+import io.zenwave360.lsp.core.index.WorkspaceDirectories
+import io.zenwave360.lsp.core.platform.DocumentReader
+import io.zenwave360.lsp.core.platform.FileUris
+import io.zenwave360.lsp.core.platform.InMemoryDocumentSessionStore
+import io.zenwave360.lsp.core.platform.LoaderDocumentReader
+import io.zenwave360.lsp.core.platform.WatchedFileChange
+import io.zenwave360.lsp.core.platform.WatchedFileChangeKind
+import io.zenwave360.lsp.core.platform.ZenwaveLanguageServer
+import io.zenwave360.lsp.core.spec.asyncapi.AsyncApiLanguageModule
+import io.zenwave360.lsp.core.spec.openapi.OpenApiLanguageModule
+import io.zenwave360.lsp.core.xref.InMemoryCrossReferenceIndex
+import io.zenwave360.lsp.core.zdl.ZdlLanguageModule
+import io.zenwave360.lsp.core.zfl.ZflLanguageModule
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runTest
+
+/** `file:///c%3A/my work/shop`, as VS Code writes it. */
+private const val WS = "file:///c%3A/my%20work/shop"
+private const val MODEL = "$WS/docs/order.md"
+private const val ZDL = "$WS/docs/models/shop%20model.zdl"
+
+private fun zdl(command: String = "placeOrder", id: String = "urn:acme:shop") = """
+config { id "$id" }
+
+@aggregate
+entity Order { sku String }
+
+input OrderInput { sku String }
+
+service OrderService for (Order) {
+    $command(OrderInput) Order withEvents OrderPlaced
+}
+
+event OrderPlaced { sku String }
+"""
+
+private fun fence(command: String = "placeOrder", event: String = "OrderPlaced") =
+    "```mermaid\neventmodeling\n\ntf 01 ui Customer.Form\ntf 02 cmd Shop.$command\ntf 03 evt Shop.$event\n```\n"
+
+private val TWO_FENCES = "# Order\n\n## Good\n\n${fence()}\n## Bad\n\n${fence(command = "placeOrders")}"
+
+private class Disk(vararg files: Pair<String, String>) : WorkspaceDirectories, DocumentReader {
+    val texts = files.associateTo(linkedMapOf()) { (uri, text) -> FileUris.key(uri) to text }
+    val read = mutableListOf<String>()
+    var listed = 0
+
+    override suspend fun entries(path: String): List<DirectoryEntry>? {
+        listed++
+        val prefix = path.replace('\\', '/').trimEnd('/').lowercase() + "/"
+        val below = texts.keys.map { LoaderDocumentReader.loaderLocation(it).replace('\\', '/') }.filter { it.lowercase().startsWith(prefix) }.map { it.drop(prefix.length) }
+        return below.map { it.substringBefore('/') }.distinct().map { name -> DirectoryEntry(name, below.any { it.startsWith("$name/") }) }.ifEmpty { null }
+    }
+
+    override suspend fun read(uri: String): String {
+        read += uri
+        return texts[FileUris.key(uri)] ?: throw IllegalStateException("$uri does not exist")
+    }
+}
+
+class EventModelDiagnosticsTest {
+    private fun TestScope.server(disk: Disk, vararg folders: String = arrayOf(WS)) = ZenwaveLanguageServer(
+        modules = listOf(ZdlLanguageModule(), AsyncApiLanguageModule(), OpenApiLanguageModule(), ZflLanguageModule()),
+        sessionStore = InMemoryDocumentSessionStore(),
+        crossReferenceIndex = InMemoryCrossReferenceIndex(),
+        documentReader = disk,
+        workspaceDirectories = disk,
+        indexScope = backgroundScope,
+    ).also { it.startBackgroundIndex(folders.toList()) }
+
+    private fun ZenwaveLanguageServer.open(uri: String, text: String, languageId: String = "markdown") = open(DocumentSnapshot(DocumentRef(uri, languageId, 1), text))
+
+    /** What a check finds, as `rule line:start-end`; those of the rules about what a view shows are left out. */
+    private suspend fun ZenwaveLanguageServer.found(uri: String = MODEL): List<String> =
+        assertNotNull(diagnosticsWithLinks(uri)).filter { it.code != "em.input-not-shown" }.map { "${it.code} ${it.range.start.line}:${it.range.start.character}-${it.range.end.character}" }
+
+    @Test
+    fun aFindingIsAtItsPlaceInTheMarkdownWithTheRuleAsItsCode() = runTest {
+        val server = server(Disk(ZDL to zdl()))
+        server.open(MODEL, TWO_FENCES)
+
+        assertTrue(server.hasLinkCheck(MODEL))
+        val finding = assertNotNull(server.diagnosticsWithLinks(MODEL)).single { it.severity == DiagnosticSeverity.ERROR }
+        val line = TWO_FENCES.lines().indexOf("tf 02 cmd Shop.placeOrders")
+        assertEquals("em.command-missing", finding.code)
+        assertEquals("zenwave", finding.source)
+        assertEquals("mermaid", finding.data["format"])
+        assertEquals(MODEL, finding.uri)
+        assertEquals(line, finding.range.start.line)
+        assertEquals("Shop.placeOrders", TWO_FENCES.lines()[line].substring(finding.range.start.character, finding.range.end.character))
+    }
+
+    @Test
+    fun columnsAreUtf16AndLinesEndInAnyWay() = runTest {
+        val server = server(Disk(ZDL to zdl()))
+        server.open(MODEL, fence(command = "pay\uD83D\uDE80\uD83D\uDE80").replace("\n", "\r\n"))
+
+        assertEquals(listOf("em.command-missing 4:10-18", "em.syntax 4:18-22"), server.found())
+    }
+
+    @Test
+    fun anEditThatRemovesTheFencesPublishesAnEmptyListOnceAndThenNothing() = runTest {
+        val server = server(Disk(ZDL to zdl()))
+        server.open(MODEL, TWO_FENCES)
+        assertEquals(emptyList(), server.diagnosticsAtOnce(MODEL))
+        val check = server.beginLinkCheck(MODEL)
+        assertEquals(1, server.found().size)
+        assertEquals(1, server.diagnosticsAtOnce(MODEL)!!.count { it.code == "em.command-missing" })
+
+        server.change(MODEL, "# Order\n", 2)
+
+        assertEquals(false, server.hasLinkCheck(MODEL))
+        assertEquals(emptyList<Diagnostic>(), server.diagnosticsAtOnce(MODEL))
+        server.change(MODEL, "# Orders\n", 3)
+        assertNull(server.diagnosticsAtOnce(MODEL))
+        server.publishDiagnosticsWithLinks(MODEL, check) { error("a check of what it was: $it") }
+        assertNull(server.diagnosticsWithLinks(MODEL))
+
+        server.change(MODEL, TWO_FENCES, 4)
+        assertEquals(1, server.found().size)
+    }
+
+    @Test
+    fun aMarkdownFileWithoutAnEventModelCostsNothingElse() = runTest {
+        val disk = Disk(ZDL to zdl(), MODEL to "# Order\n")
+        val server = server(disk)
+        testScheduler.runCurrent()
+        val (listed, read, status) = Triple(disk.listed, disk.read.size, server.indexStatus())
+
+        server.open(MODEL, "# Order\n\n```mermaid\nflowchart LR\n  a --> b\n```\n")
+        assertNull(server.diagnosticsAtOnce(MODEL))
+        assertEquals(false, server.hasLinkCheck(MODEL))
+        server.open(ZDL, zdl(), "zdl")
+        assertEquals(emptyList(), server.openDocumentsLinking(ZDL))
+        server.close(ZDL)
+        server.close(MODEL)
+        testScheduler.runCurrent()
+
+        assertEquals(listed, disk.listed)
+        assertEquals(read + 1, disk.read.size, "only the ZDL that was closed")
+        assertEquals(status, server.indexStatus())
+    }
+
+    @Test
+    fun aZdlIsCheckedAsItIsInTheEditorAndOnlyWhatChangedIsReadAgain() = runTest {
+        val disk = Disk(ZDL to zdl(), "$WS/docs/models/other.zdl" to zdl(id = "urn:acme:other"))
+        val server = server(disk)
+        server.open(MODEL, fence())
+        assertEquals(emptyList(), server.found())
+        disk.read.clear()
+
+        server.open(ZDL, zdl(), "zdl")
+        assertEquals(listOf(MODEL), server.openDocumentsLinking(ZDL))
+        server.change(ZDL, zdl("buy"), 2)
+        assertEquals(listOf("em.command-missing 4:10-25"), server.found())
+        assertEquals(emptyList(), disk.read)
+
+        server.close(ZDL)
+        assertEquals(listOf(MODEL), server.openDocumentsLinking(ZDL))
+        assertEquals(emptyList(), server.found())
+    }
+
+    @Test
+    fun aZdlChangedCreatedOrDeletedOnDiskIsSeen() = runTest {
+        val disk = Disk(ZDL to zdl())
+        val server = server(disk)
+        server.open(MODEL, fence())
+        assertEquals(emptyList(), server.found())
+        fun change(kind: WatchedFileChangeKind, uri: String = ZDL) = server.workspaceFilesChanged(listOf(WatchedFileChange(uri, kind)))
+
+        disk.texts[FileUris.key(ZDL)] = zdl("buy")
+        assertEquals(listOf(MODEL), change(WatchedFileChangeKind.CHANGED))
+        assertEquals(listOf("em.command-missing 4:10-25"), server.found())
+
+        disk.texts.remove(FileUris.key(ZDL))
+        change(WatchedFileChangeKind.DELETED)
+        assertEquals("em.module-missing", server.found().single().substringBefore(' '))
+
+        val moved = "$WS/shop.zdl"
+        disk.texts[FileUris.key(moved)] = zdl()
+        change(WatchedFileChangeKind.CREATED, moved)
+        assertEquals(emptyList(), server.found())
+        // One in a folder that is not offered, and one of another folder, are not seen.
+        val copies = listOf("$WS/target/classes/shop.zdl", "$WS-old/shop.zdl")
+        copies.forEach { disk.texts[FileUris.key(it)] = zdl("buy") }
+        copies.forEach { change(WatchedFileChangeKind.CREATED, it) }
+        assertEquals(emptyList(), server.found())
+    }
+
+    @Test
+    fun copiesInHiddenAndGeneratedFoldersAreOnlyForTheModelsInThem() = runTest {
+        val copy = "$WS/.worktrees/a/docs"
+        val disk = Disk(ZDL to zdl(), "$copy/shop.zdl" to zdl("buy"), "$WS/target/shop.zdl" to zdl("buy"))
+        val server = server(disk)
+        server.open(MODEL, fence())
+        server.open("$copy/order.md", fence("buy"))
+        server.open("$WS/target/shop.zdl", zdl("buy"), "zdl")
+
+        assertEquals(emptyList(), server.found())
+        assertEquals(emptyList(), server.found("$copy/order.md"))
+    }
+
+    @Test
+    fun theSameFileWrittenWithAnotherCaseIsNotAnotherCopy() = runTest {
+        val server = server(Disk(ZDL to zdl()))
+        server.open(MODEL, fence())
+        server.open("file:///C:/My%20Work/shop/docs/models/Shop%20model.zdl", zdl("buy"), "zdl")
+
+        assertEquals(listOf("em.command-missing 4:10-25"), server.found())
+    }
+
+    @Test
+    fun outsideTheWorkspaceTheFilesAreThoseOfItsRepositoryOrElseOfItsFolder() = runTest {
+        val disk = Disk("$WS/a.txt" to "", "file:///d:/repo/.git/HEAD" to "", "file:///d:/repo/models/shop.zdl" to zdl(), "file:///d:/repo.zdl" to zdl("buy"), "file:///d:/loose/shop.zdl" to zdl())
+        val server = server(disk)
+        val models = listOf("file:///d%3A/repo/docs/flows/order.md", "file:///d%3A/loose/order.mmd")
+        server.open(models[0], fence())
+        server.open(models[1], fence().lines().filterNot { it.startsWith("```") }.joinToString("\n"), "mermaid")
+
+        assertEquals(listOf(emptyList(), emptyList()), models.map { server.found(it) })
+        server.open("untitled:Untitled-1.md", fence())
+        assertEquals("em.module-missing", server.found("untitled:Untitled-1.md").single().substringBefore(' '))
+    }
+
+    @Test
+    fun aServerWithoutFilesChecksAgainstTheOpenDocuments() = runTest {
+        val server = server(Disk(), "vscode-vfs://github/acme/shop")
+        val model = "vscode-vfs://github/acme/shop/order.md"
+        server.open(model, fence("buy"))
+        assertEquals("em.module-missing", server.found(model).single().substringBefore(' '))
+
+        server.open("vscode-vfs://github/acme/shop/shop.zdl", zdl(), "zdl")
+
+        assertEquals(listOf("em.command-missing 4:10-18"), server.found(model))
+    }
+
+    @Test
+    fun anEmlangFileIsNothingElseAndOneThatIsNotSaysSo() = runTest {
+        val server = server(Disk(ZDL to zdl()))
+        val uri = "$WS/docs/order.em.yaml"
+        server.open(uri, "openapi: 3.0.0\ninfo: { title: a, version: '1' }\npaths: {}\n", "yaml")
+
+        assertEquals(listOf("em.format-unknown 0:0-1"), server.found(uri))
+        assertEquals(false, server.canHandle(uri))
+        // Any other YAML is still the business of whoever knows it.
+        server.open("$WS/ci.yaml", "a: 1\n", "yaml")
+        assertNull(server.diagnosticsAtOnce("$WS/ci.yaml"))
+    }
+
+    @Test
+    fun noOtherFeatureAnswersForThem() = runTest {
+        val server = server(Disk(ZDL to zdl()))
+        val at = Position(4, 12)
+        // Even when the editor says that it is a ZDL.
+        for ((uri, language) in listOf(MODEL to "markdown", "$WS/a.mmd" to "mermaid", "$WS/a.em.yaml" to "openapi", "$WS/b.md" to "zdl")) {
+            server.open(uri, TWO_FENCES, language)
+            assertNull(server.hover(uri, at))
+            assertEquals(emptyList(), server.definitionReading(uri, at))
+            assertEquals(emptyList(), server.completion(uri, at))
+            assertEquals(emptyList(), server.hierarchy(uri))
+            assertEquals(emptyList(), server.codeActions(uri, Range(Position(0, 0), at)))
+            assertEquals(emptyList(), server.inlayHints(uri, null))
+            assertEquals(emptyList(), server.diagnostics(uri))
+            assertNull(server.format(uri))
+            assertNull(server.symbolAt(uri, at))
+            assertNull(server.processingFailure(uri))
+        }
+    }
+
+    @Test
+    fun nothingIsKeptOnceTheLastEventModelIsClosed() = runTest {
+        val disk = Disk(ZDL to zdl())
+        val server = server(disk)
+        server.open(MODEL, fence())
+        assertEquals(emptyList(), server.found())
+        server.close(MODEL)
+        // Not told of it: nobody watches when nothing is open.
+        disk.texts[FileUris.key(ZDL)] = zdl("buy")
+
+        server.open(MODEL, fence())
+        assertEquals(listOf("em.command-missing 4:10-25"), server.found())
+    }
+}

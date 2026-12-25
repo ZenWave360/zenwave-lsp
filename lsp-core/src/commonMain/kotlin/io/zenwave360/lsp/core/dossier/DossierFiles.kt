@@ -122,10 +122,10 @@ internal class DossierFinder(
             return emptyList()
         }
         if (folder == null) {
-            val alone = WorkspaceScanner(host.directories, EXTENSIONS, skips = { true })
+            val alone = WorkspaceScanner(host.directories, EXTENSIONS, skips = { _, _ -> true })
             return alone.scan(start, ::breathe) + alone.scan(start.substringBeforeLast('/') + "/$USE_CASES", ::breathe)
         }
-        val scanner = WorkspaceScanner(host.directories, EXTENSIONS, ::skips, MAX_FOLDERS)
+        val scanner = WorkspaceScanner(host.directories, EXTENSIONS, { name, _ -> skips(name) }, MAX_FOLDERS)
         return scanner.scan(folder, ::breathe).also {
             if (scanner.stopped) problem(DossierProblemKind.SOURCE, "only the first $MAX_FOLDERS folders of the workspace folder were looked at: add by hand the files that are missing")
         }

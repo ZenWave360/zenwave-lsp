@@ -191,7 +191,7 @@ interface ZenwaveCustomRequests {
 }
 
 /** The files the reference index follows on disk; the server drops what its own rules skip (dot-directories, node_modules, ...). */
-/** How long a ZFL waits after an edit before its links are checked again, so a burst of edits is checked once. */
+/** How long a ZFL or an event model waits after an edit before its links are checked again, so a burst of edits is checked once. */
 private const val LINK_DEBOUNCE_MS = 250L
 
 /** Half of the processors, so that the checks of many open flows leave the others to the requests. The threads end when idle. */
@@ -711,11 +711,11 @@ class ZenwaveLspServer(
 
     /**
      * NAV-R7: a link to a document that cannot be reached (a ZFL `@zdl`) gets a diagnostic once the server has tried to read it,
-     * and FV-R1, FX-R9: what the reachable ZDLs say about the flows. With a [debounceMs], the check runs after it and only when
-     * nothing superseded it meanwhile, so a burst of edits is checked once per document.
+     * and FV-R1, FX-R9: what the reachable ZDLs say about the flows; EM-R12: the findings of an event model. With a [debounceMs],
+     * the check runs after it and only when nothing superseded it meanwhile, so a burst of edits is checked once per document.
      */
     private fun publishLinkDiagnostics(uri: String, debounceMs: Long = 0) {
-        if (!uri.endsWith(".zfl")) return
+        if (!server.hasLinkCheck(uri)) return
         // Numbered now, not when it runs: a later check of the same document, from its own edit or from a ZDL's, supersedes this one.
         val check = server.beginLinkCheck(uri)
         linkChecks.launch {
@@ -729,19 +729,14 @@ class ZenwaveLspServer(
         }
     }
 
-    /** FV-R2: the open ZFLs that link [uri] are checked again when it opens, changes or closes. */
+    /** FV-R2, EM-R12: the open ZFLs that link [uri], and the open event models, are checked again when it opens, changes or closes. */
     private fun publishLinkedDiagnostics(uri: String) {
         server.openDocumentsLinking(uri).forEach { publishLinkDiagnostics(it, LINK_DEBOUNCE_MS) }
     }
 
     private fun publishDiagnosticsIfHandled(snapshot: DocumentSnapshot) {
-        val diagnostics = DtoMapper.toPublishDiagnostics(snapshot.ref.uri, server.diagnosticsBeforeLinkCheck(snapshot.ref.uri)).diagnostics
-        if (!server.canHandle(snapshot)) {
-            if (snapshot.ref.uri.endsWith(".json") || snapshot.ref.uri.endsWith(".yml") || snapshot.ref.uri.endsWith(".yaml")) {
-                return
-            }
-        }
-        client?.publishDiagnostics(org.eclipse.lsp4j.PublishDiagnosticsParams(snapshot.ref.uri, diagnostics))
+        val diagnostics = server.diagnosticsAtOnce(snapshot.ref.uri) ?: return
+        client?.publishDiagnostics(DtoMapper.toPublishDiagnostics(snapshot.ref.uri, diagnostics))
     }
 
     private fun logProcessingFailure(uri: String) {

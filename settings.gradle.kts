@@ -25,6 +25,7 @@ if (useLocalDependencies && localDslKotlin.exists()) {
             substitute(module("io.zenwave360.dsl:dsl-kotlin")).using(project(":dsl-kotlin"))
             substitute(module("io.zenwave360.dsl:dsl-views")).using(project(":dsl-views"))
             substitute(module("io.zenwave360.dsl:dsl-docs")).using(project(":dsl-docs"))
+            substitute(module("io.zenwave360.dsl:dsl-eventmodeling")).using(project(":dsl-eventmodeling"))
         }
     }
 }

@@ -1684,3 +1684,83 @@ describe('Reference index (NAV-R20) over Node IPC', { timeout: 120_000 }, () => 
     assert.deepEqual(await usesOfCreateOrder(zdlUri), [secondUri]);
   });
 });
+
+// EM-R12. The same test is in ZenwaveLspWireTest.kt.
+describe('Event models', { timeout: 60_000 }, () => {
+  const zdlText = [
+    'config { id "urn:acme:shop" }',
+    '@aggregate',
+    'entity Order { sku String }',
+    'input OrderInput { sku String }',
+    'service OrderService for (Order) {',
+    '    placeOrder(OrderInput) Order withEvents OrderPlaced',
+    '}',
+    'event OrderPlaced { sku String }',
+    '',
+  ].join('\n');
+  // Two fences, the second one with a command that the ZDL lacks.
+  const modelText = ['placeOrder', 'placeOrders'].map((command) =>
+    `## With ${command}\n\n\`\`\`mermaid\neventmodeling\n\ntf 01 ui Customer.Form\ntf 02 cmd Shop.${command}\ntf 03 evt Shop.OrderPlaced\n\`\`\`\n`).join('\n');
+  const lineOf = (command) => modelText.split('\n').indexOf(`tf 02 cmd Shop.${command}`);
+  // As VS Code writes it: `file:///c%3A/...`, percent-encoded.
+  const uriOf = (path) => pathToFileURL(path).href.replace(/^file:\/\/\/([A-Za-z]):\//, (_, drive) => `file:///${drive.toLowerCase()}%3A/`);
+  let server;
+  let root;
+
+  afterEach(() => {
+    if (server?.child.exitCode === null) server.child.kill();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test('one in Markdown is checked again when it or a ZDL changes, and its diagnostics go with its fences', async () => {
+    root = mkdtempSync(join(tmpdir(), 'event models español'));
+    const workspace = join(root, 'my shop');
+    mkdirSync(join(workspace, 'my models'), { recursive: true });
+    const zdlPath = join(workspace, 'my models', 'shop.zdl');
+    writeFileSync(zdlPath, zdlText);
+    server = startServer(['--node-ipc']);
+    const { connection } = server;
+    await connection.sendRequest('initialize', {
+      processId: process.pid,
+      rootUri: null,
+      workspaceFolders: [{ uri: uriOf(workspace), name: 'shop' }],
+      capabilities: {},
+    });
+    const open = (uri, languageId, text) => connection.sendNotification('textDocument/didOpen', { textDocument: { uri, languageId, version: 1, text } });
+    const change = (uri, version, text) => connection.sendNotification('textDocument/didChange', { textDocument: { uri, version }, contentChanges: [{ text }] });
+    const errors = (list) => list.filter((it) => it.severity === 1).map((it) => `${it.source} ${it.code} ${it.range.start.line}`);
+    const until = async (uri, wanted) => {
+      for (;;) {
+        const found = await within(20, server.diagnosticsFor(uri), 'the check of the event model');
+        if (wanted(found)) return found;
+      }
+    };
+    const missing = (command) => (found) => JSON.stringify(errors(found)) === JSON.stringify([`zenwave em.command-missing ${lineOf(command)}`]);
+    const model = uriOf(join(workspace, 'order a piece.md'));
+    const zdl = uriOf(zdlPath);
+
+    await open(model, 'markdown', modelText);
+    await until(model, missing('placeOrders'));
+
+    await open(zdl, 'zdl', zdlText);
+    await change(zdl, 2, zdlText.replace('placeOrder(', 'placeOrders('));
+    await until(model, missing('placeOrder'));
+    await connection.sendNotification('textDocument/didClose', { textDocument: { uri: zdl } });
+    await until(model, missing('placeOrders'));
+    writeFileSync(zdlPath, zdlText.replace('urn:acme:shop', 'urn:acme:other'));
+    await connection.sendNotification('workspace/didChangeWatchedFiles', { changes: [{ uri: zdl, type: 2 }] });
+    await until(model, (found) => errors(found).some((it) => it.includes('em.module-missing')));
+
+    const textDocument = { uri: model };
+    assert.equal(await connection.sendRequest('textDocument/hover', { textDocument, position: { line: lineOf('placeOrders'), character: 14 } }), null);
+    assert.deepEqual(await connection.sendRequest('textDocument/documentSymbol', { textDocument }), []);
+    await change(model, 2, '# Order\n');
+    await until(model, (found) => found.length === 0);
+
+    // Outside the workspace: the files are those of its own folder.
+    writeFileSync(join(root, 'shop.zdl'), zdlText);
+    const outside = uriOf(join(root, 'outside.md'));
+    await open(outside, 'markdown', modelText);
+    await until(outside, missing('placeOrders'));
+  });
+});

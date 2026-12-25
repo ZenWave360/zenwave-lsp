@@ -55,6 +55,8 @@ import io.zenwave360.lsp.core.zfl.preventsReading
 import io.zenwave360.lsp.core.xref.CrossReferenceContribution
 import io.zenwave360.lsp.core.xref.CrossReferenceIndex
 import io.zenwave360.lsp.core.xref.toForwardTarget
+import io.zenwave360.lsp.core.eventmodel.EventModelHost
+import io.zenwave360.lsp.core.eventmodel.EventModels
 import io.zenwave360.lsp.core.index.BackgroundIndexSettings
 import io.zenwave360.lsp.core.index.BackgroundReferenceIndexer
 import io.zenwave360.lsp.core.index.ClosedFileIndexing
@@ -157,6 +159,29 @@ class ZenwaveLanguageServer(
 
     private val linkChecks = LinkChecks(timeSource)
 
+    private val eventModels = EventModels(
+        object : EventModelHost {
+            override val directories get() = workspaceDirectories
+
+            override fun workspaceFolders() = this@ZenwaveLanguageServer.workspaceFolders
+
+            override fun openDocuments() = sessionStore.getAll()
+
+            override suspend fun read(uri: String) = readClosedFile(uri)
+        },
+        indexSettings,
+    )
+
+    /** The open documents whose diagnostics as event models a client has. */
+    private val shownEventModels = mutableSetOf<String>()
+
+    /** A `zenwave:` document is none: what is published for it are the problems of its imports (AR-R9). */
+    private fun mayBeEventModel(uri: String) = !uri.startsWith(ZENWAVE_SCHEME) && eventModels.mayBe(uri)
+
+    private fun isOpenEventModel(uri: String) = mayBeEventModel(uri) && sessionStore.get(uri)?.let(::getOrBuildCacheEntry)?.eventModel == true
+
+    private fun openEventModels(): List<String> = sessionStore.getAll().map { it.ref.uri }.filter(::isOpenEventModel)
+
     /** What a document contributes and the locations it lists, with whether each was known when it was worked out. */
     private class Contributed(val contributions: List<CrossReferenceContribution>, val links: List<String>, val flags: List<Boolean>)
 
@@ -210,7 +235,8 @@ class ZenwaveLanguageServer(
         sessionStore.open(snapshot)
         linkChecks.edited(snapshot.ref.uri, snapshot.text)
         rebuildCache(snapshot.ref.uri)
-        indexer.opened(snapshot.ref.uri)
+        // The index has nothing to say about an event model, nor about any other Markdown.
+        if (!mayBeEventModel(snapshot.ref.uri)) indexer.opened(snapshot.ref.uri)
         refreshLinkedTo(snapshot.ref.uri)
     }
 
@@ -221,6 +247,8 @@ class ZenwaveLanguageServer(
             ?.let {
                 linkChecks.edited(uri, it.text)
                 rebuildCache(it.ref.uri)
+                // It stopped being an event model: a check of what it was publishes nothing.
+                if (mayBeEventModel(uri) && !isOpenEventModel(uri)) linkChecks.closed(uri)
             }
     }
 
@@ -231,6 +259,12 @@ class ZenwaveLanguageServer(
         lock.write {
             parsedCache.remove(FileUris.key(uri))
             importRuns.remove(uri)
+            shownEventModels.remove(FileUris.key(uri))
+        }
+        eventModels.closed(uri)
+        if (mayBeEventModel(uri)) {
+            if (openEventModels().isEmpty()) eventModels.clear()
+            return
         }
         // NAV-R20: a closed local file keeps the references it contributes; the file on disk is read again for
         // whatever the editor discarded. Any other address (zenwave:, a virtual file system) is dropped as before.
@@ -265,6 +299,7 @@ class ZenwaveLanguageServer(
                 else -> indexer.changedOnDisk(change.uri)
             }
             if (change.kind != WatchedFileChangeKind.CHANGED) refreshLinkedTo(change.uri)
+            eventModels.changedOnDisk(change.uri, exists = change.kind != WatchedFileChangeKind.DELETED)
         }
         // FV-R2: what a file on disk says changed, so the open documents that link it are to be checked again (an open file is not re-read)
         return changes.filter { sessionStore.get(it.uri) == null }.flatMap { openDocumentsLinking(it.uri) }.distinct()
@@ -317,6 +352,25 @@ class ZenwaveLanguageServer(
      */
     fun diagnosticsBeforeLinkCheck(uri: String): List<Diagnostic> = diagnostics(uri) + linkChecks.shown(uri)
 
+    /**
+     * [diagnosticsBeforeLinkCheck], or null when nothing is to be published: a document no module handles that another server may
+     * have diagnostics for, and one that could be an event model and is not, once it was told that it has none.
+     */
+    fun diagnosticsAtOnce(uri: String): List<Diagnostic>? {
+        val snapshot = sessionStore.get(uri) ?: return null
+        val entry = getOrBuildCacheEntry(snapshot)
+        if (mayBeEventModel(uri)) {
+            val key = FileUris.key(uri)
+            if (entry.eventModel) lock.write { shownEventModels += key } else if (!lock.write { shownEventModels.remove(key) }) return null
+        } else if (entry.module == null && OTHERS_FILES.any(uri::endsWith)) {
+            return null
+        }
+        return diagnosticsBeforeLinkCheck(uri)
+    }
+
+    /** Whether some diagnostics of the open document [uri] come from other documents: they are found by [publishDiagnosticsWithLinks]. */
+    fun hasLinkCheck(uri: String): Boolean = uri.endsWith(".zfl") || isOpenEventModel(uri)
+
     fun hover(uri: String, position: Position): HoverResult? =
         withEntry(uri) { entry, snapshot ->
             entry.module?.takeUnless { entry.processingFailure != null }?.hover(snapshot, position, entry.parsedArtifact)
@@ -357,7 +411,8 @@ class ZenwaveLanguageServer(
     /**
      * The diagnostics of an open document with those for its links to other documents: a ZFL `@zdl` naming a missing ZDL
      * (NAV-R7) and what the reachable ZDLs say about its flows, from the cross-file linter, the walk and the explorer
-     * (FV-R1, FX-R9). Always the whole list, possibly with no link findings, so that a client drops what a fix removed. Null
+     * (FV-R1, FX-R9); or those of an event model against the ZDLs and ZFLs there are (EM-R12). Always the whole list, possibly
+     * with no link findings, so that a client drops what a fix removed. Null
      * when the document is not open, cannot answer, or [check] was superseded by a later one while this one was reading.
      * Reading is why this is apart from [diagnostics], which answers at once.
      */
@@ -379,6 +434,13 @@ class ZenwaveLanguageServer(
         val snapshot = sessionStore.get(uri) ?: return
         if (!linkChecks.isLatest(uri, check)) return
         val entry = getOrBuildCacheEntry(snapshot)
+        if (entry.eventModel) {
+            val sources = eventModels.sources(uri)
+            if (!linkChecks.isLatest(uri, check)) return
+            val found = eventModels.diagnostics(snapshot, sources)
+            linkChecks.publish(uri, check, snapshot.text, found, now = { sessionStore.get(uri)?.text }, publish)
+            return
+        }
         val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return
         val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact))
         if (!linkChecks.isLatest(uri, check)) return
@@ -407,12 +469,13 @@ class ZenwaveLanguageServer(
     /**
      * The open documents to check again because [uri] opened, changed or closed (FV-R2): those that link it as the winner of one of
      * their alternatives, or as a location that outranks the first one known to exist, which it may become. A fallback behind
-     * the winner does not change what they say. Closed documents are not.
+     * the winner does not change what they say. Closed documents are not. A ZDL or a ZFL may be the one of any event model (EM-R12).
      */
     fun openDocumentsLinking(uri: String): List<String> {
         val key = FileUris.key(uri)
         val candidates = linkLock.read { linkedBy[key]?.toList().orEmpty() }.filter { it != uri }
-        return candidates.filter { document ->
+        val models = if (eventModels.reads(uri)) openEventModels() else emptyList()
+        return models + candidates.filter { document ->
             val snapshot = sessionStore.get(document) ?: return@filter false
             val entry = getOrBuildCacheEntry(snapshot)
             val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return@filter false
@@ -1289,6 +1352,11 @@ class ZenwaveLanguageServer(
         if (snapshot.ref.uri.startsWith(ZENWAVE_SCHEME) && !DocumentImports.isModelDocument(snapshot.ref.uri)) {
             return DocumentCacheEntry(snapshot.ref.uri, snapshot.ref.version, null, emptyList(), null)
         }
+        // Whatever its text looks like, or the language the editor gives it, no module answers for one that may be an event model.
+        if (mayBeEventModel(snapshot.ref.uri)) {
+            val eventModel = eventModels.isEventModel(snapshot.ref.uri, snapshot.text)
+            return DocumentCacheEntry(snapshot.ref.uri, snapshot.ref.version, null, emptyList(), null, eventModel = eventModel)
+        }
         val module = try {
             resolveModule(snapshot)
         } catch (error: Throwable) {
@@ -1331,6 +1399,9 @@ class ZenwaveLanguageServer(
     private companion object {
         const val UNOPENED_VERSION = 0
         const val ZENWAVE_SCHEME = "zenwave:"
+
+        /** Files of which only some are ours. */
+        val OTHERS_FILES = listOf(".json", ".yml", ".yaml")
         const val MAX_IMPORTED_DOCUMENTS = 50
         const val MAX_IMPORTS_PER_DOCUMENT = 20
         const val MAX_IMPORT_READS = 100
@@ -1412,6 +1483,8 @@ private class DocumentCacheEntry(
     val diagnostics: List<Diagnostic>,
     val parsedArtifact: Any?,
     val processingFailure: String? = null,
+    /** It is an event model, so its diagnostics are those of [EventModels]. */
+    val eventModel: Boolean = false,
     var hierarchy: List<HierarchyNode>? = null,
     var xrefContributions: List<CrossReferenceContribution>? = null,
 )

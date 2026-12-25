@@ -3,7 +3,6 @@ package io.zenwave360.lsp.core.zfl
 import io.zenwave360.language.zdl.ZdlModel
 import io.zenwave360.language.source.SourceRef
 import io.zenwave360.language.zdl.statemachine.ZdlCommandOutcomes
-import io.zenwave360.language.zdl.statemachine.ZdlStateMachines
 import io.zenwave360.language.zfl.ZflModel
 import io.zenwave360.language.zfl.explore.Semantics
 import io.zenwave360.language.zfl.explore.ZflExploration
@@ -13,6 +12,7 @@ import io.zenwave360.language.zfl.explore.ZflFlowExplorer
 import io.zenwave360.language.zfl.explore.ZflStepKind
 import io.zenwave360.language.zfl.explore.ZflStory
 import io.zenwave360.language.zfl.explore.ZflTraceStep
+import io.zenwave360.language.zfl.lint.ZflZdlLintResult
 import io.zenwave360.language.zfl.lint.ZflZdlLinter
 import io.zenwave360.language.zfl.semantic.Severity as DslSeverity
 import io.zenwave360.language.zfl.semantic.ZflCallStep
@@ -47,6 +47,7 @@ internal class ZflFlowChecks(
     private val zflModel: ZflSemanticModel,
     private val related: RelatedDocuments,
     private val cache: ZflExplorationCache,
+    private val lint: (ZflSemanticModel, Map<String, ZdlModel>) -> ZflZdlLintResult = ZflZdlLinter()::check,
 ) {
     private val uri = snapshot.ref.uri
     private val lines = snapshot.text.lines()
@@ -67,7 +68,7 @@ internal class ZflFlowChecks(
         val declared = declaredZdlLocations(uri, model).keys
         val missing = (zflModel.systems.keys + zflModel.flows.flatMap { flow -> flow.commands.mapNotNull { it.system } }).filter { it !in zdls }
         val result = mutableListOf<Diagnostic>()
-        val lint = if (zdls.isEmpty()) null else guarded { cache.lint(inputs) { ZflZdlLinter().check(zflModel, zdls) } }
+        val lint = if (zdls.isEmpty()) null else guarded { cache.lint(inputs) { lint(zflModel, zdls) } } ?: guarded { walksOnly() }
         val fromWalk = lint?.let { zflWalkDiagnostics(it.walks).toSet() }.orEmpty()
         lint?.diagnostics?.forEach { finding ->
             if (declared.any { finding.message.startsWith("System '$it' has no ZDL") }) return@forEach
@@ -76,90 +77,15 @@ internal class ZflFlowChecks(
             lintDiagnostic(finding, if (finding in fromWalk) "zfl.walk" else "zfl.lint")?.let { result += it }
         }
         val walked = lint?.walks.orEmpty().flatMap { it.findings }.mapNotNull { finding -> finding.member?.let { finding.sourceRef?.line to it } }.toSet()
-        zflModel.flows.forEach { flow -> result += usageDiagnostics(flow, walked) }
+        lint?.usage?.forEach { result += Diagnostic(uri, refRange(it.sourceRef), it.severity.toLsp(), it.message, it.ruleId, data = mapOf("language" to "zfl")) }
         zflModel.flows.forEach { flow -> result += exploreDiagnostics(flow, walked) }
         return result
     }
 
-    private fun warning(ref: SourceRef?, fallbackLine: Int, message: String, code: String) = Diagnostic(
-        uri = uri,
-        range = ref?.let { refRange(it) } ?: lineRange(fallbackLine),
-        severity = DiagnosticSeverity.WARNING,
-        message = message,
-        code = code,
-        data = mapOf("language" to "zfl"),
-    )
+    /** What the linter gives that can be had without it, for when it fails: it answers with everything or nothing. */
+    private fun walksOnly(): ZflZdlLintResult = ZflLifecycleWalker().walk(zflModel, zdls).let { ZflZdlLintResult(zflWalkDiagnostics(it), it) }
 
-    /**
-     * FV-R1: what a flow uses that the winning ZDL of its system lacks: a service, a command, an event; a command whose method has
-     * no `@transition` while it runs on a view member with a lifecycle; an event the flow says a command emits that its method
-     * does not declare in `withEvents`. Navigation gives no diagnostic for these, so this is their only owner. The linter owns the
-     * events of a flow with a view (it checks them against every ZDL), so a missing event is reported here only without one.
-     */
-    private fun usageDiagnostics(flow: ZflFlow, walked: Set<Pair<Int?, String>>): List<Diagnostic> {
-        val flowLine = flow.sourceRef?.line ?: 1
-        val result = mutableListOf<Diagnostic>()
-        flow.commands.forEach { command ->
-            val system = command.system ?: return@forEach
-            val zdl = zdls[system] ?: return@forEach
-            val ref = command.occurrences.firstOrNull()?.sourceRef ?: command.sourceRef
-            val services = (zdl["services"] as? Map<*, *>).orEmpty()
-            val aggregates = zdl.getAggregates()
-            val serviceName = command.service
-            if (serviceName != null && serviceName !in services && serviceName !in aggregates) {
-                result += warning(ref, flowLine, "Service '$serviceName' is not in the ZDL of system $system.", "zfl.zdl.service-missing")
-                return@forEach
-            }
-            val owners = if (serviceName != null) listOfNotNull(services[serviceName] as? Map<*, *>) else services.values.mapNotNull { it as? Map<*, *> }
-            var method: Map<*, *>? = null
-            var entity: String? = null
-            for (owner in owners) {
-                val found = (owner["methods"] as? Map<*, *>)?.get(command.name) as? Map<*, *> ?: continue
-                method = found
-                entity = ZdlStateMachines.targetEntity(zdl, (owner["aggregates"] as? List<*>).orEmpty().map { it.toString() }, found)
-                break
-            }
-            if (method == null) {
-                // an aggregate block's command is a method too
-                for ((_, aggregate) in aggregates) {
-                    val aggregateMap = aggregate as? Map<*, *> ?: continue
-                    val found = (aggregateMap["commands"] as? Map<*, *>)?.get(command.name) as? Map<*, *> ?: continue
-                    method = found
-                    entity = aggregateMap["aggregateRoot"] as? String
-                    break
-                }
-            }
-            if (method == null) {
-                val where = if (serviceName != null) "service $serviceName" else "a service"
-                result += warning(ref, flowLine, "Command '${command.name}' is not a method of $where in the ZDL of system $system.", "zfl.zdl.command-missing")
-                return@forEach
-            }
-            if (entity != null && flow.view?.member(entity) != null && (ref.line to entity) !in walked) {
-                val machine = ZdlStateMachines.of(zdl).firstOrNull { it.entity == entity }
-                if (machine != null && machine.transitions.none { it.method == command.name }) {
-                    result += warning(
-                        ref, flowLine,
-                        "Command '${command.name}' runs on $entity, which has a lifecycle, but its method has no @transition.", "zfl.zdl.no-transition",
-                    )
-                }
-            }
-            val declaredEvents = (method["withEvents"] as? List<*>).orEmpty().flatMap { if (it is List<*>) it else listOf(it) }.map { it.toString() }.toSet()
-            val knownEvents = zdl.getEvents()
-            command.emits.distinctBy { it.eventName }.forEach { emission ->
-                val at = emission.sourceRef ?: ref
-                when {
-                    emission.eventName !in knownEvents ->
-                        if (flow.view == null) result += warning(at, flowLine, "Event '${emission.eventName}' is not in the ZDL of system $system.", "zfl.zdl.event-missing")
-                    emission.eventName !in declaredEvents ->
-                        result += warning(
-                            at, flowLine,
-                            "Event '${emission.eventName}' is emitted by '${command.name}', but its method does not declare it in withEvents.", "zfl.zdl.event-not-declared",
-                        )
-                }
-            }
-        }
-        return result
-    }
+    private fun DslSeverity.toLsp() = if (this == DslSeverity.INFO) DiagnosticSeverity.INFO else DiagnosticSeverity.WARNING
 
     private fun exploreDiagnostics(flow: ZflFlow, walked: Set<Pair<Int?, String>>): List<Diagnostic> {
         val exploration = exploration(flow) ?: return emptyList()
@@ -259,7 +185,7 @@ internal class ZflFlowChecks(
     }
 
     private fun lintDiagnostic(finding: ZflSemanticDiagnostic, code: String): Diagnostic? {
-        val severity = if (finding.severity == DslSeverity.INFO) DiagnosticSeverity.INFO else DiagnosticSeverity.WARNING
+        val severity = finding.severity.toLsp()
         val ref = finding.sourceRef
         val range = if (ref != null) {
             refRange(ref)
