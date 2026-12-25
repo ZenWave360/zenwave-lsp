@@ -563,10 +563,10 @@ class ZenwaveLanguageServer(
 
     /**
      * `zenwave/navigationMap` (spec:flows/navigation-map#nav-r13): `{graph, mermaid, problems}` of the event models in the folder of one
-     * of them, open or not. [params] and the answer are the JSON of the request.
+     * of them, open or not, also when that one is gone. [params] and the answer are the JSON of the request.
      *
      * @throws InvalidRequestParamsException for malformed params
-     * @throws DocumentRequestException when the document does not exist or is not an event model
+     * @throws DocumentRequestException when the document is not a file of an event model, or no event model is left in its folder
      */
     suspend fun navigationMap(params: String): String {
         val request = NavigationMapRequest(params)

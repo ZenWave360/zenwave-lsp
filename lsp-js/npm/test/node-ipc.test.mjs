@@ -1777,6 +1777,7 @@ describe('Event models', { timeout: 60_000 }, () => {
     write('diseño #1/áside.mmd', 'eventmodeling\n\ntf 01 ui Clerk.Desk\ntf 02 cmd Shop.placeOrder\n');
     write('diseño #1/copies/order.md', modelText);
     write('diseño #1/README.md', '# Nothing\n');
+    write('README.md', '# Nothing\n');
     server = startServer(['--node-ipc']);
     const { connection } = server;
     await connection.sendRequest('initialize', { processId: process.pid, rootUri: null, workspaceFolders: [{ uri: uriOf(root), name: 'shop' }], capabilities: {} });
@@ -1800,7 +1801,7 @@ describe('Event models', { timeout: 60_000 }, () => {
     assert.deepEqual(edited.graph.screens.map((it) => it.id), ['Customer.Basket', 'Clerk.Desk']);
     assert.deepEqual(edited.graph.actions.filter((it) => it.isInZdl).map((it) => it.name), ['placeOrders']);
 
-    for (const [uri, kind] of [[uriOf(join(root, 'diseño #1', 'README.md')), 'unsupportedDocument'], [uriOf(join(root, 'my models', 'shop.zdl')), 'unsupportedDocument'], [uriOf(join(root, 'gone.mmd')), 'documentNotFound']]) {
+    for (const [uri, kind] of [[uriOf(join(root, 'README.md')), 'unsupportedDocument'], [uriOf(join(root, 'my models', 'shop.zdl')), 'unsupportedDocument'], [uriOf(join(root, 'gone.mmd')), 'documentNotFound']]) {
       const failure = await requestFailure(server, 'zenwave/navigationMap', { textDocument: { uri } });
       assert.equal(failure.code, REQUEST_FAILED);
       assert.equal(failure.data.kind, kind);

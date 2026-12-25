@@ -166,7 +166,7 @@ interface ZenwaveCustomRequests {
     /**
      * The navigation map of the event models in the folder of one of them (spec:flows/navigation-map#nav-r13): `{graph, mermaid,
      * problems: [{file, message}]}`. Params `{textDocument, candidates?}`. A -32602 error for malformed params, and a -32803 one when the
-     * document does not exist or is not an event model.
+     * document is not a file of an event model, or no event model is left in its folder.
      */
     @JsonRequest("zenwave/navigationMap")
     fun navigationMap(params: JsonElement?): CompletableFuture<JsonText>

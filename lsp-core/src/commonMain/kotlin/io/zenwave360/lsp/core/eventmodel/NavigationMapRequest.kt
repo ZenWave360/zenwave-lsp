@@ -34,16 +34,11 @@ internal class NavigationMapRequest(params: String) {
         candidates = all["candidates"].orNull()?.let { RequestParams.strings(it, "candidates") }
     }
 
-    /** The JSON of the answer. A [DocumentRequestException] says why [uri] is no event model. */
+    /** The JSON of the answer. A [DocumentRequestException] says why there is none: neither [uri] nor any other file of its folder has an event model. */
     suspend fun answer(eventModels: EventModels, host: EventModelHost): String {
         val asked = FileUris.key(uri)
         val open = host.openDocuments().associate { FileUris.key(it.ref.uri) to it.text }
         val own = open[asked]?.let { ClosedRead.Text(it) } ?: host.read(asked)
-        if (own is ClosedRead.Missing) throw DocumentRequestException(DocumentFailureKind.DOCUMENT_NOT_FOUND, "$uri does not exist")
-        if (own is ClosedRead.Text && !eventModels.isEventModel(uri, own.text.removePrefix(BOM))) {
-            throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri has no event model")
-        }
-
         val problems = mutableListOf<NavigationProblem>()
         val found = candidates?.map(FileUris::key) ?: listed(asked, host, problems)
         // By their path in lower case, as the library compares them: the editor may not write it as the disk does.
@@ -53,6 +48,12 @@ internal class NavigationMapRequest(params: String) {
             if (read is ClosedRead.Failed) problems += unreadable(file)
             // One that is gone since it was found is no problem.
             (read as? ClosedRead.Text)?.let { EventModelFile(file, it.text.removePrefix(BOM)) }
+        }
+        // The map is of the folder: it is there while one of its files has an event model.
+        if (own !is ClosedRead.Failed && models.none { eventModels.isEventModel(it.path, it.text) }) {
+            val others = "and no other file of its folder has an event model"
+            throw if (own is ClosedRead.Missing) DocumentRequestException(DocumentFailureKind.DOCUMENT_NOT_FOUND, "$uri does not exist, $others")
+            else DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri has no event model, $others")
         }
         val sources = eventModels.sources(uri, candidates)
         problems += sources.unreadable.map(::unreadable)

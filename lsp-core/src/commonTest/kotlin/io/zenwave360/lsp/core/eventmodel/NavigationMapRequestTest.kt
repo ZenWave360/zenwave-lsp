@@ -143,13 +143,36 @@ class NavigationMapRequestTest {
         val server = server(Disk("$WS/README.md" to "# Nothing\n", ZDL to zdl()))
         suspend fun failure(uri: String) = assertFailsWith<DocumentRequestException> { server.map(uri) }.let { it.kind to it.message!!.removePrefix(uri) }
 
-        assertEquals(DocumentFailureKind.UNSUPPORTED_DOCUMENT to " has no event model", failure("$WS/README.md"))
+        assertEquals(DocumentFailureKind.UNSUPPORTED_DOCUMENT to " has no event model, and no other file of its folder has an event model", failure("$WS/README.md"))
         assertEquals(DocumentFailureKind.UNSUPPORTED_DOCUMENT to " is not a file of an event model", failure(ZDL))
         assertEquals(DocumentFailureKind.UNSUPPORTED_DOCUMENT to " is not a file of an event model", failure("zenwave://shop/order.md"))
-        assertEquals(DocumentFailureKind.DOCUMENT_NOT_FOUND to " does not exist", failure("$WS/gone.mmd"))
+        assertEquals(DocumentFailureKind.DOCUMENT_NOT_FOUND to " does not exist, and no other file of its folder has an event model", failure("$WS/gone.mmd"))
         for (params in listOf("null", "{}", """{"textDocument":{"uri":1}}""", """{"textDocument":{"uri":"$MODEL"},"candidates":[1]}""")) {
             assertFailsWith<InvalidRequestParamsException>(params) { server.navigationMap(params) }
         }
+    }
+
+    @Test
+    fun theMapIsThereWhileAnEventModelOfTheFolderIsLeft() = runTest {
+        val other = "$WS/em/b.mmd"
+        val disk = Disk(MODEL to fence("Customer.Form"), other to model("Clerk.Desk"), "$WS/em/README.md" to "# Nothing\n", "$WS/em/below/c.mmd" to model("No.Below"), ZDL to zdl())
+        val server = server(disk)
+        suspend fun failure() = assertFailsWith<DocumentRequestException> { server.map() }.kind
+        assertEquals(listOf("Customer.Form", "Clerk.Desk"), server.map().screens())
+
+        server.open(MODEL, "# Order\n")
+        val lost = server.map()
+        assertEquals(listOf("Clerk.Desk"), lost.screens())
+        assertEquals(listOf("placeOrder"), lost.inZdl())
+        assertEquals(emptyList(), lost.problems())
+        server.close(MODEL)
+        disk.texts.remove(FileUris.key(MODEL))
+        assertEquals(lost, server.map(), "deleted")
+
+        disk.texts.remove(FileUris.key(other))
+        assertEquals(DocumentFailureKind.DOCUMENT_NOT_FOUND, failure())
+        server.open(MODEL, "# Order\n")
+        assertEquals(DocumentFailureKind.UNSUPPORTED_DOCUMENT, failure())
     }
 
     @Test

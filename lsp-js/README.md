@@ -155,7 +155,8 @@ Malformed params, a `selection` that cannot be read included, are `-32602` with 
 `zenwave/navigationMap` has the event models directly in the folder of `textDocument.uri`, not in its subfolders, with
 the ZDLs and ZFLs of the diagnostics above. The text of an open document goes before the one on disk, and an open one that was never saved
 counts. Every `file` in the answer is a URI: a `file:` one as `file:///c:/my%20shop/order.md`, whatever the spelling of the client, and any
-other as the client sent it. In the graph lines and columns are 1-based, and what is not known is `null`, never left out.
+other as the client sent it. In the graph lines and columns are 1-based, and what is not known is `null`, never left out. Columns count code points, not the
+UTF-16 units of LSP: a client converts them with the text of the line before it goes to a place.
 
 `problems` has the files that could not be read, whole or in part, ZDLs and ZFLs too; the others still give a map. When the folder cannot
 be listed and there are no `candidates`, it has the folder. As for a dossier, a web client looks for the files itself, opens them and sends
@@ -163,8 +164,9 @@ their URIs in `candidates` (event models, ZDLs and ZFLs), which go instead of li
 
 The ZDLs and ZFLs are kept between requests while an event model is open or, for a
 folder of the workspace, the client watches files for the server. The event models of
-the folder are listed and read each time, so the client only has to ask again when one changes. Malformed params are `-32602`. A document
-that is not an event model is `-32803` `unsupportedDocument`, and one that does not exist `documentNotFound`.
+the folder are listed and read each time, so the client only has to ask again when one changes. Malformed params are `-32602`. The map
+is of the folder: when the document was deleted or has no event model any more, the others still give it. Only when none is left is it
+`-32803`: `documentNotFound` when the document does not exist, else `unsupportedDocument`, as for one whose name is not of an event model.
 
 ### Plugin catalogue
 

@@ -1031,7 +1031,8 @@ class ZenwaveLspWireTest {
         val model = write("$folder/order a piece.md", EVENT_MODEL)
         val other = write("$folder/\u00e1side.mmd", "eventmodeling\n\ntf 01 ui Clerk.Desk\ntf 02 cmd Shop.placeOrder\n")
         write("$folder/copies/order.md", EVENT_MODEL)
-        val readme = write("$folder/README.md", "# Nothing\n")
+        write("$folder/README.md", "# Nothing\n")
+        val readme = write("README.md", "# Nothing\n")
         request("initialize", """{"processId":null,"rootUri":null,"workspaceFolders":[{"uri":"${uri(root)}","name":"shop"}],"capabilities":{}}""")
         fun map() = request("zenwave/navigationMap", """{"textDocument":{"uri":"${uri(model)}"}}""").asJsonObject
         fun JsonObject.list(name: String) = this["graph"].asJsonObject[name].asJsonArray.map { it.asJsonObject }
