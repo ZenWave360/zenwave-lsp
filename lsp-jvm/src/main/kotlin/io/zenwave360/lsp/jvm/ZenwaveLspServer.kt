@@ -163,6 +163,14 @@ interface ZenwaveCustomRequests {
     @JsonRequest("zenwave/dossier")
     fun dossier(params: JsonElement?): CompletableFuture<JsonElement>
 
+    /**
+     * The navigation map of the event models in the folder of one of them (spec:flows/navigation-map#nav-r13): `{graph, mermaid,
+     * problems: [{file, message}]}`. Params `{textDocument, candidates?}`. A -32602 error for malformed params, and a -32803 one when the
+     * document does not exist or is not an event model.
+     */
+    @JsonRequest("zenwave/navigationMap")
+    fun navigationMap(params: JsonElement?): CompletableFuture<JsonText>
+
     /** `{representations: [{id, title, format, content}], defaultRepresentationId}`, or a -32803 error. */
     @JsonRequest("zenwave/preview")
     fun preview(request: PreviewRequest): CompletableFuture<JsonElement>
@@ -272,7 +280,7 @@ class ZenwaveLspServer(
         if (!watchesFilesDynamically) return
         val watchers = listOf(FileSystemWatcher(Either.forLeft(WATCHED_FILES)))
         val registration = Registration("zenwave-watched-files", "workspace/didChangeWatchedFiles", DidChangeWatchedFilesRegistrationOptions(watchers))
-        client?.registerCapability(RegistrationParams(listOf(registration)))
+        client?.registerCapability(RegistrationParams(listOf(registration)))?.thenRun { server.watchesFiles = true }
     }
 
     override fun pluginCatalogue(params: PluginCatalogueParams) {
@@ -552,6 +560,9 @@ class ZenwaveLspServer(
 
     override fun dossier(params: JsonElement?): CompletableFuture<JsonElement> =
         answer { JsonParser.parseString(runBlocking { server.dossier(params.toString()) }) }
+
+    override fun navigationMap(params: JsonElement?): CompletableFuture<JsonText> =
+        answer { JsonText(runBlocking { server.navigationMap(params.toString()) }) }
 
     override fun preview(request: PreviewRequest): CompletableFuture<JsonElement> =
         answer {

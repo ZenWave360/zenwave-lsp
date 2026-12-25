@@ -121,7 +121,7 @@ class WorkerWireTest {
                     "zenwave/hierarchy", "zenwave/forwardReferences", "zenwave/reverseReferences", "zenwave/organizeZflServices",
                     "zenwave/eventFlowViews", "zenwave/preview", "zenwave/symbolAt", "zenwave/statResource", "zenwave/readResource",
                     "zenwave/indexStatus", "zenwave/flowExploration", "zenwave/flowStateGraph", "zenwave/flowTrace", "zenwave/flowWalk",
-                    "zenwave/dossier", "zenwave/conceptAt", "zenwave/workspaceStatus",
+                    "zenwave/dossier", "zenwave/navigationMap", "zenwave/conceptAt", "zenwave/workspaceStatus",
                 ),
                 (result.capabilities.experimental.customRequests as Array<String>).toList(),
             )
@@ -361,6 +361,38 @@ class WorkerWireTest {
             checked
         }.then { params: dynamic ->
             assertEquals(listOf("em.command-missing", "em.syntax"), codes(params))
+            client.worker.terminate()
+            assertEquals(null, client.workerError)
+        }
+    }
+
+    /** NAV-R13: a worker lists no folders and reads no files, so the client opens those it found and says which ones they are. */
+    @Test
+    fun aNavigationMapHasTheCandidatesThatAreOpen(): Promise<Unit> {
+        val client = WorkerClient("/base/kotlin/lsp-js-package/dist/browser/zenwave-lsp-worker.js")
+        val root = "vscode-test-web://mount/my%20shop"
+        fun model(screen: String) = "```mermaid\neventmodeling\n\ntf 01 ui $screen\ntf 02 cmd Shop.placeOrder\ntf 03 evt Shop.OrderPlaced\n```\n"
+        fun params(vararg candidates: String) = jsonObject("textDocument" to jsonObject("uri" to "$root/em/order.md"), "candidates" to candidates.takeIf { it.isNotEmpty() })
+        fun screens(answer: dynamic) = (answer.graph.screens as Array<dynamic>).map { it.id as String }
+        fun problems(answer: dynamic) = (answer.problems as Array<dynamic>).map { it.file as String }
+        return client.request("initialize", jsonObject("processId" to null, "rootUri" to root, "capabilities" to jsonObject())).then { _: dynamic ->
+            client.notify("initialized", jsonObject())
+            client.notify("textDocument/didOpen", textDocumentItem("$root/em/order.md", "markdown", 1, model("Customer.Form")))
+            client.notify("textDocument/didOpen", textDocumentItem("$root/em/desk.md", "markdown", 1, model("Clerk.Desk")))
+            client.notify("textDocument/didOpen", textDocumentItem("$root/shop.zdl", "zdl", 1,
+                "config { id \"urn:acme:shop\" }\n@aggregate entity Order { sku String }\nservice OrderService for (Order) {\n    placeOrder(Order) Order withEvents OrderPlaced\n}\nevent OrderPlaced { sku String }\n"))
+            client.request("zenwave/navigationMap", params("$root/em/order.md", "$root/em/desk.md", "$root/em/closed.md", "$root/em/old/closed.md", "$root/shop.zdl"))
+        }.then { answer: dynamic ->
+            assertEquals(listOf("Clerk.Desk", "Customer.Form"), screens(answer))
+            assertEquals(listOf("$root/em/closed.md"), problems(answer))
+            assertEquals("$root/shop.zdl", answer.graph.actions[0].zdl.file)
+            client.request("zenwave/navigationMap", params())
+        }.then { answer: dynamic ->
+            assertEquals(listOf("Clerk.Desk", "Customer.Form"), screens(answer))
+            assertEquals(listOf("$root/em"), problems(answer), "the folder cannot be listed")
+            client.requestError("zenwave/navigationMap", jsonObject("textDocument" to jsonObject("uri" to "$root/shop.zdl")))
+        }.then { error: dynamic ->
+            assertEquals("unsupportedDocument", error.data.kind)
             client.worker.terminate()
             assertEquals(null, client.workerError)
         }

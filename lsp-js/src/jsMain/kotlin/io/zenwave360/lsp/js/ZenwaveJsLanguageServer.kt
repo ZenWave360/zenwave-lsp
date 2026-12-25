@@ -254,6 +254,11 @@ class ZenwaveJsLanguageServer(
                 JSON.parse<dynamic>(server.dossier(if (isPresent(params)) JSON.stringify(params) else "null"))
             }
         }
+        registerCustomRequest(ZenwaveCustomRequests.NAVIGATION_MAP) { params ->
+            answer {
+                JSON.parse<dynamic>(server.navigationMap(if (isPresent(params)) JSON.stringify(params) else "null"))
+            }
+        }
         registerCustomRequest(ZenwaveCustomRequests.CONCEPT_AT) { params ->
             answer {
                 val uri = stringOrNull(if (isPresent(params)) params.uri else null)
@@ -436,8 +441,8 @@ class ZenwaveJsLanguageServer(
             ),
         )
         val pending: dynamic = connection.sendRequest("client/registerCapability", jsonObject("registrations" to arrayOf(registration)))
-        if (isPresent(pending) && isPresent(pending.catch)) {
-            pending.catch { error: dynamic ->
+        if (isPresent(pending) && isPresent(pending.then)) {
+            pending.then { _: dynamic -> server.watchesFiles = true }.catch { error: dynamic ->
                 val console = connection.console
                 if (isPresent(console)) console.warn("Could not watch workspace files: ${error?.message ?: error}")
             }

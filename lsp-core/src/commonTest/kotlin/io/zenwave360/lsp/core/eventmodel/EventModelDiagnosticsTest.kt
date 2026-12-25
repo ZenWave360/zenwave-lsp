@@ -58,7 +58,7 @@ private fun fence(command: String = "placeOrder", event: String = "OrderPlaced")
 
 private val TWO_FENCES = "# Order\n\n## Good\n\n${fence()}\n## Bad\n\n${fence(command = "placeOrders")}"
 
-private class Disk(vararg files: Pair<String, String>) : WorkspaceDirectories, DocumentReader {
+internal class Disk(vararg files: Pair<String, String>) : WorkspaceDirectories, DocumentReader {
     val texts = files.associateTo(linkedMapOf()) { (uri, text) -> FileUris.key(uri) to text }
     val read = mutableListOf<String>()
     var listed = 0

@@ -74,6 +74,7 @@ hover, definition, references, document symbols and formatting. `capabilities.ex
 | `textDocument/inlayHint` (standard LSP, `inlayHintProvider`) | `{ textDocument: { uri }, range }` | for a ZFL, `may fail: A, B` at the end of each `call … returns` line that is not async, the errors of the union its ZDL method declares (ZFL-X6), one hint per line: `[{ position, label, tooltip, paddingLeft }]` |
 | `zenwave/flowWalk` | `{ textDocument: { uri }, flow?: string }` | The walk of a flow over the lifecycles of its view (FV-R4, FV-R5), for FV-R8 and FV-R9: `{ flow, variants: [{ variantId, title, failing, findings, boundReached }], endLines: [{ line, outcome, members: [{ member, expected, atRest, reachesExpected, failingVariants }] }] }`. `variantId` is the EF-R25 variant id of `zenwave/eventFlowViews`, `line` is 1-based, a finding is `{ check, severity, message, line, member, command, states }`. A flow without a view has no variants and no end lines. `flow` is needed when the document has several flows; the ZDLs and the reuse of the last check are those of `zenwave/flowExploration`. `-32602` for an unknown flow or a malformed param |
 | `zenwave/dossier` | `{ textDocument: { uri }, selection?, action?: { check: { id, checked } } \| { full: { id, full } } \| { preset }, title?: string, date?: string, versions?: { repository, tag?, commit?, uncommitted? }[], document?: boolean, candidates?: string[], since?: { label, files: { path, text }[], missing?: string[] } }` | The dossier of a `*.dossier.json` file (DOS-R24), which may not exist yet: `{ selection, outline: { parts, problems }, document?: { content, problems }, sources: { path, uri, kind }[] }`, the shapes of `dsl-docs`. `selection` is the one after `action`; the server keeps nothing. See below |
+| `zenwave/navigationMap` | `{ textDocument: { uri }, candidates?: string[] }` | The navigation map (NAV-R13) of the event models in the folder of one of them, open or not: `{ graph, mermaid, problems: { file, message }[] }`. `graph` is `{ screens, actions, views, edges, unused, findings, files }`, the JSON of `dsl-eventmodeling`. See below |
 
 Architecture manifests use `artifacts`, `docs`, and `consumers` grouping kinds; resource entries use the non-colliding
 `artifact` or `doc` kind, with the manifest artifact type or docs key in `uiHints.type` or `uiHints.key`. Consumer entries
@@ -99,7 +100,7 @@ diagrams as `mermaid` fences), `.zw` (one `MARKDOWN` representation `configurati
 block and each plugin with what it is for and its resolved configuration; the document's language id is `zw`, or its
 URI ends in `.zw`) and ZFL (a `flowchart`, then one `sequence:<outcome>:<index>` per end outcome; the first sequence is
 the default). What a model wrote is escaped in the Markdown, so a `<script>` shows as text. `sequenceRenderMode`
-defaults to `ALT_BLOCKS`. Null properties are omitted from every result.
+defaults to `ALT_BLOCKS`. Null properties are omitted from every result, except in the `graph` of `zenwave/navigationMap`.
 
 For a ZDL, `mode: "diagrams"` returns only individual `MERMAID` diagrams. Every representation has a `group` of
 `Services`, `Aggregates`, `State Machines`, `Events`, `Commands` or `Unused entities and enums`; absent kinds have no representation.
@@ -148,6 +149,22 @@ git and keeps nothing: the client sends `since` in each request.
 
 Malformed params, a `selection` that cannot be read included, are `-32602` with the reason. A dossier file that cannot be read is
 `-32803` `documentUnreadable`, and one with another extension `unsupportedDocument`.
+
+### Navigation map
+
+`zenwave/navigationMap` has the event models directly in the folder of `textDocument.uri`, not in its subfolders, with
+the ZDLs and ZFLs of the diagnostics above. The text of an open document goes before the one on disk, and an open one that was never saved
+counts. Every `file` in the answer is a URI: a `file:` one as `file:///c:/my%20shop/order.md`, whatever the spelling of the client, and any
+other as the client sent it. In the graph lines and columns are 1-based, and what is not known is `null`, never left out.
+
+`problems` has the files that could not be read, whole or in part, ZDLs and ZFLs too; the others still give a map. When the folder cannot
+be listed and there are no `candidates`, it has the folder. As for a dossier, a web client looks for the files itself, opens them and sends
+their URIs in `candidates` (event models, ZDLs and ZFLs), which go instead of listing the folders.
+
+The ZDLs and ZFLs are kept between requests while an event model is open or, for a
+folder of the workspace, the client watches files for the server. The event models of
+the folder are listed and read each time, so the client only has to ask again when one changes. Malformed params are `-32602`. A document
+that is not an event model is `-32803` `unsupportedDocument`, and one that does not exist `documentNotFound`.
 
 ### Plugin catalogue
 

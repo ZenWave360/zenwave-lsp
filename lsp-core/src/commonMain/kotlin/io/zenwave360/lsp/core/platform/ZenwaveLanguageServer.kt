@@ -57,6 +57,7 @@ import io.zenwave360.lsp.core.xref.CrossReferenceIndex
 import io.zenwave360.lsp.core.xref.toForwardTarget
 import io.zenwave360.lsp.core.eventmodel.EventModelHost
 import io.zenwave360.lsp.core.eventmodel.EventModels
+import io.zenwave360.lsp.core.eventmodel.NavigationMapRequest
 import io.zenwave360.lsp.core.index.BackgroundIndexSettings
 import io.zenwave360.lsp.core.index.BackgroundReferenceIndexer
 import io.zenwave360.lsp.core.index.ClosedFileIndexing
@@ -64,6 +65,7 @@ import io.zenwave360.lsp.core.index.ClosedRead
 import io.zenwave360.lsp.core.index.IndexStatus
 import io.zenwave360.lsp.core.index.PreparedClosedIndex
 import io.zenwave360.lsp.core.index.WorkspaceDirectories
+import io.zenwave360.lsp.core.index.WorkspaceFileRules
 import io.zenwave360.lsp.core.index.platformWorkspaceDirectories
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -159,20 +161,22 @@ class ZenwaveLanguageServer(
 
     private val linkChecks = LinkChecks(timeSource)
 
-    private val eventModels = EventModels(
-        object : EventModelHost {
-            override val directories get() = workspaceDirectories
+    private val eventModelHost = object : EventModelHost {
+        override val directories get() = workspaceDirectories
 
-            override fun workspaceFolders() = this@ZenwaveLanguageServer.workspaceFolders
+        override fun workspaceFolders() = this@ZenwaveLanguageServer.workspaceFolders
 
-            override fun openDocuments() = sessionStore.getAll()
+        override fun openDocuments() = sessionStore.getAll()
 
-            override suspend fun read(uri: String) = readClosedFile(uri)
+        override suspend fun read(uri: String) = readClosedFile(uri)
 
-            override fun log(message: String) = this@ZenwaveLanguageServer.log(message)
-        },
-        indexSettings,
-    )
+        override fun log(message: String) = this@ZenwaveLanguageServer.log(message)
+    }
+    private val eventModels = EventModels(eventModelHost, indexSettings)
+
+    /** The client agreed to tell of the ZDLs and ZFLs that change in the workspace folders, so what was read of them can be kept between two requests. */
+    @Volatile
+    var watchesFiles: Boolean = false
 
     /** The open documents whose diagnostics as event models a client has. */
     private val shownEventModels = mutableSetOf<String>()
@@ -555,6 +559,27 @@ class ZenwaveLanguageServer(
         val folder = DossierFinder.folderOf(dossier, workspaceFolders.map { spellings.of(it) })
         val files = DossierFinder(dossier, folder, dossierHost, spellings).find(selection.files, request.candidates, request.since)
         return request.answer(files, selection)
+    }
+
+    /**
+     * `zenwave/navigationMap` (spec:flows/navigation-map#nav-r13): `{graph, mermaid, problems}` of the event models in the folder of one
+     * of them, open or not. [params] and the answer are the JSON of the request.
+     *
+     * @throws InvalidRequestParamsException for malformed params
+     * @throws DocumentRequestException when the document does not exist or is not an event model
+     */
+    suspend fun navigationMap(params: String): String {
+        val request = NavigationMapRequest(params)
+        if (!mayBeEventModel(request.uri)) {
+            throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "${request.uri} is not a file of an event model")
+        }
+        try {
+            return request.answer(eventModels, eventModelHost)
+        } finally {
+            // Unless somebody tells what changes on disk from here to the next request, which is only for the workspace folders.
+            val watched = watchesFiles && workspaceFolders.any { WorkspaceFileRules.relativePath(it, request.uri) != null }
+            if (!watched && openEventModels().isEmpty()) eventModels.clear()
+        }
     }
 
     /** The selection a dossier file has; the default one when it does not exist or is empty. */

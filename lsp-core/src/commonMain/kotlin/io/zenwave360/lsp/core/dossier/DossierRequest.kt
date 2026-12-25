@@ -13,17 +13,19 @@ import io.zenwave360.language.docs.DossierVersion
 import io.zenwave360.language.docs.DslDocs
 import io.zenwave360.language.docs.SourceKind
 import io.zenwave360.lsp.core.index.yieldToEventLoop
-import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
+import io.zenwave360.lsp.core.visualization.RequestParams
+import io.zenwave360.lsp.core.visualization.RequestParams.boolean
+import io.zenwave360.lsp.core.visualization.RequestParams.invalid
+import io.zenwave360.lsp.core.visualization.RequestParams.orNull
+import io.zenwave360.lsp.core.visualization.RequestParams.string
+import io.zenwave360.lsp.core.visualization.RequestParams.strings
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -45,9 +47,8 @@ internal class DossierRequest(params: String) {
     private val action: DossierAction?
 
     init {
-        if (isTooDeep(params)) invalid("the params have more than $MAX_DEPTH levels")
-        val all = Json.parseToJsonElement(params) as? JsonObject ?: invalid("the params must be an object")
-        uri = (all["textDocument"] as? JsonObject)?.string("textDocument", "uri") ?: invalid("textDocument.uri is required")
+        val all = RequestParams.parse(params)
+        uri = RequestParams.textDocumentUri(all)
         selection = all["selection"].orNull()?.let {
             try {
                 DossierSelection.fromJson(it.toString())
@@ -79,10 +80,6 @@ internal class DossierRequest(params: String) {
             since["missing"].orNull()?.let { strings(it, "since.missing") }.orEmpty(),
         )
     }
-
-    private fun strings(value: JsonElement, name: String): List<String> =
-        (value as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf { item -> item.isString }?.content ?: invalid("$name must be an array of strings") }
-            ?: invalid("$name must be an array of strings")
 
     /** What the client asks for one element, or for the whole selection. */
     private fun action(value: JsonElement): DossierAction {
@@ -128,49 +125,16 @@ internal class DossierRequest(params: String) {
 
         private val KINDS = mapOf("zfl" to SourceKind.ZFL, "zdl" to SourceKind.ZDL, "md" to SourceKind.USE_CASE)
 
-        /** No dossier is near it, and what reads JSON calls itself for each level. */
-        private const val MAX_DEPTH = 200
-
         /** The selection of a dossier file. An [IllegalArgumentException] says why [text] is not one. */
         fun selection(text: String): DossierSelection {
-            require(!isTooDeep(text)) { "it has more than $MAX_DEPTH levels" }
+            require(!RequestParams.isTooDeep(text)) { "it has more than ${RequestParams.MAX_DEPTH} levels" }
             return DossierSelection.fromJson(text)
-        }
-
-        private fun isTooDeep(json: String): Boolean {
-            var depth = 0
-            var quoted = false
-            var i = 0
-            while (i < json.length) {
-                when (json[i]) {
-                    '\\' -> i++
-                    '"' -> quoted = !quoted
-                    '{', '[' -> if (!quoted && ++depth > MAX_DEPTH) return true
-                    '}', ']' -> if (!quoted) depth--
-                }
-                i++
-            }
-            return false
         }
 
         /** Every field of `dsl-docs`, except the null ones, as in the other requests. */
         private val JSON = Json { encodeDefaults = true; explicitNulls = false }
 
         fun firstLine(e: Exception): String = e.message?.lineSequence()?.firstOrNull() ?: "it is not a dossier"
-
-        private fun invalid(message: String): Nothing = throw InvalidRequestParamsException(message)
-
-        private fun JsonElement?.orNull(): JsonElement? = takeUnless { it == null || it is JsonNull }
-
-        private fun path(parent: String?, name: String) = if (parent == null) name else "$parent.$name"
-
-        private fun JsonObject.string(parent: String?, name: String): String? = this[name].orNull()?.let { value ->
-            (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: invalid("${path(parent, name)} must be a string")
-        }
-
-        private fun JsonObject.boolean(parent: String?, name: String): Boolean? = this[name].orNull()?.let { value ->
-            (value as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: invalid("${path(parent, name)} must be a boolean")
-        }
 
         private fun <T> decode(serializer: DeserializationStrategy<T>, value: JsonElement, name: String): T =
             try {

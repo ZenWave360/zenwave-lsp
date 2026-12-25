@@ -681,6 +681,7 @@ class ModelVisualizationsTest {
                 "zenwave/flowTrace",
                 "zenwave/flowWalk",
                 "zenwave/dossier",
+                "zenwave/navigationMap",
                 "zenwave/conceptAt",
                 "zenwave/workspaceStatus",
             ),

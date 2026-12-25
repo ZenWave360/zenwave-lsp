@@ -31,6 +31,7 @@ const EXPECTED_CUSTOM_REQUESTS = [
   'zenwave/flowTrace',
   'zenwave/flowWalk',
   'zenwave/dossier',
+  'zenwave/navigationMap',
   'zenwave/conceptAt',
   'zenwave/workspaceStatus',
 ];
@@ -1762,5 +1763,51 @@ describe('Event models', { timeout: 60_000 }, () => {
     const outside = uriOf(join(root, 'outside.md'));
     await open(outside, 'markdown', modelText);
     await until(outside, missing('placeOrders'));
+  });
+
+  // NAV-R13. The same test is in ZenwaveLspWireTest.
+  test('the navigation map of a folder has its event models and the ZDLs, open or on disk', async () => {
+    root = mkdtempSync(join(tmpdir(), 'navigation map español '));
+    const write = (path, text) => {
+      mkdirSync(join(root, path, '..'), { recursive: true });
+      writeFileSync(join(root, path), text);
+    };
+    write('my models/shop.zdl', zdlText);
+    write('diseño #1/order a piece.md', modelText);
+    write('diseño #1/áside.mmd', 'eventmodeling\n\ntf 01 ui Clerk.Desk\ntf 02 cmd Shop.placeOrder\n');
+    write('diseño #1/copies/order.md', modelText);
+    write('diseño #1/README.md', '# Nothing\n');
+    server = startServer(['--node-ipc']);
+    const { connection } = server;
+    await connection.sendRequest('initialize', { processId: process.pid, rootUri: null, workspaceFolders: [{ uri: uriOf(root), name: 'shop' }], capabilities: {} });
+    const model = uriOf(join(root, 'diseño #1', 'order a piece.md'));
+    const ask = (uri = model) => connection.sendRequest('zenwave/navigationMap', { textDocument: { uri } });
+
+    const answer = await ask();
+    assert.deepEqual(Object.keys(answer), ['graph', 'mermaid', 'problems']);
+    assert.deepEqual(answer.problems, []);
+    assert.deepEqual(answer.graph.screens.map((it) => it.id), ['Customer.Form', 'Clerk.Desk']);
+    assert.deepEqual(answer.graph.files.map((it) => fileURLToPath(it.file).slice(fileURLToPath(uriOf(root)).length + 1).replaceAll('\\', '/')), ['diseño #1/order a piece.md', 'diseño #1/áside.mmd']);
+    const action = answer.graph.actions.find((it) => it.name === 'placeOrder');
+    assert.equal(readFileSync(fileURLToPath(action.zdl.file), 'utf8').split('\n')[action.zdl.line - 1].trim(), 'placeOrder(OrderInput) Order withEvents OrderPlaced');
+    assert.equal(answer.graph.actions.find((it) => it.name === 'placeOrders').zdl, null, 'a null is there');
+    assert.match(answer.mermaid, /^flowchart LR\n/);
+
+    const open = (uri, languageId, text) => connection.sendNotification('textDocument/didOpen', { textDocument: { uri, languageId, version: 1, text } });
+    await open(uriOf(join(root, 'my models', 'shop.zdl')), 'zdl', zdlText.replace('placeOrder(', 'placeOrders('));
+    await open(model, 'markdown', modelText.replaceAll('Customer.Form', 'Customer.Basket'));
+    const edited = await ask();
+    assert.deepEqual(edited.graph.screens.map((it) => it.id), ['Customer.Basket', 'Clerk.Desk']);
+    assert.deepEqual(edited.graph.actions.filter((it) => it.isInZdl).map((it) => it.name), ['placeOrders']);
+
+    for (const [uri, kind] of [[uriOf(join(root, 'diseño #1', 'README.md')), 'unsupportedDocument'], [uriOf(join(root, 'my models', 'shop.zdl')), 'unsupportedDocument'], [uriOf(join(root, 'gone.mmd')), 'documentNotFound']]) {
+      const failure = await requestFailure(server, 'zenwave/navigationMap', { textDocument: { uri } });
+      assert.equal(failure.code, REQUEST_FAILED);
+      assert.equal(failure.data.kind, kind);
+      assert.ok(failure.message.startsWith(uri), failure.message);
+    }
+    const invalid = await requestFailure(server, 'zenwave/navigationMap', { textDocument: { uri: model }, candidates: 'a.md' });
+    assert.equal(invalid.code, INVALID_PARAMS);
+    assert.equal(invalid.message, 'candidates must be an array of strings');
   });
 });

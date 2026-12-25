@@ -37,8 +37,11 @@ internal interface EventModelHost {
     fun log(message: String)
 }
 
-/** The ZDLs and ZFLs to check an event model against. Unless they are [complete], there may be others that the server cannot find. */
-internal class EventModelSources(val zdls: List<ZdlFile>, val zfls: List<ZflFile>, val complete: Boolean)
+/**
+ * The ZDLs and ZFLs to check an event model against. Unless they are [complete], there may be others that the server cannot find.
+ * [unreadable] are the ones that are there and could not be read.
+ */
+internal class EventModelSources(val zdls: List<ZdlFile>, val zfls: List<ZflFile>, val complete: Boolean, val unreadable: List<String>)
 
 /**
  * The diagnostics of event models (spec:flows/event-modeling#em-r12). What is an event model and what is wrong in it is for
@@ -83,22 +86,29 @@ internal class EventModels(
         kept = Kept()
     }
 
-    /** Those of the open documents and, for the rest, of the files on disk. */
-    suspend fun sources(uri: String): EventModelSources {
+    /** Those of the open documents and, for the rest, of the files on disk, or of [candidates], the files that the client found instead. */
+    suspend fun sources(uri: String, candidates: List<String>? = null): EventModelSources {
         val now = kept
         val model = FileUris.key(uri)
-        val onDisk = now.files(model)
+        val onDisk = if (candidates == null) now.files(model) else found(candidates, model)
         val open = host.openDocuments().filter { reads(it.ref.uri) }.associateBy { FileUris.key(it.ref.uri) }.filterKeys { path ->
             // An open file of another project is not one that this model could be checked against if it were closed.
             (!model.startsWith("file:") || path.startsWith("untitled:") || onDisk.hasRootOf(path)) && eventModeling.isOffered(path, model)
         }
         // By their path in lower case, as the library compares them: the editor may not write it as the disk does.
         val files = (onDisk.files + open.keys).associateBy { it.lowercase() }.values
+        val unreadable = mutableListOf<String>()
         suspend fun <T : Any> of(sources: Sources<T>) = files.filter { it.endsWith(sources.extension, ignoreCase = true) }.mapNotNull { path ->
-            open[path]?.let { sources.of(path, it.text) } ?: sources.read(path)
+            open[path]?.let { sources.of(path, it.text) } ?: sources.read(path, unreadable)
         }
-        return EventModelSources(of(now.zdls), of(now.zfls), onDisk.complete)
+        return EventModelSources(of(now.zdls), of(now.zfls), onDisk.complete, unreadable)
     }
+
+    private fun found(candidates: List<String>, model: String) = Found(
+        host.workspaceFolders() + model.substringBeforeLast('/'),
+        candidates.filter(::reads).map(FileUris::key).filterTo(mutableSetOf()) { eventModeling.isOffered(it, model) },
+        complete = false,
+    )
 
     /** What is not known gives no finding (spec:flows/event-modeling#em-r8): a file that the server cannot find is not a missing one. */
     fun diagnostics(snapshot: DocumentSnapshot, sources: EventModelSources): List<Diagnostic> {
@@ -225,12 +235,13 @@ internal class EventModels(
         /** What an editor has: never what was read of the file, as the check that brings it may end after the document was closed. */
         fun of(path: String, text: String): T = lock.write { entry(path).also { it.read = -1 }.with(path, text) }
 
-        /** Null when there is no such file or it cannot be read. */
-        suspend fun read(path: String): T? {
+        /** Null when there is no such file, or it cannot be read and is then one of [unreadable]. */
+        suspend fun read(path: String, unreadable: MutableList<String>): T? {
             val entry = lock.write { entry(path) }
             val (changed, known) = lock.read { entry.changed to (entry.read == entry.changed) }
             if (known) return lock.read { entry.source }
             val read = host.read(path)
+            if (read is ClosedRead.Failed) unreadable += path
             return lock.write {
                 // One that a later read overtook leaves what that one found.
                 if (changed < entry.read) return@write entry.source
