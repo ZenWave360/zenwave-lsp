@@ -34,7 +34,7 @@ import io.zenwave360.lsp.core.zdl.ZdlLanguageModule
 import io.zenwave360.lsp.core.zfl.ZflLanguageModule
 
 /** The files the reference index follows on disk; the server drops what its own rules skip (dot-directories, node_modules, ...). */
-/** How long a ZFL waits after an edit before its links are checked again, so a burst of edits is checked once. */
+/** How long a ZFL or an event model waits after an edit before its links are checked again, so a burst of edits is checked once. */
 private const val LINK_DEBOUNCE_MS = 250L
 
 private const val WATCHED_FILES = "**/*.{zdl,zfl,zw,avsc,yml,yaml,json}"
@@ -692,12 +692,12 @@ class ZenwaveJsLanguageServer(
 
     /**
      * NAV-R7: a link to a document that cannot be reached (a ZFL `@zdl`) gets a diagnostic once the server has tried to read it,
-     * and FV-R1, FX-R9: what the reachable ZDLs say about the flows. With a [debounceMs], the check runs after it and only when
-     * nothing superseded it meanwhile, so a burst of edits is checked once per document.
+     * and FV-R1, FX-R9: what the reachable ZDLs say about the flows; EM-R12: the findings of an event model. With a [debounceMs],
+     * the check runs after it and only when nothing superseded it meanwhile, so a burst of edits is checked once per document.
      */
     @OptIn(DelicateCoroutinesApi::class)
     private fun publishLinkDiagnostics(uri: String, debounceMs: Long = 0) {
-        if (!uri.endsWith(".zfl")) return
+        if (!server.hasLinkCheck(uri)) return
         // Numbered now, not when it runs: a later check of the same document, from its own edit or from a ZDL's, supersedes this one.
         val check = server.beginLinkCheck(uri)
         val publishing: Promise<Unit> = GlobalScope.promise {
@@ -712,20 +712,18 @@ class ZenwaveJsLanguageServer(
         }
     }
 
-    /** FV-R2: the open ZFLs that link [uri] are checked again when it opens, changes or closes. */
+    /** FV-R2, EM-R12: the open ZFLs that link [uri], and the open event models, are checked again when it opens, changes or closes. */
     private fun publishLinkedDiagnostics(uri: String) {
         server.openDocumentsLinking(uri).forEach { publishLinkDiagnostics(it, LINK_DEBOUNCE_MS) }
     }
 
     private fun publishDiagnosticsIfHandled(snapshot: DocumentSnapshot) {
         val uri = snapshot.ref.uri
-        if (!server.canHandle(snapshot) && (uri.endsWith(".json") || uri.endsWith(".yml") || uri.endsWith(".yaml"))) {
-            return
-        }
+        val diagnostics = server.diagnosticsAtOnce(uri) ?: return
         connection.sendDiagnostics(
             jsonObject(
                 "uri" to uri,
-                "diagnostics" to server.diagnosticsBeforeLinkCheck(uri).map(::diagnosticToJson).toTypedArray(),
+                "diagnostics" to diagnostics.map(::diagnosticToJson).toTypedArray(),
             )
         )
     }

@@ -59,7 +59,8 @@ object WorkspaceFileRules {
 internal class WorkspaceScanner(
     private val directories: WorkspaceDirectories,
     private val extensions: Set<String>,
-    private val skips: (String) -> Boolean = WorkspaceFileRules::skipsDirectory,
+    /** Whether to leave out a directory, by its name and its URI. */
+    private val skips: (name: String, uri: String) -> Boolean = { name, _ -> WorkspaceFileRules.skipsDirectory(name) },
     private val maxDirectories: Int = Int.MAX_VALUE,
 ) {
     /** The last scan left directories without listing. */
@@ -86,7 +87,7 @@ internal class WorkspaceScanner(
                 val childPath = "$path/${entry.name}"
                 val childUri = "$uri/${WorkspaceFileRules.encodeSegment(entry.name)}"
                 if (entry.isDirectory) {
-                    if (!skips(entry.name)) pending.add(childPath to childUri)
+                    if (!skips(entry.name, childUri)) pending.add(childPath to childUri)
                 } else if (WorkspaceFileRules.hasSupportedExtension(entry.name, extensions)) {
                     found += childUri
                 }
