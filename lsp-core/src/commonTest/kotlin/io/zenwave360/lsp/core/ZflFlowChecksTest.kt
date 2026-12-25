@@ -4,7 +4,6 @@ import io.zenwave360.lsp.core.contracts.Diagnostic
 import io.zenwave360.lsp.core.contracts.DiagnosticSeverity
 import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
-import io.zenwave360.lsp.core.contracts.RelatedDocuments
 import io.zenwave360.lsp.core.platform.InMemoryDocumentSessionStore
 import io.zenwave360.lsp.core.platform.ZenwaveLanguageServer
 import io.zenwave360.lsp.core.platform.WatchedFileChange
@@ -16,13 +15,6 @@ import io.zenwave360.lsp.core.visualization.InvalidRequestParamsException
 import io.zenwave360.lsp.core.xref.InMemoryCrossReferenceIndex
 import io.zenwave360.lsp.core.zdl.ZdlLanguageModule
 import io.zenwave360.lsp.core.zfl.ZflLanguageModule
-import io.zenwave360.lsp.core.zfl.ZflExplorationCache
-import io.zenwave360.lsp.core.zfl.ZflFlowChecks
-import io.zenwave360.lsp.core.zfl.ZflSemanticModel
-import io.zenwave360.lsp.core.model.SemanticModel
-import io.zenwave360.lsp.core.zfl.asZflMap
-import io.zenwave360.language.zfl.lint.ZflZdlLintResult
-import io.zenwave360.language.zfl.lint.ZflZdlLinter
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -582,24 +574,6 @@ class ZflFlowChecksTest {
 
         assertTrue(usageOf(shopZdl, viewless, "viewless").any { it.code == "zfl.zdl.event-missing" && "OrderPlaced" in it.message })
         assertEquals(emptyList(), usageOf(shopZdl, withView, "withview").filter { it.code == "zfl.zdl.event-missing" })
-    }
-
-    @Test
-    fun aLinterThatFailsTakesNeitherTheWalkNorTheExplorerWithIt() {
-        val text = flow(happy, "completed: PaymentCaptured { Order: CONFIRMED, Payment: CAPTURED }")
-        val zdl = shopZdl.replace("capturePayment(OrderInput) Payment", "capturePayments(OrderInput) Payment")
-        val snapshot = DocumentSnapshot(DocumentRef("file:///ws/order.zfl", "zfl", 1), text)
-        val related = RelatedDocuments(mapOf("file:///ws/shop.zdl" to DocumentSnapshot(DocumentRef("file:///ws/shop.zdl", "zdl", 1), zdl)))
-        val parsed = ZflLanguageModule().parse(snapshot).model as SemanticModel
-        fun codes(vararg lint: (io.zenwave360.language.zfl.semantic.ZflSemanticModel, Map<String, io.zenwave360.language.zdl.ZdlModel>) -> ZflZdlLintResult) =
-            (lint.firstOrNull() ?: ZflZdlLinter()::check).let { ZflFlowChecks(snapshot, parsed.asZflMap(), (parsed as ZflSemanticModel).analyzed!!, related, ZflExplorationCache(), it) }
-                .diagnostics().map { it.code!! }
-
-        val all = codes()
-        val rest = codes({ _, _ -> error("the usage check failed") })
-
-        assertTrue("zfl.zdl.command-missing" in all && "zfl.walk" in all && all.any { it.startsWith("zfl.explore.") }, all.toString())
-        assertEquals(all.filterNot { it.startsWith("zfl.zdl.") || it == "zfl.lint" }, rest)
     }
 
     @Test

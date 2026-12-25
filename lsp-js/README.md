@@ -110,7 +110,8 @@ An open event model (EM-R12) gets diagnostics, and nothing else of this server: 
 format. It is a `*.em.yaml`, `*.em.yml`, `*.mmd`, `*.mermaid` or `*.md` file, whatever the language id; the last three only when their text
 has an `eventmodeling` diagram, in Markdown in a `mermaid` fence. One without it gets no notification, so a client can send every Markdown.
 It is checked against the open ZDLs and ZFLs and those on disk in the workspace folders, but for hidden and generated folders that it is not
-in; a file outside every workspace folder also against those of its repository, or of its own folder when it is in none. The check runs
+in; a file outside every workspace folder also against those of its repository, or of its own folder when it is in none (the first 2000
+folders). Open files elsewhere do not count; `untitled:` ones named `*.zdl` or `*.zfl` do. The check runs
 again when it, a ZDL or a ZFL changes, in the editor or, through `workspace/didChangeWatchedFiles`, on disk. In the worker only open
 documents count.
 

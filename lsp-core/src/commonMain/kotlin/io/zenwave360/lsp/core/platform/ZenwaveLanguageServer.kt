@@ -168,6 +168,8 @@ class ZenwaveLanguageServer(
             override fun openDocuments() = sessionStore.getAll()
 
             override suspend fun read(uri: String) = readClosedFile(uri)
+
+            override fun log(message: String) = this@ZenwaveLanguageServer.log(message)
         },
         indexSettings,
     )

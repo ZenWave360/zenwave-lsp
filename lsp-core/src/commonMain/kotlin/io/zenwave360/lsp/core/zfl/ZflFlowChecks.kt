@@ -12,7 +12,6 @@ import io.zenwave360.language.zfl.explore.ZflFlowExplorer
 import io.zenwave360.language.zfl.explore.ZflStepKind
 import io.zenwave360.language.zfl.explore.ZflStory
 import io.zenwave360.language.zfl.explore.ZflTraceStep
-import io.zenwave360.language.zfl.lint.ZflZdlLintResult
 import io.zenwave360.language.zfl.lint.ZflZdlLinter
 import io.zenwave360.language.zfl.semantic.Severity as DslSeverity
 import io.zenwave360.language.zfl.semantic.ZflCallStep
@@ -47,7 +46,6 @@ internal class ZflFlowChecks(
     private val zflModel: ZflSemanticModel,
     private val related: RelatedDocuments,
     private val cache: ZflExplorationCache,
-    private val lint: (ZflSemanticModel, Map<String, ZdlModel>) -> ZflZdlLintResult = ZflZdlLinter()::check,
 ) {
     private val uri = snapshot.ref.uri
     private val lines = snapshot.text.lines()
@@ -68,7 +66,7 @@ internal class ZflFlowChecks(
         val declared = declaredZdlLocations(uri, model).keys
         val missing = (zflModel.systems.keys + zflModel.flows.flatMap { flow -> flow.commands.mapNotNull { it.system } }).filter { it !in zdls }
         val result = mutableListOf<Diagnostic>()
-        val lint = if (zdls.isEmpty()) null else guarded { cache.lint(inputs) { lint(zflModel, zdls) } } ?: guarded { walksOnly() }
+        val lint = if (zdls.isEmpty()) null else guarded { cache.lint(inputs) { ZflZdlLinter().check(zflModel, zdls) } }
         val fromWalk = lint?.let { zflWalkDiagnostics(it.walks).toSet() }.orEmpty()
         lint?.diagnostics?.forEach { finding ->
             if (declared.any { finding.message.startsWith("System '$it' has no ZDL") }) return@forEach
@@ -81,9 +79,6 @@ internal class ZflFlowChecks(
         zflModel.flows.forEach { flow -> result += exploreDiagnostics(flow, walked) }
         return result
     }
-
-    /** What the linter gives that can be had without it, for when it fails: it answers with everything or nothing. */
-    private fun walksOnly(): ZflZdlLintResult = ZflLifecycleWalker().walk(zflModel, zdls).let { ZflZdlLintResult(zflWalkDiagnostics(it), it) }
 
     private fun DslSeverity.toLsp() = if (this == DslSeverity.INFO) DiagnosticSeverity.INFO else DiagnosticSeverity.WARNING
 

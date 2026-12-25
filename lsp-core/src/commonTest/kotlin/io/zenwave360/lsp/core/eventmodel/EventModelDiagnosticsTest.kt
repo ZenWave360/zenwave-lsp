@@ -6,6 +6,8 @@ import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.Position
 import io.zenwave360.lsp.core.contracts.Range
+import io.zenwave360.lsp.core.index.BackgroundIndexSettings
+import io.zenwave360.lsp.core.index.ClosedRead
 import io.zenwave360.lsp.core.index.DirectoryEntry
 import io.zenwave360.lsp.core.index.WorkspaceDirectories
 import io.zenwave360.lsp.core.platform.DocumentReader
@@ -25,8 +27,11 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 
 /** `file:///c%3A/my work/shop`, as VS Code writes it. */
 private const val WS = "file:///c%3A/my%20work/shop"
@@ -58,6 +63,8 @@ private class Disk(vararg files: Pair<String, String>) : WorkspaceDirectories, D
     val read = mutableListOf<String>()
     var listed = 0
 
+    var onRead: suspend (String) -> Unit = {}
+
     override suspend fun entries(path: String): List<DirectoryEntry>? {
         listed++
         val prefix = path.replace('\\', '/').trimEnd('/').lowercase() + "/"
@@ -67,6 +74,7 @@ private class Disk(vararg files: Pair<String, String>) : WorkspaceDirectories, D
 
     override suspend fun read(uri: String): String {
         read += uri
+        onRead(uri)
         return texts[FileUris.key(uri)] ?: throw IllegalStateException("$uri does not exist")
     }
 }
@@ -79,6 +87,8 @@ class EventModelDiagnosticsTest {
         documentReader = disk,
         workspaceDirectories = disk,
         indexScope = backgroundScope,
+        // In the virtual time of the test: a slow machine does not make the index give way to the real event loop.
+        indexSettings = BackgroundIndexSettings(clock = { 0.0 }, yielder = { yield() }),
     ).also { it.startBackgroundIndex(folders.toList()) }
 
     private fun ZenwaveLanguageServer.open(uri: String, text: String, languageId: String = "markdown") = open(DocumentSnapshot(DocumentRef(uri, languageId, 1), text))
@@ -220,6 +230,87 @@ class EventModelDiagnosticsTest {
         server.open("file:///C:/My%20Work/shop/docs/models/Shop%20model.zdl", zdl("buy"), "zdl")
 
         assertEquals(listOf("em.command-missing 4:10-25"), server.found())
+    }
+
+    @Test
+    fun anEditThatWasDiscardedDoesNotComeBackWithACheckThatEndsLate() = runTest {
+        val slow = "$WS/a.zdl"
+        val disk = Disk(ZDL to zdl(), slow to zdl(id = "urn:acme:other"))
+        val server = server(disk)
+        server.open(MODEL, fence())
+        assertEquals(emptyList(), server.found())
+        server.open(ZDL, zdl("buy"), "zdl")
+        server.workspaceFilesChanged(listOf(WatchedFileChange(slow, WatchedFileChangeKind.CHANGED)))
+        val resumed = CompletableDeferred<Unit>()
+        var first = true
+        disk.onRead = { if (it == FileUris.key(slow) && first) { first = false; resumed.await() } }
+
+        // It has the open texts and is reading the other file.
+        val late = launch { server.diagnosticsWithLinks(MODEL) }
+        testScheduler.runCurrent()
+        server.close(ZDL)
+        assertEquals(emptyList(), server.found())
+        resumed.complete(Unit)
+        late.join()
+
+        assertEquals(emptyList(), server.found())
+    }
+
+    @Test
+    fun anOpenZdlOfAnotherProjectIsNotOfferedAndAnUntitledOneIs() = runTest {
+        val server = server(Disk(ZDL to zdl()))
+        server.open(MODEL, fence())
+        server.open("file:///d%3A/other/shop.zdl", zdl("buy", id = "urn:other:shop"), "zdl")
+        assertEquals(emptyList(), server.found())
+
+        server.open("untitled:bank.zdl", zdl("pay", id = "urn:acme:bank"), "zdl")
+        server.change(MODEL, fence() + "\n" + fence("pay").replace("Shop.", "Bank."), 2)
+        assertEquals(emptyList(), server.found())
+    }
+
+    @Test
+    fun aZdlCreatedInTheEditorOutsideTheWorkspaceIsStillThereOnceClosed() = runTest {
+        val disk = Disk("$WS/a.txt" to "", "file:///d:/repo/.git/HEAD" to "")
+        val server = server(disk)
+        val model = "file:///d%3A/repo/docs/order.md"
+        val created = "file:///d%3A/repo/models/shop.zdl"
+        server.open(model, fence())
+        assertEquals("em.module-missing", server.found(model).single().substringBefore(' '))
+
+        server.open(created, zdl(), "zdl")
+        assertEquals(emptyList(), server.found(model))
+        disk.texts[FileUris.key(created)] = zdl()
+        server.close(created)
+        assertEquals(emptyList(), server.found(model))
+
+        // One that was never saved is gone.
+        server.open("file:///d%3A/repo/models/copy.zdl", zdl(), "zdl")
+        server.close("file:///d%3A/repo/models/copy.zdl")
+        assertEquals(emptyList(), server.found(model))
+    }
+
+    @Test
+    fun aProjectOutsideTheWorkspaceWithTooManyFoldersIsSaidOnce() = runTest {
+        val disk = Disk("file:///d:/repo/.git/HEAD" to "", "file:///d:/repo/a/a.zdl" to zdl(), "file:///d:/repo/b/b.zdl" to zdl(id = "urn:acme:other"))
+        val logged = mutableListOf<String>()
+        val models = EventModels(
+            object : EventModelHost {
+                override val directories = disk
+                override fun workspaceFolders() = listOf(WS)
+                override fun openDocuments() = emptyList<DocumentSnapshot>()
+                override suspend fun read(uri: String) = ClosedRead.Text(disk.read(uri))
+                override fun log(message: String) { logged += message }
+            },
+            BackgroundIndexSettings(),
+            maxFoldersOutside = 2,
+        )
+
+        assertEquals(listOf("file:///d:/repo/a/a.zdl"), models.sources("file:///d%3A/repo/order.md").zdls.map { it.path })
+        models.clear()
+        models.sources("file:///d%3A/repo/docs/order.md")
+
+        assertEquals(1, logged.size, logged.toString())
+        assertTrue("first 2 folders of file:///d:/repo " in logged.single(), logged.single())
     }
 
     @Test

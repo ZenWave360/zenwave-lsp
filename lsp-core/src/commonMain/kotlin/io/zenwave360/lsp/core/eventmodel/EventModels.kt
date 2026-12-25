@@ -33,6 +33,8 @@ internal interface EventModelHost {
 
     /** The text of a file that is not open, or why there is none. */
     suspend fun read(uri: String): ClosedRead
+
+    fun log(message: String)
 }
 
 /** The ZDLs and ZFLs to check an event model against. */
@@ -43,8 +45,17 @@ internal class EventModelSources(val zdls: List<ZdlFile>, val zfls: List<ZflFile
  * [EventModeling] to say; this finds the ZDLs and ZFLs it is checked against and turns its findings into diagnostics. The files are
  * looked for at the first check, so a server without event models does nothing, and kept until the last one is closed.
  */
-internal class EventModels(private val host: EventModelHost, private val settings: BackgroundIndexSettings) {
+internal class EventModels(
+    private val host: EventModelHost,
+    private val settings: BackgroundIndexSettings,
+    /** How many folders are looked at for a model outside the workspace. */
+    private val maxFoldersOutside: Int = 2000,
+) {
     private val eventModeling = EventModeling()
+
+    /** The folders outside the workspace that were said to be too large. */
+    private val tooLarge = mutableSetOf<String>()
+    private val tooLargeLock = PlatformReadWriteLock()
 
     @Volatile
     private var kept = Kept()
@@ -62,9 +73,9 @@ internal class EventModels(private val host: EventModelHost, private val setting
         if (reads(uri)) kept.changedOnDisk(FileUris.key(uri), exists)
     }
 
-    /** An editor closed [uri]: what the file on disk says may be something else. */
+    /** An editor closed [uri]: the file on disk may say something else, and it may be a new one that nobody told of. */
     fun closed(uri: String) {
-        if (reads(uri)) kept.sourcesOf(uri).outdated(FileUris.key(uri))
+        if (uri.startsWith("file:")) changedOnDisk(uri, exists = true)
     }
 
     /** No event model is open: nothing is kept. A check under way ends with what it had. */
@@ -76,11 +87,14 @@ internal class EventModels(private val host: EventModelHost, private val setting
     suspend fun sources(uri: String): EventModelSources {
         val now = kept
         val model = FileUris.key(uri)
-        // By their path in lower case: the editor may not write it as the disk does, and one file is not two copies of a ZDL.
-        val files = now.files(model).associateBy { it.lowercase() }.toMutableMap()
-        val open = host.openDocuments().filter { reads(it.ref.uri) }.associateBy { FileUris.key(it.ref.uri) }.filterKeys { eventModeling.isOffered(it, model) }
-        open.keys.forEach { files[it.lowercase()] = it }
-        suspend fun <T : Any> of(sources: Sources<T>) = files.values.filter { it.endsWith(sources.extension, ignoreCase = true) }.mapNotNull { path ->
+        val onDisk = now.files(model)
+        val open = host.openDocuments().filter { reads(it.ref.uri) }.associateBy { FileUris.key(it.ref.uri) }.filterKeys { path ->
+            // An open file of another project is not one that this model could be checked against if it were closed.
+            (!model.startsWith("file:") || path.startsWith("untitled:") || onDisk.hasRootOf(path)) && eventModeling.isOffered(path, model)
+        }
+        // By their path in lower case, as the library compares them: the editor may not write it as the disk does.
+        val files = (onDisk.files + open.keys).associateBy { it.lowercase() }.values
+        suspend fun <T : Any> of(sources: Sources<T>) = files.filter { it.endsWith(sources.extension, ignoreCase = true) }.mapNotNull { path ->
             open[path]?.let { sources.of(path, it.text) } ?: sources.read(path)
         }
         return EventModelSources(of(now.zdls), of(now.zfls))
@@ -124,14 +138,13 @@ internal class EventModels(private val host: EventModelHost, private val setting
         private val changes = mutableMapOf<String, Boolean>()
         private var used = false
 
-        fun sourcesOf(uri: String): Sources<*> = if (uri.endsWith(zfls.extension, ignoreCase = true)) zfls else zdls
-
         fun changedOnDisk(path: String, exists: Boolean) {
             lock.write { if (used) changes[path] = exists }
-            sourcesOf(path).outdated(path)
+            zdls.outdated(path)
+            zfls.outdated(path)
         }
 
-        suspend fun files(model: String): Set<String> {
+        suspend fun files(model: String): Found {
             val folder = model.substringBeforeLast('/')
             val listed = scanning.withLock {
                 lock.write {
@@ -139,10 +152,8 @@ internal class EventModels(private val host: EventModelHost, private val setting
                     found[folder]
                 } ?: list(model).also { lock.write { found[folder] = it } }
             }
-            return lock.read {
-                val (added, removed) = changes.keys.partition { changes[it] == true }
-                listed.files + added.filter { path -> listed.roots.any { WorkspaceFileRules.relativePath(it, path) != null } && eventModeling.isOffered(path, model) } - removed.toSet()
-            }
+            val (added, removed) = lock.read { changes.keys.partition { changes[it] == true } }
+            return Found(listed.roots, listed.files + added.filter { listed.hasRootOf(it) && eventModeling.isOffered(it, model) } - removed.toSet())
         }
 
         private suspend fun list(model: String): Found {
@@ -151,17 +162,22 @@ internal class EventModels(private val host: EventModelHost, private val setting
             val files = folders.flatMapTo(mutableSetOf()) { scan(it, model, Int.MAX_VALUE) }
             if (!outside) return Found(folders, files)
             val project = projectOf(model.substringBeforeLast('/'))
-            return Found(folders + project, files + scan(project, model, MAX_FOLDERS_OUTSIDE))
+            return Found(folders + project, files + scan(project, model, maxFoldersOutside))
         }
 
         private suspend fun scan(folder: String, model: String, most: Int): List<String> {
             var slice = settings.clock()
-            return WorkspaceScanner(host.directories, EXTENSIONS, { _, uri -> !eventModeling.isOffered(uri, model) }, most).scan(folder) {
+            val scanner = WorkspaceScanner(host.directories, EXTENSIONS, { _, uri -> !eventModeling.isOffered(uri, model) }, most)
+            val files = scanner.scan(folder) {
                 if (settings.clock() - slice >= settings.sliceMillis) {
                     settings.yielder()
                     slice = settings.clock()
                 }
             }.map { FileUris.key(it) }
+            if (scanner.stopped && tooLargeLock.write { tooLarge.add(folder) }) {
+                host.log("Only the first $most folders of $folder were searched for the ZDLs and ZFLs of the event models in it, which are outside the workspace folders")
+            }
+            return files
         }
 
         /** Nobody said which folder a file outside the workspace belongs to: the repository it is in, or else its own [folder]. */
@@ -176,7 +192,10 @@ internal class EventModels(private val host: EventModelHost, private val setting
     }
 
     /** [files] on disk, and the folders where one created later belongs to them. */
-    private class Found(val roots: List<String>, val files: Set<String>)
+    private class Found(val roots: List<String>, val files: Set<String>) {
+        /** Whatever the case: the editor may not write the folder as the client did. */
+        fun hasRootOf(path: String) = roots.any { WorkspaceFileRules.relativePath(it.lowercase(), path.lowercase()) != null }
+    }
 
     /**
      * The files of a kind as the library takes them. It keeps in each object what it parsed, so an object is used until the text is
@@ -196,10 +215,12 @@ internal class EventModels(private val host: EventModelHost, private val setting
         private val entries = mutableMapOf<String, Entry>()
 
         fun outdated(path: String) {
-            lock.write { entries[path]?.let { it.changed++ } }
+            // Whoever tells of it may write its path with another case.
+            lock.write { entries.forEach { (known, entry) -> if (known.equals(path, ignoreCase = true)) entry.changed++ } }
         }
 
-        fun of(path: String, text: String): T = lock.write { entry(path).with(path, text) }
+        /** What an editor has: never what was read of the file, as the check that brings it may end after the document was closed. */
+        fun of(path: String, text: String): T = lock.write { entry(path).also { it.read = -1 }.with(path, text) }
 
         /** Null when there is no such file or it cannot be read. */
         suspend fun read(path: String): T? {
@@ -226,7 +247,6 @@ internal class EventModels(private val host: EventModelHost, private val setting
 
         private fun Entry.with(path: String, text: String): T {
             source?.let { if (this.text == text) return it }
-            // The document may be open with something else than the file: then this is not what was read of it.
             this.text = text
             return create(path, text).also { source = it }
         }
@@ -234,6 +254,5 @@ internal class EventModels(private val host: EventModelHost, private val setting
 
     private companion object {
         val EXTENSIONS = setOf(".zdl", ".zfl")
-        const val MAX_FOLDERS_OUTSIDE = 2000
     }
 }
