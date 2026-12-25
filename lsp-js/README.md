@@ -113,7 +113,8 @@ It is checked against the open ZDLs and ZFLs and those on disk in the workspace 
 in; a file outside every workspace folder also against those of its repository, or of its own folder when it is in none (the first 2000
 folders). Open files elsewhere do not count; `untitled:` ones named `*.zdl` or `*.zfl` do. The check runs
 again when it, a ZDL or a ZFL changes, in the editor or, through `workspace/didChangeWatchedFiles`, on disk. In the worker only open
-documents count.
+documents count. Where the server cannot list every folder (the worker, a virtual file system, the limit of folders), a file it lacks may
+exist: there is no `em.module-missing`, `em.event-not-emitted` nor `em.belongs-in-zfl`.
 
 ### Dossier
 

@@ -37,8 +37,8 @@ internal interface EventModelHost {
     fun log(message: String)
 }
 
-/** The ZDLs and ZFLs to check an event model against. */
-internal class EventModelSources(val zdls: List<ZdlFile>, val zfls: List<ZflFile>)
+/** The ZDLs and ZFLs to check an event model against. Unless they are [complete], there may be others that the server cannot find. */
+internal class EventModelSources(val zdls: List<ZdlFile>, val zfls: List<ZflFile>, val complete: Boolean)
 
 /**
  * The diagnostics of event models (spec:flows/event-modeling#em-r12). What is an event model and what is wrong in it is for
@@ -97,11 +97,13 @@ internal class EventModels(
         suspend fun <T : Any> of(sources: Sources<T>) = files.filter { it.endsWith(sources.extension, ignoreCase = true) }.mapNotNull { path ->
             open[path]?.let { sources.of(path, it.text) } ?: sources.read(path)
         }
-        return EventModelSources(of(now.zdls), of(now.zfls))
+        return EventModelSources(of(now.zdls), of(now.zfls), onDisk.complete)
     }
 
+    /** What is not known gives no finding (spec:flows/event-modeling#em-r8): a file that the server cannot find is not a missing one. */
     fun diagnostics(snapshot: DocumentSnapshot, sources: EventModelSources): List<Diagnostic> {
         val findings = eventModeling.check(FileUris.key(snapshot.ref.uri), snapshot.text, sources.zdls, sources.zfls).findings
+            .filter { sources.complete || it.ruleId !in OF_ALL_FILES }
         val lines = snapshot.text.lines()
         return findings.map { diagnostic(snapshot.ref.uri, lines, it) }
     }
@@ -153,19 +155,20 @@ internal class EventModels(
                 } ?: list(model).also { lock.write { found[folder] = it } }
             }
             val (added, removed) = lock.read { changes.keys.partition { changes[it] == true } }
-            return Found(listed.roots, listed.files + added.filter { listed.hasRootOf(it) && eventModeling.isOffered(it, model) } - removed.toSet())
+            return Found(listed.roots, listed.files + added.filter { listed.hasRootOf(it) && eventModeling.isOffered(it, model) } - removed.toSet(), listed.complete)
         }
 
         private suspend fun list(model: String): Found {
-            val folders = host.workspaceFolders().filter { it.startsWith("file:") }
+            val (folders, others) = host.workspaceFolders().partition { it.startsWith("file:") }
             val outside = model.startsWith("file:") && folders.none { WorkspaceFileRules.relativePath(it, model) != null }
-            val files = folders.flatMapTo(mutableSetOf()) { scan(it, model, Int.MAX_VALUE) }
-            if (!outside) return Found(folders, files)
-            val project = projectOf(model.substringBeforeLast('/'))
-            return Found(folders + project, files + scan(project, model, maxFoldersOutside))
+            val project = if (outside) projectOf(model.substringBeforeLast('/')) else null
+            val scans = folders.map { scan(it, model, Int.MAX_VALUE) } + listOfNotNull(project?.let { scan(it, model, maxFoldersOutside) })
+            // Only local folders can be listed: neither those of a virtual file system nor the one of a model in it.
+            val local = others.isEmpty() && (model.startsWith("file:") || model.startsWith("untitled:"))
+            return Found(folders + listOfNotNull(project), scans.flatMapTo(mutableSetOf()) { it.files }, local && scans.isNotEmpty() && scans.all { it.complete })
         }
 
-        private suspend fun scan(folder: String, model: String, most: Int): List<String> {
+        private suspend fun scan(folder: String, model: String, most: Int): Found {
             var slice = settings.clock()
             val scanner = WorkspaceScanner(host.directories, EXTENSIONS, { _, uri -> !eventModeling.isOffered(uri, model) }, most)
             val files = scanner.scan(folder) {
@@ -173,11 +176,11 @@ internal class EventModels(
                     settings.yielder()
                     slice = settings.clock()
                 }
-            }.map { FileUris.key(it) }
+            }.mapTo(mutableSetOf()) { FileUris.key(it) }
             if (scanner.stopped && tooLargeLock.write { tooLarge.add(folder) }) {
                 host.log("Only the first $most folders of $folder were searched for the ZDLs and ZFLs of the event models in it, which are outside the workspace folders")
             }
-            return files
+            return Found(listOf(folder), files, complete = !scanner.stopped && !scanner.unlisted)
         }
 
         /** Nobody said which folder a file outside the workspace belongs to: the repository it is in, or else its own [folder]. */
@@ -191,8 +194,8 @@ internal class EventModels(
         }
     }
 
-    /** [files] on disk, and the folders where one created later belongs to them. */
-    private class Found(val roots: List<String>, val files: Set<String>) {
+    /** [files] on disk, whether they are all, and the folders where one created later belongs to them. */
+    private class Found(val roots: List<String>, val files: Set<String>, val complete: Boolean) {
         /** Whatever the case: the editor may not write the folder as the client did. */
         fun hasRootOf(path: String) = roots.any { WorkspaceFileRules.relativePath(it.lowercase(), path.lowercase()) != null }
     }
@@ -254,5 +257,8 @@ internal class EventModels(
 
     private companion object {
         val EXTENSIONS = setOf(".zdl", ".zfl")
+
+        /** The findings that a ZDL or a ZFL which the library was not given may explain. */
+        val OF_ALL_FILES = setOf("em.module-missing", "em.event-not-emitted", "em.belongs-in-zfl")
     }
 }

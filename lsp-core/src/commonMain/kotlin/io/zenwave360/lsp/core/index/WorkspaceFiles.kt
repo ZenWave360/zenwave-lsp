@@ -67,6 +67,10 @@ internal class WorkspaceScanner(
     var stopped = false
         private set
 
+    /** The last scan could not list the folder it was given: it has nothing to say about what is there. */
+    var unlisted = false
+        private set
+
     suspend fun scan(folderUri: String, tick: suspend () -> Unit): List<String> {
         val root = LoaderDocumentReader.loaderLocation(folderUri).trimEnd('/', '\\')
         val found = mutableListOf<String>()
@@ -74,6 +78,7 @@ internal class WorkspaceScanner(
         pending.add(root to folderUri.trimEnd('/'))
         var listed = 0
         stopped = false
+        unlisted = false
         while (pending.isNotEmpty()) {
             if (listed++ == maxDirectories) {
                 stopped = true
@@ -81,7 +86,11 @@ internal class WorkspaceScanner(
             }
             val (path, uri) = pending.removeFirst()
             tick()
-            val entries = directories.entries(path)?.sortedBy { it.name } ?: continue
+            val entries = directories.entries(path)?.sortedBy { it.name }
+            if (entries == null) {
+                if (path == root) unlisted = true
+                continue
+            }
             for (entry in entries) {
                 tick()
                 val childPath = "$path/${entry.name}"

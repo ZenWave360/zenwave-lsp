@@ -335,6 +335,37 @@ class WorkerWireTest {
         }
     }
 
+    /** EM-R8, EM-R12: a worker lists no folders, so a ZDL or a ZFL that is not open is not a missing one. */
+    @Test
+    fun anEventModelHasNoFindingsAboutTheFilesAWorkerCannotFind(): Promise<Unit> {
+        val client = WorkerClient("/base/kotlin/lsp-js-package/dist/browser/zenwave-lsp-worker.js")
+        val root = "vscode-test-web://mount"
+        val model = "$root/order.md"
+        fun fence(command: String, event: String) = "```mermaid\neventmodeling\n\ntf 01 ui Customer.Form\ntf 02 cmd Shop.$command\ntf 03 evt Shop.$event\n```\n"
+        // The second fence has findings of its own, so that the end of each check is seen.
+        val text = fence("placeOrder", "OrderPaid") + "\n" + fence("buy\uD83D\uDE80", "OrderPlaced")
+        fun codes(params: dynamic) = (params.diagnostics as Array<dynamic>).map { it.code as String }
+        fun findings(code: String) = client.nextNotification("textDocument/publishDiagnostics") { it.uri == model && code in codes(it) }
+        return client.request("initialize", jsonObject("processId" to null, "rootUri" to root, "capabilities" to jsonObject())).then { _: dynamic ->
+            client.notify("initialized", jsonObject())
+            val checked = findings("em.syntax")
+            client.notify("textDocument/didOpen", textDocumentItem(model, "markdown", 1, text))
+            checked
+        }.then { params: dynamic ->
+            assertEquals(listOf("em.syntax"), codes(params))
+            val checked = findings("em.command-missing")
+            client.notify("textDocument/didOpen", textDocumentItem("$root/shop.zdl", "zdl", 1,
+                "config { id \"urn:acme:shop\" }\n@aggregate entity Order { sku String }\nservice OrderService for (Order) {\n" +
+                    "    placeOrder(Order) Order withEvents OrderPlaced\n    payOrder(id) Order withEvents OrderPaid\n}\n" +
+                    "event OrderPlaced { sku String }\nevent OrderPaid { sku String }\n"))
+            checked
+        }.then { params: dynamic ->
+            assertEquals(listOf("em.command-missing", "em.syntax"), codes(params))
+            client.worker.terminate()
+            assertEquals(null, client.workerError)
+        }
+    }
+
     /** DOS-R23: a worker lists no folders and reads no files, so a dossier has what the client opened. */
     @Test
     fun aDossierHasTheOpenDocumentsWhenThereIsNoFileSystem(): Promise<Unit> {
