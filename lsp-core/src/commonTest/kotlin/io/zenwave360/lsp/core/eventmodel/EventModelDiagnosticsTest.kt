@@ -293,17 +293,7 @@ class EventModelDiagnosticsTest {
     fun aProjectOutsideTheWorkspaceWithTooManyFoldersIsSaidOnce() = runTest {
         val disk = Disk("file:///d:/repo/.git/HEAD" to "", "file:///d:/repo/a/a.zdl" to zdl(), "file:///d:/repo/b/b.zdl" to zdl(id = "urn:acme:other"))
         val logged = mutableListOf<String>()
-        val models = EventModels(
-            object : EventModelHost {
-                override val directories = disk
-                override fun workspaceFolders() = listOf(WS)
-                override fun openDocuments() = emptyList<DocumentSnapshot>()
-                override suspend fun read(uri: String) = ClosedRead.Text(disk.read(uri))
-                override fun log(message: String) { logged += message }
-            },
-            BackgroundIndexSettings(),
-            maxFoldersOutside = 2,
-        )
+        val models = eventModels(disk, maxFoldersOutside = 2) { logged += it }
 
         assertEquals(listOf("file:///d:/repo/a/a.zdl"), models.sources("file:///d%3A/repo/order.md").zdls.map { it.path })
         models.clear()
@@ -331,12 +321,98 @@ class EventModelDiagnosticsTest {
         val server = server(Disk(), "vscode-vfs://github/acme/shop")
         val model = "vscode-vfs://github/acme/shop/order.md"
         server.open(model, fence("buy"))
-        assertEquals("em.module-missing", server.found(model).single().substringBefore(' '))
+        assertEquals(emptyList(), server.found(model))
 
         server.open("vscode-vfs://github/acme/shop/shop.zdl", zdl(), "zdl")
 
         assertEquals(listOf("em.command-missing 4:10-18"), server.found(model))
     }
+
+    /** One finding for each rule that a file which is not here may explain, and one that none can. */
+    private val unexplained = "${fence()}\n```mermaid\neventmodeling\n\n" + listOf(
+        "ui Customer.Form", "cmd Auto.start", "evt Auto.Paid",
+        "ui Customer.Form", "cmd Auto.start", "evt Auto.Started",
+        "pcr Robot.One", "cmd Auto.first", "evt Auto.First",
+        "pcr Robot.Two", "cmd Auto.second", "evt Auto.Second",
+        "ui Customer.Form", "cmd Auto.nothing",
+    ).mapIndexed { index, frame -> "tf ${"${index + 1}".padStart(2, '0')} $frame\n" }.joinToString("") + "```\n"
+
+    private val auto = """
+        config { id "urn:acme:auto" }
+        @aggregate entity Job { name String }
+        service JobService for (Job) {
+            start(id) Job withEvents Started
+            pay(id) Job withEvents Paid
+            first(id) Job withEvents First
+            second(id) Job withEvents Second
+        }
+        event Started { jobId String }
+        event Paid { jobId String }
+        event First { jobId String }
+        event Second { jobId String }
+    """
+    private val always = listOf("em.command-missing")
+    private val onlyComplete = listOf("em.belongs-in-zfl", "em.command-missing", "em.event-not-emitted", "em.module-missing")
+
+    private suspend fun ZenwaveLanguageServer.rules(uri: String) = found(uri).map { it.substringBefore(' ') }.distinct().sorted()
+
+    @Test
+    fun whatAFileThatIsNotThereWouldExplainIsAFindingWhenAllTheFilesAreKnown() = runTest {
+        val outside = "file:///d%3A/repo/order.md"
+        val untitled = "untitled:order.md"
+        val server = server(Disk("$WS/auto.zdl" to auto, "file:///d:/repo/.git/HEAD" to "", "file:///d:/repo/auto.zdl" to auto))
+        for (model in listOf(MODEL, outside, untitled)) {
+            server.open(model, unexplained)
+            assertEquals(onlyComplete, server.rules(model), model)
+        }
+    }
+
+    @Test
+    fun itIsNotWhenThereIsNoLocalFolderToList() = runTest {
+        for ((folders, model) in listOf(
+            listOf("vscode-test-web://mount") to "vscode-test-web://mount/order.md",
+            emptyList<String>() to "untitled:order.md",
+            // Some folders can be listed and the one of the model, or another one, cannot.
+            listOf(WS) to "vscode-vfs://github/acme/order.md",
+            listOf(WS, "vscode-vfs://github/acme") to MODEL,
+        )) {
+            val server = server(Disk("$WS/a.txt" to ""), *folders.toTypedArray())
+            server.open(model, unexplained)
+            server.open(if (model == MODEL) "$WS/auto.zdl" else "${model.substringBeforeLast("order.md")}auto.zdl", auto, "zdl")
+            assertEquals(always, server.rules(model), "$folders $model")
+        }
+    }
+
+    @Test
+    fun itIsNotWhenAFolderCannotBeListed() = runTest {
+        val gone = "file:///e:/gone"
+        val server = server(Disk("$WS/auto.zdl" to auto), WS, gone)
+        server.open(MODEL, unexplained)
+
+        assertEquals(always, server.rules(MODEL))
+    }
+
+    @Test
+    fun itIsNotWhenTheSearchStoppedAtItsLimit() = runTest {
+        val disk = Disk("file:///d:/repo/.git/HEAD" to "", "file:///d:/repo/a/auto.zdl" to auto, "file:///d:/repo/b/b.zdl" to zdl(id = "urn:acme:other"))
+        val model = DocumentSnapshot(DocumentRef("file:///d%3A/repo/order.md", "markdown", 1), unexplained)
+        suspend fun rules(most: Int) = eventModels(disk, most).let { it.diagnostics(model, it.sources(model.ref.uri)) }.map { it.code!! }.distinct().sorted() - "em.input-not-shown"
+
+        assertEquals(always, rules(2))
+        assertEquals(onlyComplete, rules(3))
+    }
+
+    private fun eventModels(disk: Disk, maxFoldersOutside: Int, log: (String) -> Unit = {}) = EventModels(
+        object : EventModelHost {
+            override val directories = disk
+            override fun workspaceFolders() = emptyList<String>()
+            override fun openDocuments() = emptyList<DocumentSnapshot>()
+            override suspend fun read(uri: String) = ClosedRead.Text(disk.read(uri))
+            override fun log(message: String) = log(message)
+        },
+        BackgroundIndexSettings(),
+        maxFoldersOutside,
+    )
 
     @Test
     fun anEmlangFileIsNothingElseAndOneThatIsNotSaysSo() = runTest {
