@@ -34,8 +34,8 @@ internal class NavigationMapRequest(params: String) {
         candidates = all["candidates"].orNull()?.let { RequestParams.strings(it, "candidates") }
     }
 
-    /** The JSON of the answer. A [DocumentRequestException] says why there is none: neither [uri] nor any other file of its folder has an event model. */
-    suspend fun answer(eventModels: EventModels, host: EventModelHost): String {
+    /** The JSON of the answer. A [DocumentRequestException] says why there is none: neither [uri] nor any other file of its folder has an event model. [watched] as in [EventModels.sources]. */
+    suspend fun answer(eventModels: EventModels, host: EventModelHost, watched: Boolean): String {
         val asked = FileUris.key(uri)
         val open = host.openDocuments().associate { FileUris.key(it.ref.uri) to it.text }
         val own = open[asked]?.let { ClosedRead.Text(it) } ?: host.read(asked)
@@ -55,7 +55,7 @@ internal class NavigationMapRequest(params: String) {
             throw if (own is ClosedRead.Missing) DocumentRequestException(DocumentFailureKind.DOCUMENT_NOT_FOUND, "$uri does not exist, $others")
             else DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri has no event model, $others")
         }
-        val sources = eventModels.sources(uri, candidates)
+        val sources = eventModels.sources(uri, candidates, watched)
         problems += sources.unreadable.map(::unreadable)
         // The only thread of the JS server attends to others before the models are read.
         yieldToEventLoop()

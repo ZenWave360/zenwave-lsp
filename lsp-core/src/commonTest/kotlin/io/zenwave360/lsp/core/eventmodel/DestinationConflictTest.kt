@@ -21,6 +21,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -188,11 +190,79 @@ class DestinationConflictTest {
 
     @Test
     fun whatSeveralEventModelsSayOfACommandIsSaidOnce() = runTest {
-        val server = server(Disk(MODEL to fence(), "$WS/em/copy/b.md" to fence(), "$WS/em/other/c.md" to fence("getOrder", "Order")))
+        val server = server(Disk(MODEL to fence(), "$WS/em/copy/b.md" to fence(), "$WS/em/copy/c.md" to fence().replace("Customer.Form", "Clerk.Form").replace("Customer.Orders", "Clerk.Orders")))
         server.open(ZDL, zdl())
 
-        assertEquals(listOf(MODEL, "$WS/em/copy/b.md").map(FileUris::key), server.conflicts().single().relatedInformation.map { it.uri })
+        assertEquals(listOf(MODEL, "$WS/em/copy/b.md", "$WS/em/copy/c.md").map(FileUris::key), server.conflicts().single().relatedInformation.map { it.uri })
         assertEquals(1, server.fixes().size)
+    }
+
+    @Test
+    fun thereIsNoFixWhenTheEventModelsOfAnotherFolderDoNotAgree() = runTest {
+        val other = "$WS/em/other/c%20d.md"
+        suspend fun ZenwaveLanguageServer.disagreeing() = conflicts().also {
+            assertEquals(emptyList(), fixes())
+            it.forEach { conflict -> assertTrue("One page cannot be both" in conflict.message, conflict.message) }
+        }
+
+        // It is right with the ZDL as it is.
+        val right = server(Disk(MODEL to fence(), other to fence("getOrder", "Order"), "$WS/em/copy/b.md" to fence()))
+        right.open(ZDL, zdl())
+        val conflict = right.disagreeing().single()
+        assertTrue("'Order' at c d.md:7." in conflict.message, conflict.message)
+        assertEquals(listOf(MODEL, "$WS/em/copy/b.md").map(FileUris::key), conflict.relatedInformation.map { it.uri }.sortedDescending().sortedBy { "copy" in it })
+
+        // The two of them are wrong, each with its own page.
+        val clients = "\n```mermaid\neventmodeling\n\ntf 01 rmo Shop.listClients\ntf 02 ui Customer.Clients\n```\n"
+        val details = "\n```mermaid\neventmodeling\n\ntf 01 rmo Shop.getOrder\ntf 02 ui Customer.Order\n```\n"
+        val wrong = server(Disk(MODEL to fence() + details, other to fence("listClients", "Clients") + clients + details))
+        wrong.open(ZDL, zdl() + "@aggregate entity Client { name String }\n@ui(\"/clients\") service ClientService for (Client) { @get listClients() Client[] }\n")
+        assertEquals(2, wrong.disagreeing().size)
+
+        // The one that says nothing of the command, or not where it leads, is not against it.
+        val silent = server(Disk(MODEL to fence(), other to "```mermaid\neventmodeling\n\ntf 01 ui Customer.Form\ntf 02 cmd Shop.placeOrder\ntf 03 evt Shop.OrderPlaced\n```\n"))
+        silent.open(ZDL, zdl())
+        silent.conflicts()
+        assertEquals(1, silent.fixes().size)
+    }
+
+    @Test
+    fun aZdlWithALoneCarriageReturnHasNoFix() = runTest {
+        val server = server(Disk(MODEL to fence()))
+        server.open(ZDL, zdl().replace("\n", "\r\n"))
+        server.conflicts()
+        assertEquals(1, server.fixes().size)
+
+        server.change(ZDL, "/* a\rb */" + zdl(), 2)
+
+        assertEquals(1, server.conflicts().size)
+        assertEquals(emptyList(), server.fixes())
+    }
+
+    @Test
+    fun thousandsOfChangesAtOnceAreAttendedInAMoment() = runTest {
+        val notes = (1..4000).map { "$WS/docs/$it.md" }
+        val server = server(Disk(MODEL to fence(), *notes.map { it to "# Note\n" }.toTypedArray()))
+        server.open(ZDL, zdl())
+        assertEquals(1, server.conflicts().size)
+
+        val start = TimeSource.Monotonic.markNow()
+        val linking = server.workspaceFilesChanged(notes.map { WatchedFileChange(it, WatchedFileChangeKind.CHANGED) })
+        val elapsed = start.elapsedNow()
+
+        assertEquals(listOf(ZDL), linking)
+        assertTrue(elapsed < 5.seconds, "$elapsed")
+    }
+
+    @Test
+    fun aChangeToldWithAnotherCaseIsOfTheSameFile() = runTest {
+        val disk = Disk(MODEL to fence())
+        val server = server(disk)
+        server.open(ZDL, zdl())
+        assertEquals(1, server.conflicts().size)
+        disk.texts[FileUris.key(MODEL)] = fence("getOrder", "Order")
+        server.workspaceFilesChanged(listOf(WatchedFileChange(MODEL.uppercase().replace("FILE:", "file:"), WatchedFileChangeKind.CHANGED)))
+        assertEquals(emptyList(), server.conflicts())
     }
 
     @Test

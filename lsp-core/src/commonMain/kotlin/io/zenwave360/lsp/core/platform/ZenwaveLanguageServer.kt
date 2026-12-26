@@ -315,10 +315,10 @@ class ZenwaveLanguageServer(
                 else -> indexer.changedOnDisk(change.uri)
             }
             if (change.kind != WatchedFileChangeKind.CHANGED) refreshLinkedTo(change.uri)
-            eventModels.changedOnDisk(change.uri, exists = change.kind != WatchedFileChangeKind.DELETED)
         }
+        eventModels.changedOnDisk(changes.associate { it.uri to (it.kind != WatchedFileChangeKind.DELETED) })
         // FV-R2: what a file on disk says changed, so the open documents that link it are to be checked again (an open file is not re-read)
-        return changes.filter { sessionStore.get(it.uri) == null }.flatMap { openDocumentsLinking(it.uri) }.distinct()
+        return openDocumentsLinking(changes.map { it.uri }.filter { sessionStore.get(it) == null }).distinct()
     }
 
     /** Whether the reference index is still being built, and whether it is partial (`zenwave/indexStatus`). */
@@ -503,13 +503,25 @@ class ZenwaveLanguageServer(
      * the winner does not change what they say. Closed documents are not. A ZDL or a ZFL may be the one of any event model (EM-R12),
      * and an event model, or any ZDL or ZFL beside it, may change what is said of any other ZDL (NAV-R17).
      */
-    fun openDocumentsLinking(uri: String): List<String> {
+    fun openDocumentsLinking(uri: String): List<String> = openDocumentsLinking(listOf(uri))
+
+    /** Those of all of [uris]: they may be thousands, so what is the same for many is looked for once. */
+    private fun openDocumentsLinking(uris: List<String>): List<String> {
+        val models = if (uris.any(eventModels::reads)) openEventModels() else emptyList()
+        // A ZDL is not checked again because of itself, so two of them are enough to know.
+        val changing = uris.asSequence().filter(::changesMaps).map(FileUris::key).distinct().take(2).toList()
+        val zdls = if (changing.isEmpty()) emptyList() else sessionStore.getAll().map { it.ref.uri }.filter { zdl -> isComparedZdl(zdl) && changing.any { it != FileUris.key(zdl) } }
+        return models + zdls + uris.flatMap(::linking)
+    }
+
+    private fun changesMaps(uri: String) =
+        eventModels.reads(uri) || mayBeEventModel(uri) && (sessionStore.get(uri) == null || isOpenEventModel(uri) || eventModels.wasEventModel(uri))
+
+    /** The ones that link [uri], when it matters to them. */
+    private fun linking(uri: String): List<String> {
         val key = FileUris.key(uri)
         val candidates = linkLock.read { linkedBy[key]?.toList().orEmpty() }.filter { it != uri }
-        val models = if (eventModels.reads(uri)) openEventModels() else emptyList()
-        val changesMaps = eventModels.reads(uri) || mayBeEventModel(uri) && (sessionStore.get(uri) == null || isOpenEventModel(uri) || eventModels.wasEventModel(uri))
-        val zdls = if (changesMaps) sessionStore.getAll().map { it.ref.uri }.filter { isComparedZdl(it) && FileUris.key(it) != key } else emptyList()
-        return models + zdls + candidates.filter { document ->
+        return candidates.filter { document ->
             val snapshot = sessionStore.get(document) ?: return@filter false
             val entry = getOrBuildCacheEntry(snapshot)
             val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return@filter false
@@ -601,13 +613,9 @@ class ZenwaveLanguageServer(
         if (!mayBeEventModel(request.uri)) {
             throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "${request.uri} is not a file of an event model")
         }
-        try {
-            return request.answer(eventModels, eventModelHost)
-        } finally {
-            // Unless somebody tells what changes on disk from here to the next request, which is only for the workspace folders.
-            val watched = watchesFiles && workspaceFolders.any { WorkspaceFileRules.relativePath(it, request.uri) != null }
-            if (!watched && !usesEventModels()) eventModels.clear()
-        }
+        // Whether somebody tells what changes on disk from here to the next request, which is only for the workspace folders.
+        val watched = watchesFiles && workspaceFolders.any { WorkspaceFileRules.relativePath(it, request.uri) != null }
+        return request.answer(eventModels, eventModelHost, watched)
     }
 
     /** The selection a dossier file has; the default one when it does not exist or is empty. */

@@ -270,8 +270,15 @@ class NavigationMapRequestTest {
         // Nobody watches the files and no event model is open.
         assertEquals(listOf(2, 2), listOf(read(), read()))
 
+        // Nor does an open ZDL keep them, whatever it has to do with the map.
+        val unrelated = "file:///d%3A/other/unrelated.zdl"
+        server.open(unrelated, zdl(id = "urn:acme:unrelated"), "zdl")
+        server.diagnosticsWithLinks(unrelated)
+        assertEquals(listOf(2, 2), listOf(read(), read()))
+
         server.watchesFiles = true
-        assertEquals(listOf(2, 0), listOf(read(), read()))
+        read()
+        assertEquals(0, read())
         disk.texts[FileUris.key(ZDL)] = zdl("buy")
         server.workspaceFilesChanged(listOf(WatchedFileChange(ZDL, WatchedFileChangeKind.CHANGED)))
         testScheduler.runCurrent()
@@ -280,6 +287,9 @@ class NavigationMapRequestTest {
         // What is outside the workspace folders is not watched.
         read(outside)
         assertEquals(2, read(outside))
+        disk.texts["file:///d:/loose/shop.zdl"] = zdl()
+        assertEquals(3, read(outside), "a new one is found")
+        server.close(unrelated)
 
         // The diagnostics use what a request read.
         server.map()

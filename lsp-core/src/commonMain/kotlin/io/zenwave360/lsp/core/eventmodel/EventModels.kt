@@ -7,6 +7,8 @@ import io.zenwave360.language.eventmodeling.model.EventModelFinding
 import io.zenwave360.language.eventmodeling.navigation.DestinationConflict
 import io.zenwave360.language.eventmodeling.navigation.EventModelFile
 import io.zenwave360.language.eventmodeling.navigation.NavigationMaps
+import io.zenwave360.language.eventmodeling.navigation.NavigationPlace
+import io.zenwave360.language.eventmodeling.navigation.NavigationResultKind
 import io.zenwave360.language.zfl.semantic.Severity
 import io.zenwave360.lsp.core.contracts.CodeAction
 import io.zenwave360.lsp.core.contracts.Diagnostic
@@ -93,14 +95,14 @@ internal class EventModels(
     /** Whether an event model is checked against files with this name. */
     fun reads(uri: String): Boolean = WorkspaceFileRules.hasSupportedExtension(uri, EXTENSIONS)
 
-    /** The file [uri] was created or changed on disk, or with [exists] false deleted. */
-    fun changedOnDisk(uri: String, exists: Boolean) {
-        if (reads(uri) || mayBe(uri)) kept.changedOnDisk(FileUris.key(uri), exists)
+    /** Each file was created or changed on disk, or when it is false deleted. A `git checkout` gives thousands of them. */
+    fun changedOnDisk(changes: Map<String, Boolean>) {
+        kept.changedOnDisk(changes.filterKeys { reads(it) || mayBe(it) }.mapKeys { FileUris.key(it.key) })
     }
 
     /** An editor closed [uri]: the file on disk may say something else, and it may be a new one that nobody told of. */
     fun closed(uri: String) {
-        if (uri.startsWith("file:")) changedOnDisk(uri, exists = true)
+        if (uri.startsWith("file:")) changedOnDisk(mapOf(uri to true))
     }
 
     /** Whether [uri] was an event model the last time that a ZDL was checked. */
@@ -113,9 +115,11 @@ internal class EventModels(
 
     /**
      * Those of the open documents and, for the rest, of the files on disk, or of [candidates], the files that the client found instead.
-     * [checked] goes as it is, though the editor may have another text by now.
+     * Unless they are [watched], nobody tells what changes on disk, so they are read now and not kept.
      */
-    suspend fun sources(uri: String, candidates: List<String>? = null, checked: DocumentSnapshot? = null): EventModelSources = sources(kept, uri, candidates, checked)
+    suspend fun sources(uri: String, candidates: List<String>? = null, watched: Boolean = true): EventModelSources = sources(if (watched) kept else Kept(), uri, candidates, null)
+
+    /** [checked] goes as it is, though the editor may have another text by now. */
 
     private suspend fun sources(now: Kept, uri: String, candidates: List<String>?, checked: DocumentSnapshot?): EventModelSources {
         val model = FileUris.key(uri)
@@ -190,27 +194,61 @@ internal class EventModels(
                     open[file]?.let { now.models.of(file, it.text) } ?: now.models.read(file, unreadable)
                 }
                 .filter { it.isEventModel }.map { it.file }.groupBy { folder(it.path) } - unreadable.map(::folder).toSet()
-            val lines = zdl.text.lines()
-            folders.flatMap { (folder, models) ->
+            val compared = folders.mapNotNull { (folder, models) ->
                 if (!wanted()) return null
                 val sources = sources(now, models.first().path, null, zdl)
-                if (sources.zdls.none { it.path.equals(path, ignoreCase = true) }) return@flatMap emptyList()
-                now.conflicts(folder, models, sources).filter { it.place.file.equals(path, ignoreCase = true) }
-                    .map { conflict -> conflict to models.first { it.path == conflict.eventModel.file } }
-            }.groupBy { (conflict) -> conflict.place to (conflict.fix?.edits ?: conflict.message) }.values
-                // Several event models may say the same of a command, as the copies in another format do: it is said once.
-                .map { same -> finding(zdl.ref.uri, lines, same.first().first, same.map { (conflict, model) -> related(conflict, open[model.path]?.ref?.uri ?: model.path, model.text.lines()) }.distinct()) }
+                if (sources.zdls.none { it.path.equals(path, ignoreCase = true) }) return@mapNotNull null
+                now.compared(folder, models, sources)
+            }
+            val said = said(compared.flatMap { of -> of.conflicts.filter { it.place.file.equals(path, ignoreCase = true) }.map { of to it } }, compared, zdl.text.lines(), wanted) ?: return null
+            val texts = folders.values.flatten().associate { it.path to it.text.lines() }
+            val uris = open.entries.associate { (key, document) -> key.lowercase() to document.ref.uri }
+            said.map { conflict ->
+                finding(zdl, conflict, conflict.eventModels.map { place ->
+                    RelatedInformation(uris[place.file.lowercase()] ?: place.file, range(texts[place.file].orEmpty(), place.line, place.column, place.line, place.endColumn), "The command in the event model")
+                })
+            }
         }
+    }
+
+    /**
+     * [conflicts], what each folder says of the ZDL with these [lines], as one. When several say the same of a command, as the copies in
+     * another format do, it is said once. A fix that another folder does not agree with is not one: the library says why, as it does for
+     * the event models of one folder. Null when it is not [wanted] any more.
+     */
+    private suspend fun said(conflicts: List<Pair<Compared, DestinationConflict>>, compared: List<Compared>, lines: List<String>, wanted: () -> Boolean): List<DestinationConflict>? {
+        val groups = conflicts.groupBy({ (_, conflict) -> conflict.place to (conflict.fix?.edits ?: conflict.message) }) { it }.values
+        val folders = mutableSetOf<Compared>()
+        val disputed = mutableSetOf<NavigationPlace>()
+        for (same in groups) {
+            val place = same.first().second.place
+            if (same.first().second.fix == null) continue
+            val agreeing = same.map { it.first }.toSet()
+            val name = range(lines, place.line, place.column, place.line, place.endColumn).let { lines[it.start.line].substring(it.start.character, it.end.character) }
+            val others = (compared - agreeing).filter { other ->
+                conflicts.any { (of, conflict) -> of === other && conflict.place == place } || other.models.any { name in it.text } && other.leadsSomewhere(place)
+            }
+            if (others.isEmpty()) continue
+            disputed += place
+            folders += agreeing + others
+        }
+        val merged = groups.map { same -> same.first().second.copy(eventModels = same.flatMap { it.second.eventModels }.distinct()) }
+        if (disputed.isEmpty()) return merged
+        giveWay()
+        if (!wanted()) return null
+        val sources = folders.first().sources
+        val together = maps.destinationConflicts(folders.flatMap { it.models }, sources.zdls, sources.zfls).filter { it.place in disputed }
+        val settled = together.map { it.place }.toSet()
+        // The same screen may have other views in each folder, and together they are no conflict.
+        return merged.filter { it.place !in settled }
+            .map { if (it.place in disputed && it.fix != null) it.copy(fix = null, message = "${it.message} There is no quick fix, as the event models of another folder do not agree.") else it } + together
     }
 
     private fun folder(path: String) = path.substringBeforeLast('/').lowercase()
 
-    private fun related(conflict: DestinationConflict, uri: String, lines: List<String>): RelatedInformation {
-        val place = conflict.eventModel
-        return RelatedInformation(uri, range(lines, place.line, place.column, place.line, place.endColumn), "The command in the event model")
-    }
-
-    private fun finding(uri: String, lines: List<String>, conflict: DestinationConflict, related: List<RelatedInformation>): ConflictFinding {
+    private fun finding(zdl: DocumentSnapshot, conflict: DestinationConflict, related: List<RelatedInformation>): ConflictFinding {
+        val uri = zdl.ref.uri
+        val lines = zdl.text.lines()
         val place = conflict.place
         val diagnostic = Diagnostic(
             uri = uri,
@@ -222,8 +260,10 @@ internal class EventModels(
             data = mapOf("language" to "zdl"),
             relatedInformation = related,
         )
+        // An editor ends a line at a lone CR and the library does not: the edits would go to another line.
+        val isSameForBoth = !LONE_CR.containsMatchIn(zdl.text)
         // The event model may be the one to change, so it is not the preferred action, which an editor applies without asking.
-        val fix = conflict.fix?.takeIf { it.file == place.file }?.let { fix ->
+        val fix = conflict.fix?.takeIf { it.file == place.file && isSameForBoth }?.let { fix ->
             CodeAction(fix.title, "quickfix", fix.edits.map { DocumentEdit(uri, range(lines, it.line, it.column, it.endLine, it.endColumn), it.newText) }, listOf(diagnostic), isPreferred = false)
         }
         return ConflictFinding(diagnostic, fix)
@@ -233,7 +273,12 @@ internal class EventModels(
     private class ModelText(val file: EventModelFile, val isEventModel: Boolean)
 
     /** What a folder of event models said, and of which files. */
-    private class Compared(val models: List<EventModelFile>, val sources: EventModelSources, val conflicts: List<DestinationConflict>) {
+    private inner class Compared(val models: List<EventModelFile>, val sources: EventModelSources, val conflicts: List<DestinationConflict>) {
+        private val actions by lazy { maps.read(models, sources.zdls, sources.zfls).graph.actions }
+
+        /** Whether an event model has the command at [place] of a ZDL, and a screen after it. */
+        fun leadsSomewhere(place: NavigationPlace) = actions.any { action -> action.zdl == place && action.results.any { it.kind == NavigationResultKind.EVENT && it.to != null } }
+
         fun isOf(models: List<EventModelFile>, sources: EventModelSources) =
             areSame(this.models, models) && areSame(this.sources.zdls, sources.zdls) && areSame(this.sources.zfls, sources.zfls)
 
@@ -265,18 +310,22 @@ internal class EventModels(
         private val changes = mutableMapOf<String, Boolean>()
         private var used = false
 
-        fun changedOnDisk(path: String, exists: Boolean) {
-            lock.write { if (used) changes[path] = exists }
-            zdls.outdated(path)
-            zfls.outdated(path)
-            models.outdated(path)
+        /** [changes], and what [files] gave with them, by the folder that [listing] says. */
+        private val current = mutableMapOf<String, Found>()
+
+        fun changedOnDisk(paths: Map<String, Boolean>) {
+            lock.write {
+                if (used) changes += paths
+                current.clear()
+            }
+            listOf(zdls, zfls, models).forEach { it.outdated(paths.keys) }
         }
 
         /** The JS server has one thread, which attends to others between two folders. */
-        suspend fun conflicts(folder: String, models: List<EventModelFile>, sources: EventModelSources): List<DestinationConflict> {
-            compared[folder]?.takeIf { it.isOf(models, sources) }?.let { return it.conflicts }
+        suspend fun compared(folder: String, models: List<EventModelFile>, sources: EventModelSources): Compared {
+            compared[folder]?.takeIf { it.isOf(models, sources) }?.let { return it }
             yieldToEventLoop()
-            return maps.destinationConflicts(models, sources.zdls, sources.zfls).also { compared[folder] = Compared(models, sources, it) }
+            return Compared(models, sources, maps.destinationConflicts(models, sources.zdls, sources.zfls)).also { compared[folder] = it }
         }
 
         /** What is offered to a file depends on its folder only when it is in a hidden or generated one, or outside the workspace. */
@@ -294,8 +343,13 @@ internal class EventModels(
                     found[folder]
                 } ?: list(model).also { lock.write { found[folder] = it } }
             }
-            val (added, removed) = lock.read { changes.keys.partition { changes[it] == true } }
-            return Found(listed.roots, listed.files + added.filter { listed.hasRootOf(it) && eventModeling.isOffered(it, model) } - removed.toSet(), listed.complete)
+            return lock.write {
+                current.getOrPut(folder) {
+                    val (added, removed) = changes.keys.partition { changes[it] == true }
+                    val new = added.filter { it !in listed.files && listed.hasRootOf(it) && eventModeling.isOffered(it, model) }
+                    Found(listed.roots, listed.files + new - removed.toSet(), listed.complete)
+                }
+            }
         }
 
         private suspend fun list(model: String): Found {
@@ -345,6 +399,7 @@ internal class EventModels(
         private val create: (path: String, text: String) -> T,
     ) {
         private inner class Entry {
+            var path: String? = null
             var text: String? = null
             var source: T? = null
 
@@ -354,14 +409,13 @@ internal class EventModels(
         }
 
         private val lock = PlatformReadWriteLock()
+
+        /** By their path in lower case: whoever tells of a change may write it with another one. */
         private val entries = mutableMapOf<String, Entry>()
 
-        fun outdated(path: String) {
-            // Whoever tells of it may write its path with another case.
-            lock.write { entries.forEach { (known, entry) -> if (known.equals(path, ignoreCase = true)) entry.changed++ } }
-        }
+        fun outdated(paths: Collection<String>) = lock.write { paths.forEach { path -> entries[path.lowercase()]?.let { it.changed++ } } }
 
-        fun known(path: String): T? = lock.read { entries.entries.firstOrNull { it.key.equals(path, ignoreCase = true) }?.value?.source }
+        fun known(path: String): T? = lock.read { entries[path.lowercase()]?.source }
 
         /** What an editor has: never what was read of the file, as the check that brings it may end after the document was closed. */
         fun of(path: String, text: String): T = lock.write { entry(path).also { it.read = -1 }.with(path, text) }
@@ -389,12 +443,13 @@ internal class EventModels(
             }
         }
 
-        private fun entry(path: String) = entries.getOrPut(path) { Entry() }
+        private fun entry(path: String) = entries.getOrPut(path.lowercase()) { Entry() }
 
         private fun Entry.with(path: String, text: String): T {
-            source?.let { if (this.text == text) return it }
+            source?.let { if (this.text == text && this.path == path) return it }
             return create(path, text).also {
                 source = it
+                this.path = path
                 this.text = text.takeIf { _ -> keepsText(it) }
             }
         }
@@ -402,6 +457,7 @@ internal class EventModels(
 
     private companion object {
         val EXTENSIONS = setOf(".zdl", ".zfl")
+        val LONE_CR = Regex("\r(?!\n)")
 
         /** The findings that a ZDL or a ZFL which the library was not given may explain. */
         val OF_ALL_FILES = setOf("em.module-missing", "em.event-not-emitted", "em.belongs-in-zfl")
