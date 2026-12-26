@@ -188,6 +188,17 @@ class ZenwaveLanguageServer(
 
     private fun openEventModels(): List<String> = sessionStore.getAll().map { it.ref.uri }.filter(::isOpenEventModel)
 
+    /** A local ZDL, which the event models of the workspace may say something of (spec:flows/navigation-map#nav-r17). */
+    private fun isComparedZdl(uri: String) = uri.startsWith("file:") && uri.endsWith(".zdl")
+
+    /** Whether some open document is checked with the files that [eventModels] keeps. */
+    private fun usesEventModels() = sessionStore.getAll().any { isComparedZdl(it.ref.uri) } || openEventModels().isNotEmpty()
+
+    /** The quick fixes of an open ZDL, by its key, and the text that they were worked out for. */
+    private class ConflictFixes(val text: String, val actions: List<CodeAction>)
+
+    private val conflictFixes = mutableMapOf<String, ConflictFixes>()
+
     /** What a document contributes and the locations it lists, with whether each was known when it was worked out. */
     private class Contributed(val contributions: List<CrossReferenceContribution>, val links: List<String>, val flags: List<Boolean>)
 
@@ -266,12 +277,11 @@ class ZenwaveLanguageServer(
             parsedCache.remove(FileUris.key(uri))
             importRuns.remove(uri)
             shownEventModels.remove(FileUris.key(uri))
+            conflictFixes.remove(FileUris.key(uri))
         }
         eventModels.closed(uri)
-        if (mayBeEventModel(uri)) {
-            if (openEventModels().isEmpty()) eventModels.clear()
-            return
-        }
+        if ((mayBeEventModel(uri) || isComparedZdl(uri)) && !usesEventModels()) eventModels.clear()
+        if (mayBeEventModel(uri)) return
         // NAV-R20: a closed local file keeps the references it contributes; the file on disk is read again for
         // whatever the editor discarded. Any other address (zenwave:, a virtual file system) is dropped as before.
         if (uri.startsWith("file:")) indexer.closed(uri) else forgetContributions(uri)
@@ -375,7 +385,7 @@ class ZenwaveLanguageServer(
     }
 
     /** Whether some diagnostics of the open document [uri] come from other documents: they are found by [publishDiagnosticsWithLinks]. */
-    fun hasLinkCheck(uri: String): Boolean = uri.endsWith(".zfl") || isOpenEventModel(uri)
+    fun hasLinkCheck(uri: String): Boolean = uri.endsWith(".zfl") || isComparedZdl(uri) || isOpenEventModel(uri)
 
     fun hover(uri: String, position: Position): HoverResult? =
         withEntry(uri) { entry, snapshot ->
@@ -417,14 +427,14 @@ class ZenwaveLanguageServer(
     /**
      * The diagnostics of an open document with those for its links to other documents: a ZFL `@zdl` naming a missing ZDL
      * (NAV-R7) and what the reachable ZDLs say about its flows, from the cross-file linter, the walk and the explorer
-     * (FV-R1, FX-R9); or those of an event model against the ZDLs and ZFLs there are (EM-R12). Always the whole list, possibly
+     * (FV-R1, FX-R9); or those of an event model against the ZDLs and ZFLs there are (EM-R12), and what the event models say of a ZDL (NAV-R17). Always the whole list, possibly
      * with no link findings, so that a client drops what a fix removed. Null
      * when the document is not open, cannot answer, or [check] was superseded by a later one while this one was reading.
      * Reading is why this is apart from [diagnostics], which answers at once.
      */
     suspend fun diagnosticsWithLinks(uri: String, check: Int = beginLinkCheck(uri)): List<Diagnostic>? {
         var result: List<Diagnostic>? = null
-        publishDiagnosticsWithLinks(uri, check) { result = it }
+        checkLinks(uri, check, Duration.ZERO) { diagnostics, _ -> result = diagnostics }
         return result
     }
 
@@ -432,8 +442,12 @@ class ZenwaveLanguageServer(
      * [diagnosticsWithLinks], given to [publish] while nothing can supersede [check]: once an edit or a close of the document is
      * handled, no earlier check publishes. [publish] is not called when there is nothing to publish. A [pause] first lets a burst of
      * edits be checked once; it is cut short for a document that has gone without a result for long, whose user never stops typing.
+     * A ZDL that the event models have nothing to say of, now or before, has what [diagnosticsAtOnce] gave, so nothing is published.
      */
-    suspend fun publishDiagnosticsWithLinks(uri: String, check: Int = beginLinkCheck(uri), pause: Duration = Duration.ZERO, publish: (List<Diagnostic>) -> Unit) {
+    suspend fun publishDiagnosticsWithLinks(uri: String, check: Int = beginLinkCheck(uri), pause: Duration = Duration.ZERO, publish: (List<Diagnostic>) -> Unit) =
+        checkLinks(uri, check, pause) { diagnostics, isNews -> if (isNews) publish(diagnostics) }
+
+    private suspend fun checkLinks(uri: String, check: Int, pause: Duration, publish: (List<Diagnostic>, isNews: Boolean) -> Unit) {
         delay(linkChecks.shortened(pause, uri))
         // A `zenwave:` document publishes its diagnostics together with its import problems (AR-R9), which this would replace.
         if (uri.startsWith(ZENWAVE_SCHEME)) return
@@ -444,14 +458,25 @@ class ZenwaveLanguageServer(
             val sources = eventModels.sources(uri)
             if (!linkChecks.isLatest(uri, check)) return
             val found = eventModels.diagnostics(snapshot, sources)
-            linkChecks.publish(uri, check, snapshot.text, found, now = { sessionStore.get(uri)?.text }, publish)
+            linkChecks.publish(uri, check, snapshot.text, found, now = { sessionStore.get(uri)?.text }) { publish(it, true) }
             return
         }
         val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return
+        if (isComparedZdl(uri)) {
+            // While it is being typed what was found stays with its lines, instead of going and coming back.
+            if (entry.diagnostics.any { it.code == "syntax" || it.code == "parser" }) return
+            val conflicts = eventModels.conflicts(snapshot) { linkChecks.isLatest(uri, check) } ?: return
+            val before = linkChecks.shown(uri)
+            linkChecks.publish(uri, check, snapshot.text, conflicts.map { it.diagnostic }, now = { sessionStore.get(uri)?.text }) { found ->
+                lock.write { conflictFixes[FileUris.key(uri)] = ConflictFixes(snapshot.text, conflicts.mapNotNull { it.fix }) }
+                publish(diagnostics(uri) + found, before.isNotEmpty() || found.isNotEmpty())
+            }
+            return
+        }
         val related = relatedDocuments(uri, module.linkDependencies(snapshot, entry.parsedArtifact))
         if (!linkChecks.isLatest(uri, check)) return
         val links = module.keptWhileOpen(uri) { module.linkDiagnostics(snapshot, entry.parsedArtifact, related) }
-        linkChecks.publish(uri, check, snapshot.text, links, now = { sessionStore.get(uri)?.text }) { publish(diagnostics(uri) + it) }
+        linkChecks.publish(uri, check, snapshot.text, links, now = { sessionStore.get(uri)?.text }) { publish(diagnostics(uri) + it, true) }
     }
 
     /** What [work] made the module keep for a document is dropped if it was closed meanwhile. */
@@ -475,13 +500,16 @@ class ZenwaveLanguageServer(
     /**
      * The open documents to check again because [uri] opened, changed or closed (FV-R2): those that link it as the winner of one of
      * their alternatives, or as a location that outranks the first one known to exist, which it may become. A fallback behind
-     * the winner does not change what they say. Closed documents are not. A ZDL or a ZFL may be the one of any event model (EM-R12).
+     * the winner does not change what they say. Closed documents are not. A ZDL or a ZFL may be the one of any event model (EM-R12),
+     * and an event model, or any ZDL or ZFL beside it, may change what is said of any other ZDL (NAV-R17).
      */
     fun openDocumentsLinking(uri: String): List<String> {
         val key = FileUris.key(uri)
         val candidates = linkLock.read { linkedBy[key]?.toList().orEmpty() }.filter { it != uri }
         val models = if (eventModels.reads(uri)) openEventModels() else emptyList()
-        return models + candidates.filter { document ->
+        val changesMaps = eventModels.reads(uri) || mayBeEventModel(uri) && (sessionStore.get(uri) == null || isOpenEventModel(uri) || eventModels.wasEventModel(uri))
+        val zdls = if (changesMaps) sessionStore.getAll().map { it.ref.uri }.filter { isComparedZdl(it) && FileUris.key(it) != key } else emptyList()
+        return models + zdls + candidates.filter { document ->
             val snapshot = sessionStore.get(document) ?: return@filter false
             val entry = getOrBuildCacheEntry(snapshot)
             val module = entry.module?.takeUnless { entry.processingFailure != null } ?: return@filter false
@@ -578,7 +606,7 @@ class ZenwaveLanguageServer(
         } finally {
             // Unless somebody tells what changes on disk from here to the next request, which is only for the workspace folders.
             val watched = watchesFiles && workspaceFolders.any { WorkspaceFileRules.relativePath(it, request.uri) != null }
-            if (!watched && openEventModels().isEmpty()) eventModels.clear()
+            if (!watched && !usesEventModels()) eventModels.clear()
         }
     }
 
@@ -674,7 +702,11 @@ class ZenwaveLanguageServer(
             if (touching.isEmpty()) return@withEntry emptyList()
             entry.module?.takeUnless { entry.processingFailure != null || !it.capabilities.supportsCodeActions }
                 ?.codeActions(snapshot, touching, entry.parsedArtifact)
-        } ?: emptyList()
+        }.orEmpty() + conflictFixes(uri).filter { fix -> fix.diagnostics.any { it.range.touches(range) } }
+
+    /** None when they were worked out for another text than the one of now: their edits would go to other places. */
+    private fun conflictFixes(uri: String): List<CodeAction> =
+        lock.read { conflictFixes[FileUris.key(uri)] }?.takeIf { it.text == sessionStore.get(uri)?.text }?.actions.orEmpty()
 
     private fun Range.touches(other: Range): Boolean {
         fun Position.after(o: Position) = line > o.line || (line == o.line && character > o.character)

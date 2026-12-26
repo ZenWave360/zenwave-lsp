@@ -1765,6 +1765,64 @@ describe('Event models', { timeout: 60_000 }, () => {
     await until(outside, missing('placeOrders'));
   });
 
+  // NAV-R17. The same test is in ZenwaveLspWireTest.
+  test('a ZDL that goes to another screen than an event model says so, with its quick fix', async () => {
+    root = mkdtempSync(join(tmpdir(), 'conflicts español '));
+    const shop = [
+      'config { id "urn:acme:shop" }',
+      '@aggregate entity Order { sku String }',
+      '@ui("/orders")',
+      'service OrderService for (Order) {',
+      '    @get listOrders() Order[]',
+      '    @get("/{id}") getOrder(id) Order',
+      '    /** \u{1F680} */ placeOrder(Order) Order withEvents OrderPlaced',
+      '}',
+      'event OrderPlaced { sku String }',
+      '',
+    ].join('\n');
+    const event = (view) => `# Order\n\n\`\`\`mermaid\neventmodeling\n\ntf 01 ui Customer.Form\ntf 02 cmd Shop.placeOrder\ntf 03 evt Shop.OrderPlaced\ntf 04 rmo Shop.${view}\ntf 05 ui Customer.After\n\`\`\`\n`;
+    mkdirSync(join(root, 'my flows'));
+    const modelPath = join(root, 'my flows', 'order.md');
+    writeFileSync(modelPath, event('listOrders'));
+    writeFileSync(join(root, 'shop.zdl'), shop);
+    server = startServer(['--node-ipc']);
+    const { connection } = server;
+    const { capabilities } = await connection.sendRequest('initialize', { processId: process.pid, rootUri: null, workspaceFolders: [{ uri: uriOf(root), name: 'shop' }], capabilities: {} });
+    assert.ok(capabilities.codeActionProvider);
+    const uri = uriOf(join(root, 'shop.zdl'));
+    const conflicts = (list) => list.filter((it) => it.code === 'nav.destination-conflict');
+    const until = async (count) => {
+      for (;;) {
+        const found = conflicts(await within(20, server.diagnosticsFor(uri), 'the check of the ZDL'));
+        if (found.length === count) return found;
+      }
+    };
+    await connection.sendNotification('textDocument/didOpen', { textDocument: { uri, languageId: 'zdl', version: 1, text: shop } });
+    const [conflict] = await until(1);
+    assert.equal(conflict.source, 'zenwave');
+    assert.equal(conflict.severity, 2);
+    assert.equal(shop.split('\n')[conflict.range.start.line].slice(conflict.range.start.character, conflict.range.end.character), 'placeOrder');
+    assert.equal(fileURLToPath(conflict.relatedInformation[0].location.uri).toLowerCase(), modelPath.toLowerCase());
+
+    // Solved on disk, and back.
+    const changed = () => connection.sendNotification('workspace/didChangeWatchedFiles', { changes: [{ uri: uriOf(modelPath), type: 2 }] });
+    writeFileSync(modelPath, event('getOrder'));
+    await changed();
+    await until(0);
+    writeFileSync(modelPath, event('listOrders'));
+    await changed();
+    await until(1);
+
+    const ask = () => connection.sendRequest('textDocument/codeAction', { textDocument: { uri }, range: conflict.range, context: { diagnostics: [conflict] } });
+    const [fix] = await ask();
+    assert.equal(fix.kind, 'quickfix');
+    assert.equal(fix.diagnostics[0].code, 'nav.destination-conflict');
+    const [edit] = fix.edit.changes[uri];
+    await connection.sendNotification('textDocument/didChange', { textDocument: { uri, version: 2 }, contentChanges: [{ range: edit.range, text: edit.newText }] });
+    await until(0);
+    assert.deepEqual(await ask(), []);
+  });
+
   // NAV-R13. The same test is in ZenwaveLspWireTest.
   test('the navigation map of a folder has its event models and the ZDLs, open or on disk', async () => {
     root = mkdtempSync(join(tmpdir(), 'navigation map español '));

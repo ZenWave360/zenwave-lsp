@@ -58,10 +58,12 @@ object WorkspaceFileRules {
 /** Lists the supported files under a workspace folder, giving way through [tick] between directories. It lists up to [maxDirectories]. */
 internal class WorkspaceScanner(
     private val directories: WorkspaceDirectories,
-    private val extensions: Set<String>,
+    extensions: Set<String>,
     /** Whether to leave out a directory, by its name and its URI. */
     private val skips: (name: String, uri: String) -> Boolean = { name, _ -> WorkspaceFileRules.skipsDirectory(name) },
     private val maxDirectories: Int = Int.MAX_VALUE,
+    /** Whether a file is one of those to find, by its name. */
+    private val accepts: (name: String) -> Boolean = { WorkspaceFileRules.hasSupportedExtension(it, extensions) },
 ) {
     /** The last scan left directories without listing. */
     var stopped = false
@@ -97,7 +99,7 @@ internal class WorkspaceScanner(
                 val childUri = "$uri/${WorkspaceFileRules.encodeSegment(entry.name)}"
                 if (entry.isDirectory) {
                     if (!skips(entry.name, childUri)) pending.add(childPath to childUri)
-                } else if (WorkspaceFileRules.hasSupportedExtension(entry.name, extensions)) {
+                } else if (accepts(entry.name)) {
                     found += childUri
                 }
             }

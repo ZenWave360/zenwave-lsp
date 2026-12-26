@@ -117,6 +117,13 @@ again when it, a ZDL or a ZFL changes, in the editor or, through `workspace/didC
 documents count. Where the server cannot list every folder (the worker, a virtual file system, the limit of folders), a file it lacks may
 exist: there is no `em.module-missing`, `em.event-not-emitted` nor `em.belongs-in-zfl`.
 
+An open local ZDL also gets `nav.destination-conflict` (NAV-R17), `source` `zenwave`, at the name of a command after which an event model
+goes to another screen, with the place in the event model as `relatedInformation`. It comes after the ZDL's own diagnostics, from the
+event models of each folder of the workspace that uses the ZDL, and is checked again when one of them, a ZDL or a ZFL changes, open or on
+disk. Where the server cannot list every folder there is none. While the ZDL has a syntax error, what was found stays. When there is a
+correction, `textDocument/codeAction` has it as a `quickfix`, not preferred as the event model may be the one to change, and only for the
+text that it was worked out for.
+
 ### Dossier
 
 Without `selection`, `zenwave/dossier` uses the text of the dossier file, open or on disk, and the default one when the file does not
@@ -162,7 +169,7 @@ UTF-16 units of LSP: a client converts them with the text of the line before it 
 be listed and there are no `candidates`, it has the folder. As for a dossier, a web client looks for the files itself, opens them and sends
 their URIs in `candidates` (event models, ZDLs and ZFLs), which go instead of listing the folders.
 
-The ZDLs and ZFLs are kept between requests while an event model is open or, for a
+The ZDLs and ZFLs are kept between requests while an event model or a ZDL is open or, for a
 folder of the workspace, the client watches files for the server. The event models of
 the folder are listed and read each time, so the client only has to ask again when one changes. Malformed params are `-32602`. The map
 is of the folder: when the document was deleted or has no event model any more, the others still give it. Only when none is left is it
