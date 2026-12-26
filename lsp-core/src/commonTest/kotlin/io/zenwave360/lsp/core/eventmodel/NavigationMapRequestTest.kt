@@ -155,6 +155,43 @@ class NavigationMapRequestTest {
         assertEquals(broken + "$KEY/models/shop%20one.zdl", server.map().problems())
     }
 
+    private val withFields = "eventmodeling\n\ntf 01 ui Customer.Form\ntf 02 cmd Shop.placeOrder { sku: String }\ntf 03 evt Shop.OrderPlaced\n"
+
+    @Test
+    fun aFolderWithoutAnyZdlHasItsMapAndNoProblem() = runTest {
+        val sketch = "eventmodeling\n\ntf 01 ui Customer.Form\ntf 02 cmd PlaceOrder\ntf 03 evt OrderPlaced\n"
+        val server = server(Disk("$WS/em/a.mmd" to withFields, "$WS/sketches/a.mmd" to sketch))
+
+        val alone = server.map("$WS/em/a.mmd")
+        assertEquals(emptyList(), alone.problems())
+        val action = alone.list("actions").single()
+        assertEquals("model" to "sku", action.text("fieldsFrom") to action.getValue("input").jsonArray.single().jsonObject.text("name"))
+        val sketches = server.map("$WS/sketches/a.mmd")
+        assertEquals(emptyList(), sketches.problems())
+        assertEquals(listOf("Customer.Form"), sketches.screens())
+    }
+
+    @Test
+    fun thePlaceInTheZdlAndTheFixOfAFindingAreUris() = runTest {
+        val shop = """
+            config { id "urn:acme:shop" }
+            @aggregate entity Order { sku String }
+            @ui("/orders") service OrderService for (Order) {
+                @get listOrders() Order[]
+                @get("/{id}") getOrder(id) Order
+                placeOrder(Order) Order withEvents OrderPlaced
+            }
+            event OrderPlaced { sku String }
+        """
+        val server = server(Disk("$WS/em/a.mmd" to withFields + "tf 04 rmo Shop.listOrders\ntf 05 ui Customer.Orders\n", ZDL to shop))
+
+        val answer = server.map("$WS/em/a.mmd")
+
+        val finding = answer.list("findings").single { it.text("ruleId") == "nav.destination-conflict" }
+        assertEquals(List(2) { "$KEY/models/shop%20one.zdl" }, listOf("zdl", "fix").map { finding.getValue(it).jsonObject.text("file") })
+        assertEquals("zdl", answer.list("actions").single().text("fieldsFrom"))
+    }
+
     @Test
     fun aDocumentThatIsNoEventModelIsAnErrorWithItsReason() = runTest {
         val server = server(Disk("$WS/README.md" to "# Nothing\n", ZDL to zdl()))

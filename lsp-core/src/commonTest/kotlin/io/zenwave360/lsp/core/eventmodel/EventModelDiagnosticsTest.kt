@@ -114,6 +114,16 @@ class EventModelDiagnosticsTest {
     }
 
     @Test
+    fun aModuleWithoutZdlIsInformationWhileThereIsNoZdlAtAll() = runTest {
+        suspend fun severity(vararg files: Pair<String, String>) = server(Disk("$WS/a.txt" to "", *files)).let { server ->
+            server.open(MODEL, fence())
+            assertNotNull(server.diagnosticsWithLinks(MODEL)).single { it.code == "em.module-missing" }.severity
+        }
+        assertEquals(DiagnosticSeverity.INFO, severity())
+        assertEquals(DiagnosticSeverity.ERROR, severity(ZDL to zdl(id = "urn:acme:other")))
+    }
+
+    @Test
     fun columnsAreUtf16AndLinesEndInAnyWay() = runTest {
         val server = server(Disk(ZDL to zdl()))
         server.open(MODEL, fence(command = "pay\uD83D\uDE80\uD83D\uDE80").replace("\n", "\r\n"))
