@@ -114,6 +114,16 @@ class HierarchyRequestTest {
         assertTrue(server.hierarchy(uri).isEmpty(), "the document was not opened as a side effect")
     }
 
+    /** The parser puts the fields of `@copy` in the type; the tree has the ones written there. */
+    @Test
+    fun theTreeOfAnEntityHasNoCopiedFields() = runTest {
+        val uri = writeTestFile("copied/model.zdl", "entity Base { a String }\n@copy(Base) entity Order { b String }\n")
+
+        val order = server().conceptualHierarchy(uri).flatten().single { it.kind == "entity" && it.label == "Order" }
+
+        assertEquals(listOf("b"), order.children.map { it.label })
+    }
+
     @Test
     fun aDocumentThatCannotBeReachedIsNotFoundAndAnUnknownKindIsEmpty() = runTest {
         val server = server()
