@@ -287,7 +287,7 @@ class ModelVisualizationsTest {
         val preview = server.preview(ORDERS_ZDL_URI, mode = "diagrams")
 
         assertEquals(
-            listOf("service:Orders", "aggregate:Order", "state-machine:Order", "events", "command:Orders:placeOrder", "other-entities"),
+            listOf("service:Orders", "aggregate:Order", "state-machine:Order", "event:OrderPlaced", "command:Orders:placeOrder", "other-entities"),
             preview.representations.map { it.id },
         )
         assertEquals(
