@@ -29,7 +29,7 @@ internal class ZdlHierarchyBuilder {
                     value = value,
                     kind = "entity",
                     locations = locations,
-                    children = value.asMap().mapAt("fields").entries.map { (fieldName, fieldValue) ->
+                    children = value.asMap().mapAt("fields").entries.filterNot { "copiedFrom" in it.value.asMap() }.map { (fieldName, fieldValue) ->
                         node(uri, "entities.$name.fields.$fieldName", fieldValue, "field", locations)
                     }
                 )

@@ -145,8 +145,8 @@ class ModelVisualizations(private val pluginCatalogues: PluginCatalogues = Plugi
                             .copy(problems = diagram.problems.map { PreviewProblem("warning", it.message, it.state) })
                     )
                 }
-                ZdlEventToMermaidClassDiagramTransformer().transform(domain)?.let { mermaid ->
-                    add(diagram(EVENTS_ID, "Events", GROUP_EVENTS, mermaid))
+                ZdlEventToMermaidClassDiagramTransformer().transformEach(domain).forEach { diagram ->
+                    add(diagram("event:${diagram.event}", diagram.event, GROUP_EVENTS, diagram.mermaid))
                 }
                 GenerateMermaidCommandDiagramFromZdl().execute(document.snapshot.text).forEach { diagram ->
                     add(diagram("command:${diagram.service}:${diagram.command}", "${diagram.service}.${diagram.command}", GROUP_COMMANDS, diagram.mermaid))
@@ -323,7 +323,6 @@ class ModelVisualizations(private val pluginCatalogues: PluginCatalogues = Plugi
         /** Id kept from the former "Other entities" kind so clients keep working. */
         const val OTHER_ENTITIES_ID = "other-entities"
         const val UNUSED_TITLE = "Unused entities and enums"
-        const val EVENTS_ID = "events"
         const val GROUP_SERVICES = "Services"
         const val GROUP_AGGREGATES = "Aggregates"
         const val GROUP_STATE_MACHINES = "State Machines"

@@ -113,6 +113,27 @@ class NavigationMapRequestTest {
     }
 
     @Test
+    fun theMapHasWhatIsBehindItsScreensAndWhatTheFlowsDoWithAnEvent() = runTest {
+        val zfl = """
+            systems { @zdl("../models/shop one.zdl") Shop { service OrderService { commands: placeOrder } } }
+            flow Billing {
+                start Purchase { sku String }
+                when Purchase do placeOrder { service Shop.OrderService emits OrderPlaced }
+                when OrderPlaced do bill { service Shop.OrderService emits Billed }
+            }
+        """.trimIndent()
+        val answer = server(Disk(MODEL to fence("Customer.Form"), ZDL to zdl(), "$WS/flows/billing.zfl" to zfl)).map()
+
+        val command = answer.list("commands").single()
+        assertEquals(command["id"], answer.list("actions").single()["command"])
+        assertTrue("classDiagram" in command.text("diagram"))
+        val event = answer.list("events").single()
+        assertEquals("$KEY/models/shop%20one.zdl", event.getValue("zdl").jsonObject.text("file"))
+        assertEquals("$KEY/flows/billing.zfl", event.getValue("reactions").jsonArray.single().jsonObject.getValue("place").jsonObject.text("file"))
+        assertEquals(listOf("publishes"), answer.list("flows").map { it.text("kind") })
+    }
+
+    @Test
     fun theTextOfTheEditorGoesBeforeTheOneOnDisk() = runTest {
         val server = server(Disk(MODEL to fence("Customer.Form"), ZDL to zdl()))
         server.open(MODEL, fence("Customer.Basket", "Shop.buy"))
