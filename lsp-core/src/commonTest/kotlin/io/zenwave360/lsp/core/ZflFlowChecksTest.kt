@@ -386,9 +386,11 @@ class ZflFlowChecksTest {
         val zfl = writeTestFile("flowchecks/winner/order.zfl", text)
         val server = server().opened(zfl, text).opened(shop, shopZdl).opened(other, shopZdl)
 
-        assertEquals(listOf(zfl), server.openDocumentsLinking(shop), "the first one that exists wins")
-        assertEquals(listOf(zfl), server.openDocumentsLinking(first), "it outranks the winner: it may become it")
-        assertEquals(emptyList(), server.openDocumentsLinking(other), "a fallback behind the winner changes nothing")
+        fun flows(zdl: String) = server.openDocumentsLinking(zdl).filter { it.endsWith(".zfl") }
+
+        assertEquals(listOf(zfl), flows(shop), "the first one that exists wins")
+        assertEquals(listOf(zfl), flows(first), "it outranks the winner: it may become it")
+        assertEquals(emptyList(), flows(other), "a fallback behind the winner changes nothing")
     }
 
     @Test

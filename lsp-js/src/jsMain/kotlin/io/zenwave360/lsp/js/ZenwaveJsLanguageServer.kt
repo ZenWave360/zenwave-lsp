@@ -37,7 +37,7 @@ import io.zenwave360.lsp.core.zfl.ZflLanguageModule
 /** How long a ZFL or an event model waits after an edit before its links are checked again, so a burst of edits is checked once. */
 private const val LINK_DEBOUNCE_MS = 250L
 
-private const val WATCHED_FILES = "**/*.{zdl,zfl,zw,avsc,yml,yaml,json}"
+private const val WATCHED_FILES = "**/*.{zdl,zfl,zw,avsc,yml,yaml,json,md,mmd,mermaid}"
 
 /** The language modules the JS server serves; the same set as lsp-jvm's `defaultCoreLanguageServer()`. */
 fun defaultCoreLanguageServer(): ZenwaveLanguageServer =
@@ -254,6 +254,11 @@ class ZenwaveJsLanguageServer(
                 JSON.parse<dynamic>(server.dossier(if (isPresent(params)) JSON.stringify(params) else "null"))
             }
         }
+        registerCustomRequest(ZenwaveCustomRequests.NAVIGATION_MAP) { params ->
+            answer {
+                JSON.parse<dynamic>(server.navigationMap(if (isPresent(params)) JSON.stringify(params) else "null"))
+            }
+        }
         registerCustomRequest(ZenwaveCustomRequests.CONCEPT_AT) { params ->
             answer {
                 val uri = stringOrNull(if (isPresent(params)) params.uri else null)
@@ -436,8 +441,8 @@ class ZenwaveJsLanguageServer(
             ),
         )
         val pending: dynamic = connection.sendRequest("client/registerCapability", jsonObject("registrations" to arrayOf(registration)))
-        if (isPresent(pending) && isPresent(pending.catch)) {
-            pending.catch { error: dynamic ->
+        if (isPresent(pending) && isPresent(pending.then)) {
+            pending.then { _: dynamic -> server.watchesFiles = true }.catch { error: dynamic ->
                 val console = connection.console
                 if (isPresent(console)) console.warn("Could not watch workspace files: ${error?.message ?: error}")
             }
@@ -692,7 +697,7 @@ class ZenwaveJsLanguageServer(
 
     /**
      * NAV-R7: a link to a document that cannot be reached (a ZFL `@zdl`) gets a diagnostic once the server has tried to read it,
-     * and FV-R1, FX-R9: what the reachable ZDLs say about the flows; EM-R12: the findings of an event model. With a [debounceMs],
+     * and FV-R1, FX-R9: what the reachable ZDLs say about the flows; EM-R12: the findings of an event model, and NAV-R17: what the event models say of a ZDL. With a [debounceMs],
      * the check runs after it and only when nothing superseded it meanwhile, so a burst of edits is checked once per document.
      */
     @OptIn(DelicateCoroutinesApi::class)

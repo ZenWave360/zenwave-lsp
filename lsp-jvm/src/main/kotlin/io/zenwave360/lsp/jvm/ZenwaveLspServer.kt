@@ -163,6 +163,14 @@ interface ZenwaveCustomRequests {
     @JsonRequest("zenwave/dossier")
     fun dossier(params: JsonElement?): CompletableFuture<JsonElement>
 
+    /**
+     * The navigation map of the event models in the folder of one of them (spec:flows/navigation-map#nav-r13): `{graph, mermaid,
+     * problems: [{file, message}]}`. Params `{textDocument, candidates?}`. A -32602 error for malformed params, and a -32803 one when the
+     * document is not a file of an event model, or no event model is left in its folder.
+     */
+    @JsonRequest("zenwave/navigationMap")
+    fun navigationMap(params: JsonElement?): CompletableFuture<JsonText>
+
     /** `{representations: [{id, title, format, content}], defaultRepresentationId}`, or a -32803 error. */
     @JsonRequest("zenwave/preview")
     fun preview(request: PreviewRequest): CompletableFuture<JsonElement>
@@ -202,7 +210,7 @@ private fun linkCheckThreads(): ExecutorService {
     }.apply { allowCoreThreadTimeOut(true) }
 }
 
-private const val WATCHED_FILES = "**/*.{zdl,zfl,zw,avsc,yml,yaml,json}"
+private const val WATCHED_FILES = "**/*.{zdl,zfl,zw,avsc,yml,yaml,json,md,mmd,mermaid}"
 
 class ZenwaveLspServer(
     private val server: ZenwaveLanguageServer
@@ -272,7 +280,7 @@ class ZenwaveLspServer(
         if (!watchesFilesDynamically) return
         val watchers = listOf(FileSystemWatcher(Either.forLeft(WATCHED_FILES)))
         val registration = Registration("zenwave-watched-files", "workspace/didChangeWatchedFiles", DidChangeWatchedFilesRegistrationOptions(watchers))
-        client?.registerCapability(RegistrationParams(listOf(registration)))
+        client?.registerCapability(RegistrationParams(listOf(registration)))?.thenRun { server.watchesFiles = true }
     }
 
     override fun pluginCatalogue(params: PluginCatalogueParams) {
@@ -553,6 +561,9 @@ class ZenwaveLspServer(
     override fun dossier(params: JsonElement?): CompletableFuture<JsonElement> =
         answer { JsonParser.parseString(runBlocking { server.dossier(params.toString()) }) }
 
+    override fun navigationMap(params: JsonElement?): CompletableFuture<JsonText> =
+        answer { JsonText(runBlocking { server.navigationMap(params.toString()) }) }
+
     override fun preview(request: PreviewRequest): CompletableFuture<JsonElement> =
         answer {
             val uri = requireTextDocumentUri(request.textDocument)
@@ -711,7 +722,7 @@ class ZenwaveLspServer(
 
     /**
      * NAV-R7: a link to a document that cannot be reached (a ZFL `@zdl`) gets a diagnostic once the server has tried to read it,
-     * and FV-R1, FX-R9: what the reachable ZDLs say about the flows; EM-R12: the findings of an event model. With a [debounceMs],
+     * and FV-R1, FX-R9: what the reachable ZDLs say about the flows; EM-R12: the findings of an event model, and NAV-R17: what the event models say of a ZDL. With a [debounceMs],
      * the check runs after it and only when nothing superseded it meanwhile, so a burst of edits is checked once per document.
      */
     private fun publishLinkDiagnostics(uri: String, debounceMs: Long = 0) {

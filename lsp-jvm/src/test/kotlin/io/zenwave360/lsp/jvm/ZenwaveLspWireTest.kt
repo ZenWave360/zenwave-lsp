@@ -1020,6 +1020,94 @@ class ZenwaveLspWireTest {
         root.toFile().deleteRecursively()
     }
 
+    /** NAV-R17. The same test is in node-ipc.test.mjs. */
+    @Test
+    fun aZdlThatGoesToAnotherScreenThanAnEventModelSaysSoWithItsQuickFix() {
+        val root = java.nio.file.Files.createTempDirectory("conflicts espa\u00f1ol")
+        fun uri(path: java.nio.file.Path) = path.toUri().toASCIIString().replace(Regex("^file:///([A-Za-z]):/")) { "file:///${it.groupValues[1].lowercase()}%3A/" }.trimEnd('/')
+        val text = "config { id \"urn:acme:shop\" }\n@aggregate entity Order { sku String }\n@ui(\"/orders\")\nservice OrderService for (Order) {\n" +
+            "    @get listOrders() Order[]\n    @get(\"/{id}\") getOrder(id) Order\n    /** \uD83D\uDE80 */ placeOrder(Order) Order withEvents OrderPlaced\n}\nevent OrderPlaced { sku String }\n"
+        fun event(view: String) = "# Order\n\n```mermaid\neventmodeling\n\ntf 01 ui Customer.Form\ntf 02 cmd Shop.placeOrder\ntf 03 evt Shop.OrderPlaced\ntf 04 rmo Shop.$view\ntf 05 ui Customer.After\n```\n"
+        val model = java.nio.file.Files.createDirectories(root.resolve("my flows")).resolve("order.md")
+        java.nio.file.Files.writeString(model, event("listOrders"))
+        val zdl = java.nio.file.Files.writeString(root.resolve("shop.zdl"), text)
+        request("initialize", """{"processId":null,"rootUri":null,"workspaceFolders":[{"uri":"${uri(root)}","name":"shop"}],"capabilities":{}}""")
+        fun conflicts(list: List<JsonObject>) = list.filter { it["code"]?.asString == "nav.destination-conflict" }
+
+        open(uri(zdl), "zdl", text)
+        var conflict: JsonObject? = null
+        awaitDiagnostics(uri(zdl)) { list -> conflicts(list).singleOrNull().also { conflict = it } != null }
+        val range = conflict!!["range"].asJsonObject
+        fun character(at: String) = range[at].asJsonObject["character"].asInt
+        assertEquals("placeOrder", text.lines()[range["start"].asJsonObject["line"].asInt].substring(character("start"), character("end")))
+        assertEquals("zenwave", conflict!!["source"].asString)
+        val related = conflict!!["relatedInformation"].asJsonArray.single().asJsonObject["location"].asJsonObject["uri"].asString
+        assertEquals(model, java.nio.file.Path.of(java.net.URI(related)))
+
+        // Solved on disk, and back.
+        for ((view, count) in listOf("getOrder" to 0, "listOrders" to 1)) {
+            java.nio.file.Files.writeString(model, event(view))
+            notify("workspace/didChangeWatchedFiles", """{"changes":[{"uri":"${uri(model)}","type":2}]}""")
+            awaitDiagnostics(uri(zdl)) { conflicts(it).size == count }
+        }
+
+        fun fixes() = request("textDocument/codeAction", """{"textDocument":{"uri":"${uri(zdl)}"},"range":$range,"context":{"diagnostics":[$conflict]}}""").asJsonArray
+        val fix = fixes().single().asJsonObject
+        assertEquals("quickfix", fix["kind"].asString)
+        val edit = fix["edit"].asJsonObject["changes"].asJsonObject[uri(zdl)].asJsonArray.single().asJsonObject
+        notify("textDocument/didChange", """{"textDocument":{"uri":"${uri(zdl)}","version":2},"contentChanges":[{"range":${edit["range"]},"text":${edit["newText"]}}]}""")
+        awaitDiagnostics(uri(zdl)) { conflicts(it).isEmpty() }
+        assertEquals(0, fixes().size())
+        root.toFile().deleteRecursively()
+    }
+
+    /** NAV-R13, in folders with spaces, accents and `#`, addressed as VS Code does. The same test is in node-ipc.test.mjs. */
+    @Test
+    fun theNavigationMapOfAFolderHasItsEventModelsAndTheZdlsOpenOrOnDisk() {
+        val root = java.nio.file.Files.createTempDirectory("navigation map espa\u00f1ol")
+        fun uri(path: java.nio.file.Path) = path.toUri().toASCIIString().replace(Regex("^file:///([A-Za-z]):/")) { "file:///${it.groupValues[1].lowercase()}%3A/" }.trimEnd('/')
+        fun write(path: String, text: String) = root.resolve(path).also { java.nio.file.Files.createDirectories(it.parent); java.nio.file.Files.writeString(it, text) }
+        val folder = "dise\u00f1o #1"
+        val zdl = write("my models/shop.zdl", EVENT_MODEL_ZDL)
+        val model = write("$folder/order a piece.md", EVENT_MODEL)
+        val other = write("$folder/\u00e1side.mmd", "eventmodeling\n\ntf 01 ui Clerk.Desk\ntf 02 cmd Shop.placeOrder\n")
+        write("$folder/copies/order.md", EVENT_MODEL)
+        write("$folder/README.md", "# Nothing\n")
+        val readme = write("README.md", "# Nothing\n")
+        request("initialize", """{"processId":null,"rootUri":null,"workspaceFolders":[{"uri":"${uri(root)}","name":"shop"}],"capabilities":{}}""")
+        fun map() = request("zenwave/navigationMap", """{"textDocument":{"uri":"${uri(model)}"}}""").asJsonObject
+        fun JsonObject.list(name: String) = this["graph"].asJsonObject[name].asJsonArray.map { it.asJsonObject }
+        fun JsonObject.screens() = list("screens").map { it["id"].asString }
+        fun path(uri: String) = java.nio.file.Path.of(java.net.URI(uri))
+
+        val answer = map()
+        assertEquals(setOf("graph", "mermaid", "problems"), answer.keySet())
+        assertEquals(0, answer["problems"].asJsonArray.size(), answer["problems"].toString())
+        assertEquals(listOf("Customer.Form", "Clerk.Desk"), answer.screens())
+        assertEquals(listOf(model, other), answer.list("files").map { path(it["file"].asString) })
+        val place = answer.list("actions").first { it["name"].asString == "placeOrder" }["zdl"].asJsonObject
+        assertEquals(zdl, path(place["file"].asString))
+        assertTrue(EVENT_MODEL_ZDL.lines()[place["line"].asInt - 1].trim().startsWith("placeOrder("))
+        assertTrue(answer.list("actions").first { it["name"].asString == "placeOrders" }["zdl"]?.isJsonNull == true, "a null is there")
+        assertTrue(answer["mermaid"].asString.startsWith("flowchart LR\n"))
+
+        open(uri(zdl), "zdl", EVENT_MODEL_ZDL.replace("placeOrder(", "placeOrders("))
+        open(uri(model), "markdown", EVENT_MODEL.replace("Customer.Form", "Customer.Basket"))
+        val edited = map()
+        assertEquals(listOf("Customer.Basket", "Clerk.Desk"), edited.screens())
+        assertEquals(listOf("placeOrders"), edited.list("actions").filter { it["isInZdl"].asBoolean }.map { it["name"].asString })
+
+        for ((file, kind) in listOf(readme to "unsupportedDocument", zdl to "unsupportedDocument", root.resolve("gone.mmd") to "documentNotFound")) {
+            val (code, data) = requestError("zenwave/navigationMap", """{"textDocument":{"uri":"${uri(file)}"}}""")
+            assertEquals(-32803, code)
+            assertEquals(kind, data!!.asJsonObject["kind"].asString)
+        }
+        val invalid = errorOf("zenwave/navigationMap", """{"textDocument":{"uri":"${uri(model)}"},"candidates":"a.md"}""")
+        assertEquals(-32602, invalid["code"].asInt)
+        assertEquals("candidates must be an array of strings", invalid["message"].asString)
+        root.toFile().deleteRecursively()
+    }
+
     /** DOS-R23, DOS-R24, on a copy of Arcadia whose folders have spaces and accents. The same test is in node-ipc.test.mjs. */
     @Test
     fun aDossierIsFoundReadAndAnsweredFromTheFilesOnDisk() {

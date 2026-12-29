@@ -58,7 +58,7 @@ private fun fence(command: String = "placeOrder", event: String = "OrderPlaced")
 
 private val TWO_FENCES = "# Order\n\n## Good\n\n${fence()}\n## Bad\n\n${fence(command = "placeOrders")}"
 
-private class Disk(vararg files: Pair<String, String>) : WorkspaceDirectories, DocumentReader {
+internal class Disk(vararg files: Pair<String, String>) : WorkspaceDirectories, DocumentReader {
     val texts = files.associateTo(linkedMapOf()) { (uri, text) -> FileUris.key(uri) to text }
     val read = mutableListOf<String>()
     var listed = 0
@@ -111,6 +111,16 @@ class EventModelDiagnosticsTest {
         assertEquals(MODEL, finding.uri)
         assertEquals(line, finding.range.start.line)
         assertEquals("Shop.placeOrders", TWO_FENCES.lines()[line].substring(finding.range.start.character, finding.range.end.character))
+    }
+
+    @Test
+    fun aModuleWithoutZdlIsInformationWhileThereIsNoZdlAtAll() = runTest {
+        suspend fun severity(vararg files: Pair<String, String>) = server(Disk("$WS/a.txt" to "", *files)).let { server ->
+            server.open(MODEL, fence())
+            assertNotNull(server.diagnosticsWithLinks(MODEL)).single { it.code == "em.module-missing" }.severity
+        }
+        assertEquals(DiagnosticSeverity.INFO, severity())
+        assertEquals(DiagnosticSeverity.ERROR, severity(ZDL to zdl(id = "urn:acme:other")))
     }
 
     @Test

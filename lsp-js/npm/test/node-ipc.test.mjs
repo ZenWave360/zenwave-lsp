@@ -31,6 +31,7 @@ const EXPECTED_CUSTOM_REQUESTS = [
   'zenwave/flowTrace',
   'zenwave/flowWalk',
   'zenwave/dossier',
+  'zenwave/navigationMap',
   'zenwave/conceptAt',
   'zenwave/workspaceStatus',
 ];
@@ -1762,5 +1763,110 @@ describe('Event models', { timeout: 60_000 }, () => {
     const outside = uriOf(join(root, 'outside.md'));
     await open(outside, 'markdown', modelText);
     await until(outside, missing('placeOrders'));
+  });
+
+  // NAV-R17. The same test is in ZenwaveLspWireTest.
+  test('a ZDL that goes to another screen than an event model says so, with its quick fix', async () => {
+    root = mkdtempSync(join(tmpdir(), 'conflicts español '));
+    const shop = [
+      'config { id "urn:acme:shop" }',
+      '@aggregate entity Order { sku String }',
+      '@ui("/orders")',
+      'service OrderService for (Order) {',
+      '    @get listOrders() Order[]',
+      '    @get("/{id}") getOrder(id) Order',
+      '    /** \u{1F680} */ placeOrder(Order) Order withEvents OrderPlaced',
+      '}',
+      'event OrderPlaced { sku String }',
+      '',
+    ].join('\n');
+    const event = (view) => `# Order\n\n\`\`\`mermaid\neventmodeling\n\ntf 01 ui Customer.Form\ntf 02 cmd Shop.placeOrder\ntf 03 evt Shop.OrderPlaced\ntf 04 rmo Shop.${view}\ntf 05 ui Customer.After\n\`\`\`\n`;
+    mkdirSync(join(root, 'my flows'));
+    const modelPath = join(root, 'my flows', 'order.md');
+    writeFileSync(modelPath, event('listOrders'));
+    writeFileSync(join(root, 'shop.zdl'), shop);
+    server = startServer(['--node-ipc']);
+    const { connection } = server;
+    const { capabilities } = await connection.sendRequest('initialize', { processId: process.pid, rootUri: null, workspaceFolders: [{ uri: uriOf(root), name: 'shop' }], capabilities: {} });
+    assert.ok(capabilities.codeActionProvider);
+    const uri = uriOf(join(root, 'shop.zdl'));
+    const conflicts = (list) => list.filter((it) => it.code === 'nav.destination-conflict');
+    const until = async (count) => {
+      for (;;) {
+        const found = conflicts(await within(20, server.diagnosticsFor(uri), 'the check of the ZDL'));
+        if (found.length === count) return found;
+      }
+    };
+    await connection.sendNotification('textDocument/didOpen', { textDocument: { uri, languageId: 'zdl', version: 1, text: shop } });
+    const [conflict] = await until(1);
+    assert.equal(conflict.source, 'zenwave');
+    assert.equal(conflict.severity, 2);
+    assert.equal(shop.split('\n')[conflict.range.start.line].slice(conflict.range.start.character, conflict.range.end.character), 'placeOrder');
+    assert.equal(fileURLToPath(conflict.relatedInformation[0].location.uri).toLowerCase(), modelPath.toLowerCase());
+
+    // Solved on disk, and back.
+    const changed = () => connection.sendNotification('workspace/didChangeWatchedFiles', { changes: [{ uri: uriOf(modelPath), type: 2 }] });
+    writeFileSync(modelPath, event('getOrder'));
+    await changed();
+    await until(0);
+    writeFileSync(modelPath, event('listOrders'));
+    await changed();
+    await until(1);
+
+    const ask = () => connection.sendRequest('textDocument/codeAction', { textDocument: { uri }, range: conflict.range, context: { diagnostics: [conflict] } });
+    const [fix] = await ask();
+    assert.equal(fix.kind, 'quickfix');
+    assert.equal(fix.diagnostics[0].code, 'nav.destination-conflict');
+    const [edit] = fix.edit.changes[uri];
+    await connection.sendNotification('textDocument/didChange', { textDocument: { uri, version: 2 }, contentChanges: [{ range: edit.range, text: edit.newText }] });
+    await until(0);
+    assert.deepEqual(await ask(), []);
+  });
+
+  // NAV-R13. The same test is in ZenwaveLspWireTest.
+  test('the navigation map of a folder has its event models and the ZDLs, open or on disk', async () => {
+    root = mkdtempSync(join(tmpdir(), 'navigation map español '));
+    const write = (path, text) => {
+      mkdirSync(join(root, path, '..'), { recursive: true });
+      writeFileSync(join(root, path), text);
+    };
+    write('my models/shop.zdl', zdlText);
+    write('diseño #1/order a piece.md', modelText);
+    write('diseño #1/áside.mmd', 'eventmodeling\n\ntf 01 ui Clerk.Desk\ntf 02 cmd Shop.placeOrder\n');
+    write('diseño #1/copies/order.md', modelText);
+    write('diseño #1/README.md', '# Nothing\n');
+    write('README.md', '# Nothing\n');
+    server = startServer(['--node-ipc']);
+    const { connection } = server;
+    await connection.sendRequest('initialize', { processId: process.pid, rootUri: null, workspaceFolders: [{ uri: uriOf(root), name: 'shop' }], capabilities: {} });
+    const model = uriOf(join(root, 'diseño #1', 'order a piece.md'));
+    const ask = (uri = model) => connection.sendRequest('zenwave/navigationMap', { textDocument: { uri } });
+
+    const answer = await ask();
+    assert.deepEqual(Object.keys(answer), ['graph', 'mermaid', 'problems']);
+    assert.deepEqual(answer.problems, []);
+    assert.deepEqual(answer.graph.screens.map((it) => it.id), ['Customer.Form', 'Clerk.Desk']);
+    assert.deepEqual(answer.graph.files.map((it) => fileURLToPath(it.file).slice(fileURLToPath(uriOf(root)).length + 1).replaceAll('\\', '/')), ['diseño #1/order a piece.md', 'diseño #1/áside.mmd']);
+    const action = answer.graph.actions.find((it) => it.name === 'placeOrder');
+    assert.equal(readFileSync(fileURLToPath(action.zdl.file), 'utf8').split('\n')[action.zdl.line - 1].trim(), 'placeOrder(OrderInput) Order withEvents OrderPlaced');
+    assert.equal(answer.graph.actions.find((it) => it.name === 'placeOrders').zdl, null, 'a null is there');
+    assert.match(answer.mermaid, /^flowchart LR\n/);
+
+    const open = (uri, languageId, text) => connection.sendNotification('textDocument/didOpen', { textDocument: { uri, languageId, version: 1, text } });
+    await open(uriOf(join(root, 'my models', 'shop.zdl')), 'zdl', zdlText.replace('placeOrder(', 'placeOrders('));
+    await open(model, 'markdown', modelText.replaceAll('Customer.Form', 'Customer.Basket'));
+    const edited = await ask();
+    assert.deepEqual(edited.graph.screens.map((it) => it.id), ['Customer.Basket', 'Clerk.Desk']);
+    assert.deepEqual(edited.graph.actions.filter((it) => it.isInZdl).map((it) => it.name), ['placeOrders']);
+
+    for (const [uri, kind] of [[uriOf(join(root, 'README.md')), 'unsupportedDocument'], [uriOf(join(root, 'my models', 'shop.zdl')), 'unsupportedDocument'], [uriOf(join(root, 'gone.mmd')), 'documentNotFound']]) {
+      const failure = await requestFailure(server, 'zenwave/navigationMap', { textDocument: { uri } });
+      assert.equal(failure.code, REQUEST_FAILED);
+      assert.equal(failure.data.kind, kind);
+      assert.ok(failure.message.startsWith(uri), failure.message);
+    }
+    const invalid = await requestFailure(server, 'zenwave/navigationMap', { textDocument: { uri: model }, candidates: 'a.md' });
+    assert.equal(invalid.code, INVALID_PARAMS);
+    assert.equal(invalid.message, 'candidates must be an array of strings');
   });
 });
