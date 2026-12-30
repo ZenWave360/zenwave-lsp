@@ -82,7 +82,7 @@ internal class ProjectSourcesFinder(
         val inFolders = if (folders.isEmpty() && addresses.isNotEmpty()) null else "there is no ${file.path}" + if (folders.isEmpty()) "" else " in " + folders.joinToString(", ")
         // Why is not known: the server is not told, and it is not said to be missing.
         val atAddresses = addresses.ifEmpty { null }?.let {
-            "${if (inFolders == null) "${file.path} of " else ""}${it.joinToString(", ")} cannot be read: it is not there, it is private, or its domain is not in the allowed domains of the editor"
+            "${if (inFolders == null) "${file.path} of " else ""}${it.joinToString(", ")} cannot be read: it is not there, it is private and the editor has no credential for it, or its domain is not in the allowed domains of the editor"
         }
         return listOfNotNull(inFolders, atAddresses).joinToString(", and ")
     }

@@ -176,7 +176,7 @@ class EventModelDiagnosticsTest {
         assertEquals(listOf(project), server.workspaceFilesChanged(listOf(WatchedFileChange("$WS/new.zdl", WatchedFileChangeKind.CREATED))))
 
         server.change(project, project("  - from: [../gone, https://example.org/main]\n    zdl: gone.zdl\n"), 2)
-        assertEquals("There is no gone.zdl in ../gone, and https://example.org/main cannot be read: it is not there, it is private, or its domain is not in the allowed domains of the editor", server.diagnosticsWithLinks(project)!!.single().message)
+        assertEquals("There is no gone.zdl in ../gone, and https://example.org/main cannot be read: it is not there, it is private and the editor has no credential for it, or its domain is not in the allowed domains of the editor", server.diagnosticsWithLinks(project)!!.single().message)
 
         // Without a block there is nothing to say, and it is said once.
         server.change(project, "# Shop\n", 3)

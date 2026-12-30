@@ -26,7 +26,9 @@ internal class SpecPlaces(
         for (from in entry.from.ifEmpty { listOf(".") }) {
             if (ResourceReferenceResolver.hasScheme(from)) {
                 val uri = from + "/" + encoded(file.segments.joinToString("/"))
-                if (!file.isPattern && read(uri) is ClosedRead.Text) return Found(from, listOf(uri))
+                if (file.isPattern) continue
+                host.namedBySpec(uri)
+                if (read(uri) is ClosedRead.Text) return Found(from, listOf(uri))
                 continue
             }
             val place = Place.of(resolve(uriOf(root.child(NAME)), encoded(from) + "/" + NAME)).parent

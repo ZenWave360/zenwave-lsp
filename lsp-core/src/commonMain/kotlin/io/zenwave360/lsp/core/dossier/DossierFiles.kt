@@ -32,6 +32,9 @@ internal interface DossierHost {
     /** The text of [uri], from the editor when it is open there. */
     suspend fun read(uri: String): ClosedRead
 
+    /** The `spec` block of a project names the address [uri]: from now on [read] may ask the client for a credential for it. */
+    fun namedBySpec(uri: String) {}
+
     /** For each system of a ZFL, the locations its `@zdl` lists, in order (NAV-R9). */
     fun zdlAlternatives(uri: String, text: String): List<List<String>>
 }

@@ -21,6 +21,7 @@ import io.zenwave360.lsp.core.contracts.Diagnostic
 import io.zenwave360.lsp.core.architecture.ArchitectureConceptRef
 import io.zenwave360.lsp.core.architecture.ArchitectureConceptSearchResult
 import io.zenwave360.lsp.core.architecture.WorkspaceArchitecturePlane
+import io.zenwave360.lsp.core.resource.AbsoluteCredentials
 import io.zenwave360.lsp.core.resource.AbsoluteHttpFetch
 import io.zenwave360.lsp.core.resource.AbsoluteHttpReads
 import io.zenwave360.lsp.core.resource.AbsoluteUriNotAllowed
@@ -34,7 +35,10 @@ import io.zenwave360.lsp.core.resource.DocumentImports
 import io.zenwave360.lsp.core.resource.ZenwaveResourceService
 import io.zenwave360.lsp.core.resource.ZenwaveResourceSettings
 import io.zenwave360.lsp.core.resource.ZenwaveResources
+import io.zenwave360.lsp.core.resource.HeaderedHttpFetch
 import io.zenwave360.lsp.core.resource.platformAbsoluteHttpFetch
+import io.zenwave360.lsp.core.resource.platformHeaderedHttpFetch
+import io.zenwave360.lsp.core.resource.readOfSpec
 import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.KnownDocuments
 import io.zenwave360.lsp.core.contracts.RelatedDocuments
@@ -103,7 +107,12 @@ class ZenwaveLanguageServer(
     indexSettings: BackgroundIndexSettings = BackgroundIndexSettings(),
     /** What the delay of the checks of the links is measured with. */
     timeSource: TimeSource = TimeSource.Monotonic,
+    /** As [absoluteHttp], for the addresses that may carry a credential. */
+    private val credentialHttp: HeaderedHttpFetch = platformHeaderedHttpFetch(),
 ) {
+    /** The addresses that the `spec` block of a project names, the only direct ones that a credential is asked for. */
+    private val specAddresses = mutableSetOf<String>()
+
     private val lock = PlatformReadWriteLock()
     private var resourceSettings = ZenwaveResourceSettings()
     private val parsedCache = linkedMapOf<String, DocumentCacheEntry>()
@@ -707,6 +716,10 @@ class ZenwaveLanguageServer(
             // A `@zdl` may name a `zenwave:` or an allowed `http(s)` address, read as for the other requests about a flow.
             ?: if (uri.startsWith("file:")) readClosedFile(uri) else readUnopened(uri)?.let { ClosedRead.Text(it) } ?: ClosedRead.Failed
 
+        override fun namedBySpec(uri: String) {
+            AbsoluteUriPolicy.parse(uri)?.let { lock.write { specAddresses += it.url } }
+        }
+
         override fun zdlAlternatives(uri: String, text: String): List<List<String>> {
             val snapshot = sessionStore.get(uri)
             val entry = if (snapshot != null) getOrBuildCacheEntry(snapshot) else buildCacheEntry(DocumentSnapshot(DocumentRef(uri, "", UNOPENED_VERSION), text))
@@ -886,7 +899,9 @@ class ZenwaveLanguageServer(
                 AbsoluteUriPolicy.isAbsoluteHttp(uri) -> {
                     openedProjectManifest(uri) ?: run {
                         val canonical = AbsoluteUriPolicy.parse(uri) ?: throw AbsoluteUriNotAllowed(uri, null)
-                        AbsoluteHttpReads.read(absoluteHttp, resourceSettings.allowedDomains, canonical)
+                        val mayAsk = credentials.enabled && lock.read { canonical.url in specAddresses }
+                        if (mayAsk) AbsoluteCredentials(credentials, credentialHttp).readOfSpec(resourceSettings.allowedDomains, canonical)
+                        else AbsoluteHttpReads.read(absoluteHttp, resourceSettings.allowedDomains, canonical)
                     }
                 }
                 // A file: URI whose path is an http(s) URL is not a file and is not fetched, even when the host is allowed.

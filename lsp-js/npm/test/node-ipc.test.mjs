@@ -977,7 +977,7 @@ describe('zenwave/credential (AR-R7, decision 0008)', { timeout: 120_000 }, () =
     '',
   ].join('\n');
 
-  async function start(capability) {
+  async function start(capability, allowedDomains) {
     const started = startServer(['--node-ipc']);
     started.connection.onRequest('zenwave/credential', (params) => {
       asked.push({ capability, params });
@@ -988,7 +988,7 @@ describe('zenwave/credential (AR-R7, decision 0008)', { timeout: 120_000 }, () =
       rootUri: null,
       capabilities: {},
       initializationOptions: {
-        zenwave: { projectManifestUri: manifestUri, ...(capability ? { clientCapabilities: { credentialRequest: true } } : {}) },
+        zenwave: { projectManifestUri: manifestUri, ...(allowedDomains ? { allowedDomains } : {}), ...(capability ? { clientCapabilities: { credentialRequest: true } } : {}) },
       },
     });
     await started.connection.sendNotification('initialized', {});
@@ -1066,6 +1066,27 @@ describe('zenwave/credential (AR-R7, decision 0008)', { timeout: 120_000 }, () =
     assert.equal(elsewhereHeaders.length, 1);
     assert.equal(elsewhereHeaders[0]['x-test-key'], undefined);
     assert.deepEqual(asked.map((entry) => entry.params.origin), [origin]);
+  });
+  // spec:flows/project-spec#ps-r10
+  test('a private address of the spec block of a project is asked about, and the answer stays out of the response', async () => {
+    asked.length = 0;
+    contentRequests.length = 0;
+    answer = () => ({ type: 'HEADER', key: 'x-test-key', value: TOKEN });
+    const folder = mkdtempSync(join(tmpdir(), 'zenwave-spec-'));
+    let started;
+    try {
+      mkdirSync(join(folder, 'docs'));
+      writeFileSync(join(folder, 'docs/project.md'), `---\nspec:\n  - from: ${origin}/api\n    openapi: openapi.yml\n---\n# Shop\n`);
+      started = await start(true, ['127.0.0.1']);
+      const project = await started.connection.sendRequest('zenwave/projectFiles', { textDocument: { uri: pathToFileURL(join(folder, 'docs/project.md')).href } });
+      assert.deepEqual(project.files.map((file) => file.uri), [`${origin}/api/openapi.yml`]);
+      assert.ok(!JSON.stringify(project).includes(TOKEN));
+      assert.deepEqual(asked.map((entry) => entry.params), [{ uri: `${origin}/api/openapi.yml`, origin, attempt: 'initial', status: 401 }]);
+      assert.deepEqual(contentRequests.filter((request) => request.url === '/api/openapi.yml').map((request) => request.key), [null, TOKEN]);
+    } finally {
+      started?.child.kill();
+      rmSync(folder, { recursive: true, force: true });
+    }
   });
 });
 

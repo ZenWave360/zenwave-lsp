@@ -274,7 +274,7 @@ internal object UriReference {
 
 /** The origins of the manifest's Git source: the hosts of its declared server and content URL, and the known Git hosts. */
 internal object GitOrigins {
-    private val KNOWN = setOf(
+    val KNOWN = setOf(
         "https://github.com", "https://api.github.com", "https://raw.githubusercontent.com", "https://gitlab.com",
         "https://bitbucket.org", "https://api.bitbucket.org",
     )
@@ -359,6 +359,39 @@ internal class SessionAbsoluteFetch(
             CredentialType.HEADER -> http.exchange(url, mapOf(credential.key to credential.value))
             CredentialType.QUERY -> http.exchange(CredentialOrigins.addQuery(url, credential), emptyMap())
         }
+    }
+}
+
+/**
+ * Reads [canonical], whose every hop is in [allowedDomains], asking for a credential when it is refused. [isRefusal] says whether a status
+ * is one, for the hop that gave it.
+ */
+internal suspend fun AbsoluteCredentials.read(
+    allowedDomains: List<String>,
+    canonical: CanonicalAbsoluteUrl,
+    isRefusal: (AbsoluteHttpStatusException, LoadCredentials) -> Boolean = { failed, _ -> failed.status == 401 || failed.status == 403 },
+): String = withCredentials(provider) { session ->
+    try {
+        AbsoluteHttpReads.read(SessionAbsoluteFetch(http, session), allowedDomains, canonical)
+    } catch (failed: AbsoluteHttpStatusException) {
+        throw if (isRefusal(failed, session)) HttpRefused(failed.status, failed.url) else failed
+    }
+}
+
+/**
+ * As [read], for an address that the `spec` block of a project names (spec:flows/project-spec#ps-r10). These are read without anyone asking,
+ * so a credential that is refused is not asked for again, which could open a sign-in dialog for each file. A Git host answers 404 for what
+ * is private; with a credential, it is that the file is not there.
+ */
+internal suspend fun AbsoluteCredentials.readOfSpec(allowedDomains: List<String>, canonical: CanonicalAbsoluteUrl): String {
+    val once = object : CredentialProvider {
+        override val enabled get() = provider.enabled
+
+        override suspend fun ask(request: CredentialRequest): Credential? = if (request.attempt == CredentialAttempt.REJECTED) null else provider.ask(request)
+    }
+    return AbsoluteCredentials(once, http).read(allowedDomains, canonical) { failed, session ->
+        failed.status == 401 || failed.status == 403 ||
+            failed.status == 404 && CredentialOrigins.of(failed.url) in GitOrigins.KNOWN && session.credentialFor(failed.url) == null
     }
 }
 

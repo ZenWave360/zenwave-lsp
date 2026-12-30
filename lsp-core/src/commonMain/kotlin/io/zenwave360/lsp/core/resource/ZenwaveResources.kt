@@ -294,13 +294,7 @@ object ZenwaveResources {
             val text = if (credentials == null) {
                 AbsoluteHttpReads.read(http, allowedDomains, canonical)
             } else {
-                withCredentials(credentials.provider) { session ->
-                    try {
-                        AbsoluteHttpReads.read(SessionAbsoluteFetch(credentials.http, session), allowedDomains, canonical)
-                    } catch (refused: AbsoluteHttpStatusException) {
-                        if (refused.status == 401 || refused.status == 403) throw HttpRefused(refused.status, refused.url) else throw refused
-                    }
-                }
+                credentials.read(allowedDomains, canonical)
             }
             ManifestResourceLoadResult(path, ManifestResolvedResource(canonical.scheme, canonical.url), text)
         } catch (refused: AbsoluteUriNotAllowed) {
