@@ -140,6 +140,33 @@ class NavigationMapRequestTest {
         assertEquals(DocumentFailureKind.UNSUPPORTED_DOCUMENT, none.kind)
     }
 
+    /** spec:flows/project-spec#ps-r5 */
+    @Test
+    fun theMapOfAFileHasTheZdlsOfTheSpecBlockOfItsProject() = runTest {
+        val near = WS.replace("/dise%C3%B1o", "")
+        val project = "---\nspec:\n  - eventModels: em/*.md\n    zfl: flows/billing.zfl\n  - from: [../gone, ../api]\n    zdl: shop.zdl\n---\n\n# Shop\n"
+        // The flow names another copy of the module, nearer than the one of the block.
+        val zfl = "systems { @zdl(\"copy.zdl\") Shop { service OrderService { commands: buy } } }\nflow Billing { start Purchase { sku String } when Purchase do buy { service Shop.OrderService emits OrderPlaced } }"
+        val disk = Disk(
+            "$WS/docs/project.md" to project, MODEL to fence("Customer.Form"), "$WS/flows/billing.zfl" to zfl, "$WS/flows/copy.zdl" to zdl("buy"), "$near/api/shop.zdl" to zdl(),
+            "$WS/em/models/shop.zdl" to zdl("buy"),
+        )
+        val server = server(disk).also { it.watchesFiles = true }
+        for (only in listOf(true, false)) {
+            val answer = server.map(only = only)
+            assertEquals(listOf("placeOrder"), answer.inZdl())
+            assertEquals(emptyList(), answer.problems())
+        }
+        // Nobody tells of what is out of the workspace folders.
+        disk.texts[FileUris.key("$near/api/shop.zdl")] = zdl("other")
+        assertEquals(emptyList(), server.map().inZdl())
+        disk.texts.remove(FileUris.key("$near/api/shop.zdl"))
+        assertEquals(listOf("$KEY/docs/project.md"), server.map().problems().distinct())
+        // What the editor has of project.md goes first.
+        server.open("$WS/docs/project.md", "# Shop\n")
+        assertEquals(emptyList(), server.map().problems())
+    }
+
     @Test
     fun theMapHasWhatIsBehindItsScreensAndWhatTheFlowsDoWithAnEvent() = runTest {
         val zfl = """

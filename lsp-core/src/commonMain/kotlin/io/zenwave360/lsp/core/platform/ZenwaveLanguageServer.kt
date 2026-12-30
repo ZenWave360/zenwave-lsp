@@ -59,6 +59,7 @@ import io.zenwave360.lsp.core.xref.toForwardTarget
 import io.zenwave360.lsp.core.eventmodel.EventModelHost
 import io.zenwave360.lsp.core.eventmodel.EventModels
 import io.zenwave360.lsp.core.eventmodel.NavigationMapRequest
+import io.zenwave360.lsp.core.eventmodel.ProjectSourcesFinder
 import io.zenwave360.lsp.core.index.BackgroundIndexSettings
 import io.zenwave360.lsp.core.index.BackgroundReferenceIndexer
 import io.zenwave360.lsp.core.index.ClosedFileIndexing
@@ -164,6 +165,8 @@ class ZenwaveLanguageServer(
 
     private val eventModelHost = object : EventModelHost {
         override val directories get() = workspaceDirectories
+
+        override val files get() = dossierHost
 
         override fun workspaceFolders() = this@ZenwaveLanguageServer.workspaceFolders
 
@@ -508,7 +511,7 @@ class ZenwaveLanguageServer(
 
     /** Those of all of [uris]: they may be thousands, so what is the same for many is looked for once. */
     private fun openDocumentsLinking(uris: List<String>): List<String> {
-        val models = if (uris.any(eventModels::reads)) openEventModels() else emptyList()
+        val models = if (uris.any { eventModels.reads(it) || ProjectSourcesFinder.isProject(it) }) openEventModels() else emptyList()
         // A ZDL is not checked again because of itself, so two of them are enough to know.
         val changing = uris.asSequence().filter(::changesMaps).map(FileUris::key).distinct().take(2).toList()
         val zdls = if (changing.isEmpty()) emptyList() else sessionStore.getAll().map { it.ref.uri }.filter { zdl -> isComparedZdl(zdl) && changing.any { it != FileUris.key(zdl) } }
@@ -516,7 +519,7 @@ class ZenwaveLanguageServer(
     }
 
     private fun changesMaps(uri: String) =
-        eventModels.reads(uri) || mayBeEventModel(uri) && (sessionStore.get(uri) == null || isOpenEventModel(uri) || eventModels.wasEventModel(uri))
+        eventModels.reads(uri) || ProjectSourcesFinder.isProject(uri) || mayBeEventModel(uri) && (sessionStore.get(uri) == null || isOpenEventModel(uri) || eventModels.wasEventModel(uri))
 
     /** The ones that link [uri], when it matters to them. */
     private fun linking(uri: String): List<String> {
@@ -611,7 +614,7 @@ class ZenwaveLanguageServer(
      */
     suspend fun navigationMap(params: String): String {
         val request = NavigationMapRequest(params)
-        if (isProject(request.uri)) {
+        if (ProjectSourcesFinder.isProject(request.uri)) {
             val spellings = FileSpellings(workspaceDirectories)
             val project = spellings.of(request.uri)
             val folder = DossierFinder.folderOf(project, workspaceFolders.map { spellings.of(it) })
@@ -634,11 +637,9 @@ class ZenwaveLanguageServer(
      */
     suspend fun projectFiles(params: String): String {
         val request = ProjectFilesRequest(params)
-        if (!isProject(request.uri)) throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "${request.uri} is not a docs/project.md")
+        if (!ProjectSourcesFinder.isProject(request.uri)) throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "${request.uri} is not a docs/project.md")
         return request.answer(dossierHost, FileSpellings(workspaceDirectories))
     }
-
-    private fun isProject(uri: String) = FileUris.key(uri).endsWith("/docs/project.md")
 
     /** The selection a dossier file has; the default one when it does not exist or is empty. */
     private suspend fun savedDossier(uri: String): DossierSelection {

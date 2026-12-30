@@ -6,6 +6,7 @@ import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.Position
 import io.zenwave360.lsp.core.contracts.Range
+import io.zenwave360.lsp.core.dossier.DossierHost
 import io.zenwave360.lsp.core.index.BackgroundIndexSettings
 import io.zenwave360.lsp.core.index.ClosedRead
 import io.zenwave360.lsp.core.index.DirectoryEntry
@@ -121,6 +122,42 @@ class EventModelDiagnosticsTest {
         }
         assertEquals(DiagnosticSeverity.INFO, severity())
         assertEquals(DiagnosticSeverity.ERROR, severity(ZDL to zdl(id = "urn:acme:other")))
+    }
+
+    private fun project(spec: String) = "---\nspec:\n$spec---\n\n# Shop\n"
+
+    /** spec:flows/project-spec#ps-r5 */
+    @Test
+    fun anEventModelIsCheckedAgainstTheZdlsOfItsProjectAndNoOther() = runTest {
+        val project = "$WS/docs/project.md"
+        val server = server(Disk(project to project("  - eventModels: docs/*.md\n    zdl: spec/shop.zdl\n"), "$WS/spec/shop.zdl" to zdl(), ZDL to zdl("old")))
+        server.open(MODEL, fence())
+        assertEquals(emptyList(), server.found())
+
+        // Another block is taken up at once.
+        val edited = project("  - eventModels: docs/*.md\n    zdl: docs/models/*.zdl\n")
+        server.open(project, edited)
+        assertEquals(listOf(MODEL), server.openDocumentsLinking(project))
+        assertEquals(listOf("em.command-missing 4:10-25"), server.found())
+
+        // One that names a file that is not there does not say that a module is missing.
+        server.change(project, project("  - eventModels: docs/*.md\n    zdl: spec/gone.zdl\n"), 2)
+        assertEquals(emptyList(), server.found())
+    }
+
+    /** spec:flows/project-spec#ps-r5 */
+    @Test
+    fun anEventModelOfTheRepositoryNextDoorIsOfTheOpenProjectThatNamesIt() = runTest {
+        val model = "file:///c%3A/my%20work/domain/em/order.md"
+        val files = arrayOf("$WS/docs/project.md" to project("  - from: ../domain\n    eventModels: em/*.md\n  - zdl: docs/models/*.zdl\n"), ZDL to zdl(), model to fence(), "file:///c%3A/my%20work/domain/.git/HEAD" to "")
+        val server = server(Disk(*files))
+        server.open(model, fence())
+        assertEquals(emptyList(), server.found(model))
+        // The block of its own repository, when that one is open too, goes first.
+        val own = "file:///c%3A/my%20work/domain"
+        val both = server(Disk(*files, "$own/docs/project.md" to project("  - zdl: own.zdl\n"), "$own/own.zdl" to zdl("buy")), WS, own)
+        both.open(model, fence())
+        assertEquals(listOf("em.command-missing 4:10-25"), both.found(model))
     }
 
     @Test
@@ -415,6 +452,12 @@ class EventModelDiagnosticsTest {
     private fun eventModels(disk: Disk, maxFoldersOutside: Int, log: (String) -> Unit = {}) = EventModels(
         object : EventModelHost {
             override val directories = disk
+            override val files = object : DossierHost {
+                override val directories = disk
+                override fun openDocuments() = emptyList<String>()
+                override suspend fun read(uri: String) = ClosedRead.Text(disk.read(uri))
+                override fun zdlAlternatives(uri: String, text: String) = emptyList<List<String>>()
+            }
             override fun workspaceFolders() = emptyList<String>()
             override fun openDocuments() = emptyList<DocumentSnapshot>()
             override suspend fun read(uri: String) = ClosedRead.Text(disk.read(uri))

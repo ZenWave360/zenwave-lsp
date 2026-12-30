@@ -68,7 +68,7 @@ internal class NavigationMapRequest(params: String) {
             else DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri has no event model, $others")
         }
         val sources = eventModels.sources(uri, candidates, watched)
-        problems += sources.unreadable.map(::unreadable)
+        problems += sources.problems + sources.unreadable.map(::unreadable)
         // The only thread of the JS server attends to others before the models are read.
         yieldToEventLoop()
         return written(maps.read(models, sources.zdls, sources.zfls, if (only) asked else null), problems)
@@ -83,7 +83,7 @@ internal class NavigationMapRequest(params: String) {
             throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri names no event model$why")
         }
         yieldToEventLoop()
-        val zdls = of(SourceKind.ZDL).map { (path, text) -> ZdlFile(path, text) }
+        val zdls = of(SourceKind.ZDL).map { (path, text) -> ZdlFile(path, text, isOfProject = path in found.own) }
         val zfls = of(SourceKind.ZFL).map { (path, text) -> ZflFile(path, text) }
         val uris = found.files.associate { it.source.path to FileUris.key(it.uri) }
         // What a dossier says of the rest of its files is not of the map.

@@ -8,6 +8,7 @@ import io.zenwave360.language.eventmodeling.navigation.DestinationConflict
 import io.zenwave360.language.eventmodeling.navigation.EventModelFile
 import io.zenwave360.language.eventmodeling.navigation.NavigationMaps
 import io.zenwave360.language.eventmodeling.navigation.NavigationPlace
+import io.zenwave360.language.eventmodeling.navigation.NavigationProblem
 import io.zenwave360.language.eventmodeling.navigation.NavigationResultKind
 import io.zenwave360.language.zfl.semantic.Severity
 import io.zenwave360.lsp.core.contracts.CodeAction
@@ -18,6 +19,7 @@ import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.Position
 import io.zenwave360.lsp.core.contracts.Range
 import io.zenwave360.lsp.core.contracts.RelatedInformation
+import io.zenwave360.lsp.core.dossier.DossierHost
 import io.zenwave360.lsp.core.index.BackgroundIndexSettings
 import io.zenwave360.lsp.core.index.ClosedRead
 import io.zenwave360.lsp.core.index.WorkspaceDirectories
@@ -36,6 +38,9 @@ import kotlinx.coroutines.sync.withLock
 internal interface EventModelHost {
     val directories: WorkspaceDirectories
 
+    /** For the files of a project, which may be anywhere. */
+    val files: DossierHost
+
     fun workspaceFolders(): List<String>
 
     fun openDocuments(): List<DocumentSnapshot>
@@ -48,9 +53,9 @@ internal interface EventModelHost {
 
 /**
  * The ZDLs and ZFLs to check an event model against. Unless they are [complete], there may be others that the server cannot find.
- * [unreadable] are the ones that are there and could not be read.
+ * [unreadable] are the ones that are there and could not be read, and [problems] what is wrong in the `spec` block that names them.
  */
-internal class EventModelSources(val zdls: List<ZdlFile>, val zfls: List<ZflFile>, val complete: Boolean, val unreadable: List<String>)
+internal class EventModelSources(val zdls: List<ZdlFile>, val zfls: List<ZflFile>, val complete: Boolean, val unreadable: List<String>, val problems: List<NavigationProblem> = emptyList())
 
 /** A command of an open ZDL that goes to another screen than an event model, and the quick fix that corrects it when there is one. */
 internal class ConflictFinding(val diagnostic: Diagnostic, val fix: CodeAction?)
@@ -114,7 +119,8 @@ internal class EventModels(
     }
 
     /**
-     * Those of the open documents and, for the rest, of the files on disk, or of [candidates], the files that the client found instead.
+     * Those of the `spec` block of its project (spec:flows/project-spec#ps-r5). Without one, those of the open documents and, for the
+     * rest, of the files on disk, or of [candidates], the files that the client found instead.
      * Unless they are [watched], nobody tells what changes on disk, so they are read now and not kept.
      */
     suspend fun sources(uri: String, candidates: List<String>? = null, watched: Boolean = true): EventModelSources = sources(if (watched) kept else Kept(), uri, candidates, null)
@@ -123,6 +129,7 @@ internal class EventModels(
 
     private suspend fun sources(now: Kept, uri: String, candidates: List<String>?, checked: DocumentSnapshot?): EventModelSources {
         val model = FileUris.key(uri)
+        ofProject(now, model, candidates, checked)?.let { return it }
         val onDisk = if (candidates == null) now.files(model) else found(candidates, model)
         val open = (host.openDocuments() + listOfNotNull(checked)).filter { reads(it.ref.uri) }.associateBy { FileUris.key(it.ref.uri) }.filterKeys { path ->
             // An open file of another project is not one that this model could be checked against if it were closed.
@@ -135,6 +142,24 @@ internal class EventModels(
             open[path]?.let { sources.of(path, it.text) } ?: sources.read(path, unreadable)
         }
         return EventModelSources(of(now.zdls), of(now.zfls), onDisk.complete, unreadable)
+    }
+
+    private suspend fun ofProject(now: Kept, model: String, candidates: List<String>?, checked: DocumentSnapshot?): EventModelSources? {
+        val folders = host.workspaceFolders()
+        val open = (host.openDocuments() + listOfNotNull(checked)).associate { FileUris.key(it.ref.uri).lowercase() to it.text }
+        val finder = ProjectSourcesFinder(host.files, folders, candidates, { open[FileUris.key(it).lowercase()]?.let(ClosedRead::Text) ?: now.readAnywhere(it) }, now::zdlsOf, ::giveWay)
+        val folder = model.substringBeforeLast('/').lowercase()
+        // Only where somebody tells of a new one. The one that is open may not be on disk.
+        val isTold = candidates == null && folders.any { WorkspaceFileRules.relativePath(FileUris.key(it).lowercase(), "$folder/a") != null } && open.keys.none(ProjectSourcesFinder::isProject)
+        if (isTold && now.isWithoutProject(folder)) return null
+        val project = finder.of(model) ?: return null.also { if (isTold) now.withoutProject(folder) }
+        val unreadable = mutableListOf<String>()
+        suspend fun <T : Any> of(sources: Sources<T>, paths: List<String>): List<T> {
+            // Nobody tells what changes on disk out of the workspace folders.
+            sources.outdated(paths.filter { path -> path.startsWith("file:") && folders.none { WorkspaceFileRules.relativePath(FileUris.key(it).lowercase(), path.lowercase()) != null } })
+            return paths.mapNotNull { path -> open[path.lowercase()]?.let { sources.of(path, it) } ?: sources.read(path, unreadable) }
+        }
+        return EventModelSources(of(now.ownZdls, project.own) + of(now.zdls, project.others), of(now.zfls, project.zfls), project.complete, unreadable, project.problems)
     }
 
     private fun found(candidates: List<String>, model: String) = Found(
@@ -197,7 +222,7 @@ internal class EventModels(
             val compared = folders.mapNotNull { (folder, models) ->
                 if (!wanted()) return null
                 val sources = sources(now, models.first().path, null, zdl)
-                if (sources.zdls.none { it.path.equals(path, ignoreCase = true) }) return@mapNotNull null
+                if (!sources.complete || sources.zdls.none { it.path.equals(path, ignoreCase = true) }) return@mapNotNull null
                 now.compared(folder, models, sources)
             }
             val said = said(compared.flatMap { of -> of.conflicts.filter { it.place.file.equals(path, ignoreCase = true) }.map { of to it } }, compared, zdl.text.lines(), wanted) ?: return null
@@ -288,9 +313,12 @@ internal class EventModels(
 
     /** The files found and read while an event model or a ZDL is open. */
     private inner class Kept {
-        val zdls = Sources(".zdl") { path, text -> ZdlFile(path, text) }
-        val zfls = Sources(".zfl") { path, text -> ZflFile(path, text) }
-        val models = Sources("", keepsText = { it.isEventModel }) { path, text ->
+        val zdls = Sources(".zdl", ::readAnywhere) { path, text -> ZdlFile(path, text) }
+
+        /** The ones that a project names, which go before the others with their `id`. */
+        val ownZdls = Sources(".zdl", ::readAnywhere) { path, text -> ZdlFile(path, text, isOfProject = true) }
+        val zfls = Sources(".zfl", ::readAnywhere) { path, text -> ZflFile(path, text) }
+        val models = Sources("", host::read, keepsText = { it.isEventModel }) { path, text ->
             val isEventModel = eventModeling.isEventModel(path, text)
             ModelText(EventModelFile(path, if (isEventModel) text.removePrefix("\uFEFF") else ""), isEventModel)
         }
@@ -313,12 +341,39 @@ internal class EventModels(
         /** [changes], and what [files] gave with them, by the folder that [listing] says. */
         private val current = mutableMapOf<String, Found>()
 
+        /** What the addresses that a project names gave: they are not asked at each key. One that failed is asked again when something changes. */
+        private val fetched = mutableMapOf<String, ClosedRead>()
+
+        /** By the ZFL, the text that its `@zdl` were read from. */
+        private val named = mutableMapOf<String, Pair<String, List<List<String>>>>()
+
+        /** The folders of event models that are of no project with a block. */
+        private val alone = mutableSetOf<String>()
+
+        fun isWithoutProject(folder: String): Boolean = lock.read { folder in alone }
+
+        fun withoutProject(folder: String) {
+            lock.write { alone += folder }
+        }
+
+        suspend fun readAnywhere(uri: String): ClosedRead {
+            if (uri.startsWith("file:")) return host.read(uri)
+            return lock.read { fetched[uri] } ?: host.files.read(uri).also { lock.write { fetched[uri] = it } }
+        }
+
+        fun zdlsOf(uri: String, text: String): List<List<String>> {
+            lock.read { named[uri] }?.let { (before, zdls) -> if (before == text) return zdls }
+            return host.files.zdlAlternatives(uri, text).also { lock.write { named[uri] = text to it } }
+        }
+
         fun changedOnDisk(paths: Map<String, Boolean>) {
             lock.write {
                 if (used) changes += paths
                 current.clear()
+                if (paths.keys.any(ProjectSourcesFinder::isProject)) alone.clear()
+                fetched.filterValues { it !is ClosedRead.Text }.keys.toList().forEach(fetched::remove)
             }
-            listOf(zdls, zfls, models).forEach { it.outdated(paths.keys) }
+            listOf(zdls, ownZdls, zfls, models).forEach { it.outdated(paths.keys) }
         }
 
         /** The JS server has one thread, which attends to others between two folders. */
@@ -394,6 +449,8 @@ internal class EventModels(
      */
     private inner class Sources<T : Any>(
         val extension: String,
+        /** Reads a file that is not open. */
+        private val readClosed: suspend (String) -> ClosedRead,
         /** Whether to keep the text that a source is of. Without it, the same text gives another source. */
         private val keepsText: (T) -> Boolean = { true },
         private val create: (path: String, text: String) -> T,
@@ -426,7 +483,7 @@ internal class EventModels(
             val entry = lock.write { entry(path) }
             val (changed, known) = lock.read { entry.changed to (entry.read == entry.changed) }
             if (known) return lock.read { entry.source }
-            val read = host.read(path)
+            val read = readClosed(path)
             if (read is ClosedRead.Failed) unreadable += path
             return lock.write {
                 // One that a later read overtook leaves what that one found.

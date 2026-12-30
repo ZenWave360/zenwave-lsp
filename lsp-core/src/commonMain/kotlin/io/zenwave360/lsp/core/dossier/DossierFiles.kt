@@ -39,8 +39,8 @@ internal interface DossierHost {
 /** A file of a dossier. Its [uri] is the one a client opens; the path of [source] is relative to the folder of the dossier file. */
 internal class DossierFile(val uri: String, val source: DocsSource)
 
-/** The [files] of a dossier. [base] is where the folder of the dossier file is, from the root and not encoded. [since] has the paths of [files]. */
-internal class DossierFiles(val base: String, val root: String?, val files: List<DossierFile>, val problems: List<DossierProblem>, val since: DossierSince?)
+/** The [files] of a dossier. [base] is where the folder of the dossier file is, from the root and not encoded. [since] has the paths of [files]. [own] are the ZDLs that a `spec` block names. */
+internal class DossierFiles(val base: String, val root: String?, val files: List<DossierFile>, val problems: List<DossierProblem>, val since: DossierSince?, val own: Set<String> = emptySet())
 
 /**
  * Finds and reads the files of the dossier file [dossier] (spec:flows/dossier#dos-r23), by convention in the workspace folder
@@ -91,6 +91,7 @@ internal class DossierFinder(
         val project = source?.takeIf { Place.of(it).segments.last() == PROJECT }
         val spec = project?.let { project(it, candidates) }
         val present = present(candidates)
+        val own = spec?.get(SpecFileKind.ZDL).orEmpty().mapTo(mutableSetOf(), FileUris::key)
         val zfl = spec?.get(SpecFileKind.ZFL) ?: present.filter { it.isA(".zfl") }
         val markdown = present.filter { it.isA(".md") && (spec == null || Place.of(it).isInside(repositoryOf(project))) }
         val useCaseFolders = zfl.map { Place.of(it).parent }.filter { if (root == null) it == home else it.isInside(root) }.map { it.parent.child(USE_CASES) }.toSet()
@@ -106,14 +107,14 @@ internal class DossierFinder(
         for (uri in zfl) add(SourceKind.ZFL, uri).forEach { follow(it) }
         val models = spec?.let { it[SpecFileKind.EVENT_MODELS].orEmpty() + it[SpecFileKind.ZDL].orEmpty() }.orEmpty()
         for (uri in models) add(if (uri.isA(".zdl")) SourceKind.ZDL else SourceKind.EVENT_MODEL, uri)
-        addModelsOfEventModels(spec?.get(SpecFileKind.ZDL) ?: present.filter { it.isA(".zdl") })
+        addModelsOfEventModels(spec?.get(SpecFileKind.ZDL) ?: present.filter { it.isA(".zdl") }, own)
         for ((kind, uri) in others) add(kind, uri)
 
         if (leftOut.isNotEmpty()) problem(DossierProblemKind.SOURCE, "only $maxFiles files were read and ${some(leftOut)} left out: put the dossier file in a smaller workspace folder")
         if (root == null && files.isEmpty()) problem(DossierProblemKind.SOURCE, "the dossier file is outside every workspace folder, so only its own folder was looked at: open the folder of the project or add the files by hand")
         val ordered = ordered(listOfNotNull(project, iteration) + useCases + zfl + models + (others + byHand).map { it.second })
         val compared = since?.let { compared(it, ordered.map { file -> file.source.path }.toSet()) }
-        return DossierFiles(home.segments.joinToString("/"), (rootOfGit() ?: project?.let(::repositoryOf) ?: root)?.segments?.joinToString("/"), ordered, problems, compared)
+        return DossierFiles(home.segments.joinToString("/"), (rootOfGit() ?: project?.let(::repositoryOf) ?: root)?.segments?.joinToString("/"), ordered, problems, compared, own)
     }
 
     /** Adds `project.md` and gives the files of its `spec` block by kind; null when it has no block (spec:flows/project-spec#ps-r5). */
@@ -237,13 +238,13 @@ internal class DossierFinder(
         ?: if (Place.of(uri).segments.dropLast(1).lastOrNull() != USE_CASES && eventModeling.isEventModel(uri, text)) SourceKind.EVENT_MODEL else SourceKind.USE_CASE
 
     /** Adds the ones of [zdls] that an event model names and that no other file brought. */
-    private suspend fun addModelsOfEventModels(zdls: List<String>) {
+    private suspend fun addModelsOfEventModels(zdls: List<String>, own: Set<String>) {
         val eventModels = files[SourceKind.EVENT_MODEL].orEmpty().toList()
         if (eventModels.isEmpty()) return
         val texts = files[SourceKind.ZDL].orEmpty().associateTo(linkedMapOf()) { it.uri to it.source.content }
         for (uri in zdls.map { spellings.of(it) }) if (FileUris.key(uri) !in seen && texts.size < maxFiles) (read(uri) as? ClosedRead.Text)?.let { texts[uri] = it.text }
         val uris = texts.keys.associateBy(::pathOf)
-        val models = texts.map { (uri, text) -> ZdlFile(pathOf(uri), text) }
+        val models = texts.map { (uri, text) -> ZdlFile(pathOf(uri), text, isOfProject = FileUris.key(uri) in own) }
         for (eventModel in eventModels) {
             breathe()
             val found = eventModeling.sections(eventModel.source.path, eventModel.source.content, models).flatMap { it.elements }.map { it.zdl }.distinct().mapNotNull { uris[it] }
