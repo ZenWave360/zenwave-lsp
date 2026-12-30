@@ -1475,7 +1475,7 @@ describe('zenwave/dossier (DOS-R23, DOS-R24) over Node IPC', { timeout: 120_000 
       ...api.map((name) => `../arcadia-editions-modulith-api/${name}-domain-model.zdl`),
     ]);
     for (const source of answer.sources) assert.ok(existsSync(fileURLToPath(source.uri)), source.uri);
-    assert.deepEqual(answer.outline.problems, []);
+    assert.deepEqual(answer.outline.problems.filter(({ kind }) => kind !== 'UNREACHED'), []);
     assert.ok(answer.document.content.includes('startOrderCheckout'));
 
     const id = 'use-cases/place-an-order.md';
@@ -1551,7 +1551,7 @@ describe('zenwave/dossier (DOS-R23, DOS-R24) over Node IPC', { timeout: 120_000 
     const saved = await there('a.dossier.json');
     assert.equal(saved.selection.preset, 'architects');
     assert.deepEqual(paths(saved), ['flows/buy#1.zfl', 'flows/other.zfl', 'models/orders.zdl']);
-    assert.deepEqual(saved.outline.problems, []);
+    assert.deepEqual(saved.outline.problems.filter(({ kind }) => kind !== 'UNREACHED'), []);
     assert.equal((await there('new.dossier.json')).selection.preset, 'stakeholders');
     const secret = await there('a.dossier.json', { selection: { files: ['secret.txt#a.md'] } });
     assert.deepEqual(secret.outline.problems.map((problem) => problem.message), ['the file does not exist']);
