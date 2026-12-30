@@ -603,13 +603,19 @@ class ZenwaveLanguageServer(
 
     /**
      * `zenwave/navigationMap` (spec:flows/navigation-map#nav-r13): `{graph, mermaid, problems}` of the event models in the folder of one
-     * of them, open or not, also when that one is gone. [params] and the answer are the JSON of the request.
+     * of them, open or not, also when that one is gone, or of the ones of a project when it is its `docs/project.md`. [params] and the answer are the JSON of the request.
      *
      * @throws InvalidRequestParamsException for malformed params
      * @throws DocumentRequestException when the document is not a file of an event model, or no event model is left in its folder
      */
     suspend fun navigationMap(params: String): String {
         val request = NavigationMapRequest(params)
+        if (isProject(request.uri)) {
+            val spellings = FileSpellings(workspaceDirectories)
+            val project = spellings.of(request.uri)
+            val folder = DossierFinder.folderOf(project, workspaceFolders.map { spellings.of(it) })
+            return request.answer(DossierFinder(project, folder, dossierHost, spellings).find(emptyList(), request.candidates, null, from = "project.md"))
+        }
         if (!mayBeEventModel(request.uri)) {
             throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "${request.uri} is not a file of an event model")
         }
@@ -617,6 +623,8 @@ class ZenwaveLanguageServer(
         val watched = watchesFiles && workspaceFolders.any { WorkspaceFileRules.relativePath(it, request.uri) != null }
         return request.answer(eventModels, eventModelHost, watched)
     }
+
+    private fun isProject(uri: String) = FileUris.key(uri).endsWith("/docs/project.md")
 
     /** The selection a dossier file has; the default one when it does not exist or is empty. */
     private suspend fun savedDossier(uri: String): DossierSelection {

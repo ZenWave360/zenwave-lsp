@@ -42,7 +42,7 @@ internal interface DossierHost {
 internal class DossierFile(val uri: String, val source: DocsSource)
 
 /** The [files] of a dossier. [base] is where the folder of the dossier file is, from the root and not encoded. [since] has the paths of [files]. */
-internal class DossierFiles(val base: String, val files: List<DossierFile>, val problems: List<DossierProblem>, val since: DossierSince?)
+internal class DossierFiles(val base: String, val root: String?, val files: List<DossierFile>, val problems: List<DossierProblem>, val since: DossierSince?)
 
 /**
  * Finds and reads the files of the dossier file [dossier] (spec:flows/dossier#dos-r23), by convention in the workspace folder
@@ -115,7 +115,7 @@ internal class DossierFinder(
         if (root == null && files.isEmpty()) problem(DossierProblemKind.SOURCE, "the dossier file is outside every workspace folder, so only its own folder was looked at: open the folder of the project or add the files by hand")
         val ordered = ordered(listOfNotNull(project, iteration) + useCases + zfl + models + (others + byHand).map { it.second })
         val compared = since?.let { compared(it, ordered.map { file -> file.source.path }.toSet()) }
-        return DossierFiles(home.segments.joinToString("/"), ordered, problems, compared)
+        return DossierFiles(home.segments.joinToString("/"), (rootOfGit() ?: project?.let(::repository) ?: root)?.segments?.joinToString("/"), ordered, problems, compared)
     }
 
     /** Adds `project.md` and gives the files of its `spec` block by kind; null when it has no block (spec:flows/project-spec#ps-r5). */
@@ -177,6 +177,15 @@ internal class DossierFinder(
 
     /** The root of the repository of `docs/project.md`. */
     private fun repository(project: String): Place = Place.of(project).parent.let { if (it.segments.lastOrNull() == "docs") it.parent else it }
+
+    /** The nearest folder of the dossier, or above it, that is a repository of git; null when the folders cannot be listed. */
+    private suspend fun rootOfGit(): Place? {
+        val start = uriOf(home)
+        if (!start.startsWith("file:")) return null
+        return generateSequence(home) { it.parent }.takeWhile { it.segments.isNotEmpty() }.firstOrNull { folder ->
+            host.directories.entries(LoaderDocumentReader.loaderLocation(uriOf(folder)).trimEnd('/') + "/").orEmpty().any { it.name == ".git" }
+        }
+    }
 
     private fun uriOf(place: Place): String = canonical(place.root + "/" + place.segments.joinToString("/", transform = FileUris::encodeSegment))
 
