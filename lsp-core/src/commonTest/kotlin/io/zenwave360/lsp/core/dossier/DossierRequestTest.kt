@@ -130,7 +130,7 @@ class DossierRequestTest {
     """.trimIndent()
 
     private fun useCase(vararg links: String, title: String = "Buy") =
-        "# $title\n\n- **Actor:** Customer\n- **Goal:** get it\n- **Ends:**\n  - it is bought\n- **Model:** ${links.joinToString { "[it]($it)" }}\n"
+        "# $title\n\n- **Actor:** Customer\n- **Goal:** get it\n- **Outcomes:**\n  - it is bought\n- **Model:** ${links.joinToString { "[it]($it)" }}\n"
 
     private fun shop() = Disk(
         "$WS/business-flows/buy.zfl" to zfl("\"../../orders/orders.zdl\""),
@@ -139,6 +139,8 @@ class DossierRequestTest {
     )
 
     private val order = "../orders/orders.zdl"
+
+    private val eventModel = "# Customer\n\n## Buy\n\n```mermaid\neventmodeling\n\ntf 01 ui Customer.Cart\ntf 02 cmd Order.createOrder\ntf 03 evt Order.OrderCreated\n```\n"
 
     /** The files with a limit of [maxFiles]. The text of a flow is the path of its model. */
     private suspend fun find(disk: Disk, maxFiles: Int, added: List<String> = emptyList(), since: DossierSince? = null): DossierFiles {
@@ -152,6 +154,36 @@ class DossierRequestTest {
     }
 
     // ---- finding the files -------------------------------------------------------------------
+
+    /** spec:flows/dossier#dos-r26. */
+    @Test
+    fun theEventModelsOfTheUseCasesBringTheZdlsTheyName() = runTest {
+        val disk = Disk(
+            "$WS/flows/other.zfl" to zfl("\"other.zdl\"", "OtherFlow", "Other"), "$WS/flows/other.zdl" to zdl("Other"),
+            "$WS/use-cases/buy.md" to useCase("../eventmodeling/customer.md#buy", "../notes.md"),
+            "$WS/eventmodeling/customer.md" to eventModel, "$WS/eventmodeling/unlinked.md" to eventModel, "$WS/notes.md" to "# Notes",
+            "$WS/models/orders.zdl" to zdl("Order"), "$WS/models/unused.zdl" to zdl("Unused"),
+        )
+        val answer = server(disk).ask()
+
+        assertEquals(listOf("eventmodeling/customer.md"), answer.paths("EVENT_MODEL"))
+        assertEquals(listOf("flows/other.zdl", "models/orders.zdl"), answer.paths("ZDL"))
+        assertEquals(listOf("use-cases/buy.md"), answer.paths("USE_CASE"))
+        assertTrue(answer.isChecked("models/orders.zdl#commands.OrderService.createOrder"))
+        val content = answer.getValue("document").jsonObject.text("content")
+        assertContains(content, "tf 02 cmd Order.createOrder")
+        assertContains(content, "(eventmodeling/customer.md#buy)")
+        assertEquals(emptyList(), answer.problems.filter { "notes" !in it && "no use case reaches" !in it })
+    }
+
+    @Test
+    fun anEventModelAddedByHandOrOfAnotherVersionIsOne() = runTest {
+        val disk = shop().also { it.texts["$WS/em/customer.md"] = eventModel }
+        val added = server(disk).ask(""","selection":{"preset":"architects","files":["em/customer.md"]}""")
+        assertEquals(listOf("em/customer.md"), added.paths("EVENT_MODEL"))
+        val since = find(disk, 100, since = DossierSince("v1", listOf(DocsSource(SourceKind.USE_CASE, "em/customer.md", eventModel), DocsSource(SourceKind.USE_CASE, "use-cases/buy.md", eventModel)))).since!!
+        assertEquals(listOf(SourceKind.EVENT_MODEL, SourceKind.USE_CASE), since.sources.sortedBy { it.path }.map { it.kind })
+    }
 
     @Test
     fun theFilesAreFoundByConventionAndByTheirLinks() = runTest {

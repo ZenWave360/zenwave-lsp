@@ -6,6 +6,8 @@ import io.zenwave360.language.docs.DossierProblemKind
 import io.zenwave360.language.docs.DossierSeverity
 import io.zenwave360.language.docs.DossierSince
 import io.zenwave360.language.docs.SourceKind
+import io.zenwave360.language.eventmodeling.EventModeling
+import io.zenwave360.language.eventmodeling.lint.ZdlFile
 import io.zenwave360.lsp.core.config.ResourceReferenceResolver
 import io.zenwave360.lsp.core.index.ClosedRead
 import io.zenwave360.lsp.core.index.WorkspaceDirectories
@@ -43,6 +45,9 @@ internal class DossierFiles(val base: String, val files: List<DossierFile>, val 
  * [folder], by the links between them, and those added by hand. Only `.zfl`, `.zdl` and `.md` files are ever read. Without a [folder],
  * for a dossier outside the workspace, only its own folder is looked at, and the `use-cases/` beside it: what is around may be anything.
  *
+ * The event models are the ones that the use cases link to, and their ZDLs, those of the workspace folder that their diagrams name
+ * (spec:flows/dossier#dos-r26).
+ *
  * A model that a flow or a use case names and that is not there is not a problem here: `dsl-docs` says it, with the name.
  */
 internal class DossierFinder(
@@ -61,6 +66,7 @@ internal class DossierFinder(
     private val read = mutableMapOf<String, String>()
     private val named = mutableMapOf<String, MutableList<String>>()
     private val leftOut = linkedSetOf<String>()
+    private val eventModeling = EventModeling()
     private val problems = mutableListOf<DossierProblem>()
 
     /** The documents that are open with another spelling than the one used here. */
@@ -72,7 +78,7 @@ internal class DossierFinder(
      * version to compare with.
      *
      * What matters most is read first, for when there are too many files: the ones added by hand, the use cases with what they link, each
-     * flow with its models, the glossary and the ADRs. The order of the answer does not depend on it.
+     * flow with its models, the models of the event models, the glossary and the ADRs. The order of the answer does not depend on it.
      */
     suspend fun find(added: List<String>, candidates: List<String>?, since: DossierSince?): DossierFiles {
         val present = present(candidates)
@@ -87,6 +93,7 @@ internal class DossierFinder(
         val linked = links + useCases.flatMap { add(SourceKind.USE_CASE, it) }
         for (link in linked) follow(link)
         for (uri in zfl) add(SourceKind.ZFL, uri).forEach { follow(it) }
+        addModelsOfEventModels(present.filter { it.isA(".zdl") })
         for ((kind, uri) in others) add(kind, uri)
 
         if (leftOut.isNotEmpty()) problem(DossierProblemKind.SOURCE, "only $maxFiles files were read and ${some(leftOut)} left out: put the dossier file in a smaller workspace folder")
@@ -102,7 +109,7 @@ internal class DossierFinder(
         fun namedBy(kind: SourceKind, by: List<String>) = files[kind].orEmpty().map { it.uri }.toSet().let { uris -> by.filter { it in uris } }.flatMap { named[it].orEmpty() }
         val useCases = roots + namedBy(SourceKind.USE_CASE, roots)
         // The models of the flows go before the ones that a use case names, and those before the ones added by hand.
-        val order = mapOf(SourceKind.ZDL to namedBy(SourceKind.ZFL, useCases) + namedBy(SourceKind.USE_CASE, roots) + roots)
+        val order = mapOf(SourceKind.ZDL to namedBy(SourceKind.ZFL, useCases) + namedBy(SourceKind.USE_CASE, roots) + namedBy(SourceKind.EVENT_MODEL, useCases) + roots)
         return KINDS.flatMap { kind ->
             val position = (order[kind] ?: useCases).withIndex().reversed().associate { it.value to it.index }
             files[kind].orEmpty().sortedBy { position[it.uri] ?: Int.MAX_VALUE }
@@ -151,7 +158,7 @@ internal class DossierFinder(
             uri == null -> null
             uri.isA(".zfl") -> SourceKind.ZFL
             uri.isA(".zdl") -> SourceKind.ZDL
-            uri.isA(".md") -> markdownKind(uri) ?: SourceKind.USE_CASE
+            uri.isA(".md") -> SourceKind.USE_CASE
             else -> null
         }
         if (kind == null) problem(DossierProblemKind.SOURCE, "a dossier only reads .zfl, .zdl and .md files, by their relative path", path)
@@ -167,6 +174,28 @@ internal class DossierFinder(
         }
     }
 
+    /** The kind of a Markdown file, which its place says or, when it is not one of the use cases, its text. */
+    private fun markdownKind(uri: String, text: String): SourceKind = markdownKind(uri)
+        ?: if (Place.of(uri).segments.dropLast(1).lastOrNull() != USE_CASES && eventModeling.isEventModel(uri, text)) SourceKind.EVENT_MODEL else SourceKind.USE_CASE
+
+    /** Adds the ones of [zdls] that an event model names and that no other file brought. */
+    private suspend fun addModelsOfEventModels(zdls: List<String>) {
+        val eventModels = files[SourceKind.EVENT_MODEL].orEmpty().toList()
+        if (eventModels.isEmpty()) return
+        val texts = files[SourceKind.ZDL].orEmpty().associateTo(linkedMapOf()) { it.uri to it.source.content }
+        for (uri in zdls.map { spellings.of(it) }) if (FileUris.key(uri) !in seen && texts.size < maxFiles) (read(uri) as? ClosedRead.Text)?.let { texts[uri] = it.text }
+        val uris = texts.keys.associateBy(::pathOf)
+        val models = texts.map { (uri, text) -> ZdlFile(pathOf(uri), text) }
+        for (eventModel in eventModels) {
+            breathe()
+            val found = eventModeling.sections(eventModel.source.path, eventModel.source.content, models).flatMap { it.elements }.map { it.zdl }.distinct().mapNotNull { uris[it] }
+            for (uri in found) if (FileUris.key(uri) in seen || !isFull(uri)) {
+                if (FileUris.key(uri) !in seen) keep(SourceKind.ZDL, uri, texts.getValue(uri))
+                named.getOrPut(eventModel.uri) { mutableListOf() } += uri
+            }
+        }
+    }
+
     /** A file, the first of [uris] that can be read, named in the file [from]. */
     private class Link(val from: String, val uris: List<String>)
 
@@ -176,7 +205,7 @@ internal class DossierFinder(
         read[found] = uri
         if (FileUris.key(uri) in seen || isFull(uri)) return emptyList()
         when (val text = read(uri)) {
-            is ClosedRead.Text -> return keep(kind, uri, text.text)
+            is ClosedRead.Text -> return keep(if (kind == SourceKind.USE_CASE) markdownKind(uri, text.text) else kind, uri, text.text)
             ClosedRead.Missing -> problem(DossierProblemKind.SOURCE, "the file does not exist", pathOf(uri))
             ClosedRead.Failed -> problem(DossierProblemKind.UNREADABLE, "the file cannot be read", pathOf(uri))
         }
@@ -189,7 +218,10 @@ internal class DossierFinder(
             if (FileUris.key(uri) !in seen) {
                 if (isFull(uri)) return
                 val text = (read(uri) as? ClosedRead.Text ?: continue).text
-                keep(if (uri.isA(".zfl")) SourceKind.ZFL else SourceKind.ZDL, uri, text).forEach { follow(it) }
+                val kind = if (uri.isA(".md")) markdownKind(uri, text) else if (uri.isA(".zfl")) SourceKind.ZFL else SourceKind.ZDL
+                // A use case may link to any document: only the event models are of the dossier.
+                if (uri.isA(".md") && kind != SourceKind.EVENT_MODEL) return
+                keep(kind, uri, text).forEach { follow(it) }
             }
             named.getOrPut(link.from) { mutableListOf() } += uri
             return
@@ -223,9 +255,9 @@ internal class DossierFinder(
         }
     }
 
-    /** The model that a use case, [uri], links with [href]. */
+    /** The model or the document that a use case, [uri], links with [href]. */
     private fun linked(uri: String, href: String): String? =
-        if ("://" in href) null else resolve(uri, encoded(FileUris.decode(href.substringBefore('#')))).takeIf { it.isA(".zfl") || it.isA(".zdl") }
+        if ("://" in href) null else resolve(uri, encoded(FileUris.decode(href.substringBefore('#')))).takeIf { it.isA(".zfl") || it.isA(".zdl") || it.isA(".md") }
 
     /** `dsl-docs` finds a file by its exact path, so a link with another spelling of the file is given with the one of the source. */
     private suspend fun source(kind: SourceKind, uri: String, text: String) = DocsSource(
@@ -252,7 +284,7 @@ internal class DossierFinder(
             since.label,
             read.map { (uri, file) ->
                 breathe()
-                source(if (file.kind == SourceKind.USE_CASE) markdownKind(uri) ?: file.kind else file.kind, uri, file.content.removePrefix(BOM))
+                source(if (file.kind == SourceKind.USE_CASE) markdownKind(uri, file.content) else file.kind, uri, file.content.removePrefix(BOM))
             },
             since.missing.map { pathOf(sinceUri(it)) } + others,
         )
@@ -324,8 +356,8 @@ internal class DossierFinder(
         const val BOM = "\uFEFF"
         private val SLICE = 4.milliseconds
         private const val USE_CASES = "use-cases"
-        private val EXTENSIONS = setOf(".zfl", ".md")
-        private val KINDS = listOf(SourceKind.USE_CASE, SourceKind.ZFL, SourceKind.ZDL, SourceKind.ADR, SourceKind.GLOSSARY)
+        private val EXTENSIONS = setOf(".zfl", ".zdl", ".md")
+        private val KINDS = listOf(SourceKind.USE_CASE, SourceKind.EVENT_MODEL, SourceKind.ZFL, SourceKind.ZDL, SourceKind.ADR, SourceKind.GLOSSARY)
         private val LINK = Regex("\\]\\([^)\\s]*\\)")
         private val ZDL = Regex("@zdl\\s*\\(")
 
