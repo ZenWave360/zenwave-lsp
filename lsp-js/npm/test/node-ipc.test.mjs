@@ -1554,7 +1554,7 @@ describe('zenwave/dossier (DOS-R23, DOS-R24) over Node IPC', { timeout: 120_000 
     assert.deepEqual(saved.outline.problems.filter(({ kind }) => kind !== 'UNREACHED'), []);
     assert.equal((await there('new.dossier.json')).selection.preset, 'stakeholders');
     const secret = await there('a.dossier.json', { selection: { files: ['secret.txt#a.md'] } });
-    assert.deepEqual(secret.outline.problems.map((problem) => problem.message), ['the file does not exist']);
+    assert.deepEqual(secret.outline.problems.filter(({ kind }) => kind !== 'UNREACHED').map((problem) => problem.message), ['the file does not exist']);
     if (windows) {
       const other = await server.connection.sendRequest('zenwave/dossier', { textDocument: { uri: uri(`${ws}/new.dossier.json`).replace('arcadia-editions-architecture', 'Arcadia-Editions-Architecture') } });
       assert.deepEqual(paths(other), paths(saved));

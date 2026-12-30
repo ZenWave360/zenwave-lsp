@@ -48,6 +48,9 @@ internal class DossierFiles(val base: String, val files: List<DossierFile>, val 
  * The event models are the ones that the use cases link to, and their ZDLs, those of the workspace folder that their diagrams name
  * (spec:flows/dossier#dos-r26).
  *
+ * A dossier made from an iteration has the use cases that it lists, wherever they are, and its verification contract, which is beside it
+ * (spec:flows/dossier#dos-r30).
+ *
  * A model that a flow or a use case names and that is not there is not a problem here: `dsl-docs` says it, with the name.
  */
 internal class DossierFinder(
@@ -75,17 +78,19 @@ internal class DossierFinder(
 
     /**
      * [added] are the paths added by hand; [candidates], the files the client found, which go instead of listing the folders; [since], the
-     * version to compare with.
+     * version to compare with; [from], the file the dossier was made from.
      *
      * What matters most is read first, for when there are too many files: the ones added by hand, the use cases with what they link, each
      * flow with its models, the models of the event models, the glossary and the ADRs. The order of the answer does not depend on it.
      */
-    suspend fun find(added: List<String>, candidates: List<String>?, since: DossierSince?): DossierFiles {
+    suspend fun find(added: List<String>, candidates: List<String>?, since: DossierSince?, from: String? = null): DossierFiles {
         val present = present(candidates)
         val zfl = present.filter { it.isA(".zfl") }
         val markdown = present.filter { it.isA(".md") }
         val useCaseFolders = zfl.map { Place.of(it).parent }.filter { if (root == null) it == home else it.isInside(root) }.map { it.parent.child(USE_CASES) }.toSet()
-        val useCases = markdown.filter { Place.of(it).parent in useCaseFolders }
+        val iteration = from?.takeUnless(ResourceReferenceResolver::hasScheme)?.let { spellings.of(resolve(dossier, encoded(it))) }?.takeIf { Place.of(it).segments.last() == ITERATION }
+        val listed = iteration?.let { iteration(it) }
+        val useCases = listed ?: markdown.filter { Place.of(it).parent in useCaseFolders }
         val others = listOf(SourceKind.GLOSSARY, SourceKind.ADR).flatMap { kind -> markdown.filter { markdownKind(it) == kind }.map { kind to it } }
         val byHand = added.mapNotNull { byHand(it) }
 
@@ -98,9 +103,20 @@ internal class DossierFinder(
 
         if (leftOut.isNotEmpty()) problem(DossierProblemKind.SOURCE, "only $maxFiles files were read and ${some(leftOut)} left out: put the dossier file in a smaller workspace folder")
         if (root == null && files.isEmpty()) problem(DossierProblemKind.SOURCE, "the dossier file is outside every workspace folder, so only its own folder was looked at: open the folder of the project or add the files by hand")
-        val ordered = ordered(useCases + zfl + (others + byHand).map { it.second })
+        val ordered = ordered(listOfNotNull(iteration) + useCases + zfl + (others + byHand).map { it.second })
         val compared = since?.let { compared(it, ordered.map { file -> file.source.path }.toSet()) }
         return DossierFiles(home.segments.joinToString("/"), ordered, problems, compared)
+    }
+
+    /** Adds the iteration [uri] and its contract, and gives its use cases; null when it cannot be read. */
+    private suspend fun iteration(uri: String): List<String>? {
+        add(SourceKind.ITERATION, uri)
+        val file = files[SourceKind.ITERATION]?.singleOrNull() ?: return null
+        val contract = spellings.of(resolve(file.uri, CONTRACT))
+        (read(contract) as? ClosedRead.Text)?.let { if (!isFull(contract)) keep(SourceKind.VERIFICATION_CONTRACT, contract, it.text) }
+        // The other links are of what is left out.
+        val listed = USE_CASE_SECTION.find(file.source.content)?.value.orEmpty()
+        return links(listed).mapNotNull { linked(file.uri, listed.substring(it)) }.filter { it.isA(".md") }.map { spellings.of(it) }.distinctBy(FileUris::key).filter { read(it) is ClosedRead.Text }
     }
 
     /** By kind, and in each kind the files in the order of [found], then the ones that others name. */
@@ -263,7 +279,7 @@ internal class DossierFinder(
     private suspend fun source(kind: SourceKind, uri: String, text: String) = DocsSource(
         kind, pathOf(uri),
         when (kind) {
-            SourceKind.USE_CASE -> respelled(uri, text, links(text)) { linked(uri, it) }
+            SourceKind.USE_CASE, SourceKind.ITERATION, SourceKind.VERIFICATION_CONTRACT -> respelled(uri, text, links(text)) { linked(uri, it) }
             SourceKind.ZFL -> respelled(uri, text, zdlReferences(text)) { reference -> resolve(uri, reference).takeIf { it.isA(".zdl") } }
             else -> text
         },
@@ -356,8 +372,11 @@ internal class DossierFinder(
         const val BOM = "\uFEFF"
         private val SLICE = 4.milliseconds
         private const val USE_CASES = "use-cases"
+        private const val ITERATION = "iteration.md"
+        private const val CONTRACT = "verification-contract.md"
         private val EXTENSIONS = setOf(".zfl", ".zdl", ".md")
-        private val KINDS = listOf(SourceKind.USE_CASE, SourceKind.EVENT_MODEL, SourceKind.ZFL, SourceKind.ZDL, SourceKind.ADR, SourceKind.GLOSSARY)
+        private val KINDS = listOf(SourceKind.ITERATION, SourceKind.USE_CASE, SourceKind.VERIFICATION_CONTRACT, SourceKind.EVENT_MODEL, SourceKind.ZFL, SourceKind.ZDL, SourceKind.ADR, SourceKind.GLOSSARY)
+        private val USE_CASE_SECTION = Regex("(?:^|\\n)## +use cases[^\\n]*(?:\\n(?!## )[^\\n]*)*", RegexOption.IGNORE_CASE)
         private val LINK = Regex("\\]\\([^)\\s]*\\)")
         private val ZDL = Regex("@zdl\\s*\\(")
 

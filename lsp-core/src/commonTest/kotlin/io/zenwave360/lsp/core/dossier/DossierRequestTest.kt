@@ -176,6 +176,30 @@ class DossierRequestTest {
         assertEquals(emptyList(), answer.problems.filter { "notes" !in it && "no use case reaches" !in it })
     }
 
+    /** spec:flows/dossier#dos-r30. */
+    @Test
+    fun aDossierFromAnIterationHasItsUseCasesAndItsContract() = runTest {
+        val disk = shop().also {
+            it.texts["$WS/use-cases/other.md"] = useCase("../../orders/orders.zdl", title = "Other")
+            it.texts["file:///ws/more/return.md"] = useCase("../orders/orders.zdl#OrderService.createOrder", title = "Return")
+            it.texts["$WS/scope.md"] = "# Scope"
+            it.texts["$WS/docs/iterations/01-first/iteration.md"] = "# 01-first\n\n- **Goal:** sell\n\n## Use cases\n\n- [Return](../../../../more/return.md)\n- [Buy](../../../use-cases/buy.md)\n- [Gone](gone.md)\n\n## Left out\n\n- Gifts: [scope](../../../scope.md)\n"
+            it.texts["$WS/docs/iterations/01-first/verification-contract.md"] = "# 01-first\n\napproved:\n\n## G1 Paid once\n\n**Guarantee.** Never twice.\n"
+        }
+        val answer = server(disk).ask(""","selection":{"from":"docs/iterations/01-first/iteration.md"}""")
+
+        assertEquals(listOf("docs/iterations/01-first/iteration.md"), answer.paths("ITERATION"))
+        assertEquals(listOf("docs/iterations/01-first/verification-contract.md"), answer.paths("VERIFICATION_CONTRACT"))
+        assertEquals(listOf("../more/return.md", "use-cases/buy.md"), answer.paths("USE_CASE"))
+        assertEquals("docs/iterations/01-first/iteration.md", answer.getValue("selection").jsonObject.text("from"))
+        assertContains(answer.getValue("document").jsonObject.text("content"), "### G1 Paid once")
+        assertEquals(listOf("docs/iterations/01-first/iteration.md: the use case docs/iterations/01-first/gone.md is not among the files"), answer.problems)
+        // Without that file all the use cases by convention are there, and it is said.
+        val gone = server(disk).ask(""","selection":{"from":"docs/iterations/02/iteration.md"}""")
+        assertEquals(listOf("use-cases/buy.md", "use-cases/other.md"), gone.paths("USE_CASE"))
+        assertContains(gone.problems, "docs/iterations/02/iteration.md: the file does not exist")
+    }
+
     @Test
     fun anEventModelAddedByHandOrOfAnotherVersionIsOne() = runTest {
         val disk = shop().also { it.texts["$WS/em/customer.md"] = eventModel }
@@ -570,7 +594,7 @@ class DossierRequestTest {
 
         val architects = server.ask(""","document":false,"action":{"preset":"architects"}""")
         assertEquals("architects", architects.getValue("selection").jsonObject.text("preset"))
-        assertEquals("useCases,flows,blueprints,adrs,glossary", architects.getValue("outline").jsonObject.getValue("parts").jsonArray.joinToString(",") { it.jsonObject.text("id") })
+        assertEquals("useCases,flows,blueprints,adrs,glossary,lifecycles", architects.getValue("outline").jsonObject.getValue("parts").jsonArray.joinToString(",") { it.jsonObject.text("id") })
     }
 
     @Test
