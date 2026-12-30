@@ -307,7 +307,7 @@ class DossierRequestTest {
     /** spec:flows/dossier#dos-r32, and not from the folder of the dossier file. */
     @Test
     fun theSourcesAreSaidFromTheRootOfTheRepository() = runTest {
-        suspend fun sources(disk: Disk, uri: String = "$WS/docs/a.dossier.json") = Regex("""\[`([^`]+?)(?::\d+)?`]\(""").findAll(server(disk).ask(uri = uri).getValue("document").jsonObject.text("content")).map { it.groupValues[1] }.toSet()
+        suspend fun sources(disk: Disk, uri: String = "$WS/docs/a.dossier.json") = Regex("""\[`([^`]+?)(?::\d+)?`\]\(""").findAll(server(disk).ask(uri = uri).getValue("document").jsonObject.text("content")).map { it.groupValues[1] }.toSet()
         // without git it is the folder of the workspace
         assertEquals(setOf("use-cases/buy.md", "business-flows/buy.zfl"), sources(shop()))
         val mono = shop().also { it.texts["file:///ws/.git/HEAD"] = "" }
