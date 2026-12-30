@@ -6,6 +6,7 @@ import io.zenwave360.lsp.core.dossier.DossierFinder
 import io.zenwave360.lsp.core.dossier.DossierHost
 import io.zenwave360.lsp.core.dossier.DossierRequest
 import io.zenwave360.lsp.core.dossier.FileSpellings
+import io.zenwave360.lsp.core.dossier.ProjectFilesRequest
 import io.zenwave360.lsp.core.contracts.CodeAction
 import io.zenwave360.lsp.core.contracts.CompletionItem
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
@@ -622,6 +623,19 @@ class ZenwaveLanguageServer(
         // Whether somebody tells what changes on disk from here to the next request, which is only for the workspace folders.
         val watched = watchesFiles && workspaceFolders.any { WorkspaceFileRules.relativePath(it, request.uri) != null }
         return request.answer(eventModels, eventModelHost, watched)
+    }
+
+    /**
+     * `zenwave/projectFiles` (spec:flows/project-spec#ps-r7): `{hasSpec, title, summary, files, missing, problems}` of a `docs/project.md`,
+     * open or not. [params] and the answer are the JSON of the request.
+     *
+     * @throws InvalidRequestParamsException for malformed params
+     * @throws DocumentRequestException when the document is not a `docs/project.md`, or cannot be read
+     */
+    suspend fun projectFiles(params: String): String {
+        val request = ProjectFilesRequest(params)
+        if (!isProject(request.uri)) throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "${request.uri} is not a docs/project.md")
+        return request.answer(dossierHost, FileSpellings(workspaceDirectories))
     }
 
     private fun isProject(uri: String) = FileUris.key(uri).endsWith("/docs/project.md")

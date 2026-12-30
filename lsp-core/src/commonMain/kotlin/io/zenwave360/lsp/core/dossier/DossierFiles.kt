@@ -9,8 +9,6 @@ import io.zenwave360.language.docs.SourceKind
 import io.zenwave360.language.eventmodeling.EventModeling
 import io.zenwave360.language.eventmodeling.lint.ZdlFile
 import io.zenwave360.language.eventmodeling.project.ProjectSpec
-import io.zenwave360.language.eventmodeling.project.SpecEntry
-import io.zenwave360.language.eventmodeling.project.SpecFile
 import io.zenwave360.language.eventmodeling.project.SpecFileKind
 import io.zenwave360.lsp.core.config.ResourceReferenceResolver
 import io.zenwave360.lsp.core.index.ClosedRead
@@ -94,7 +92,7 @@ internal class DossierFinder(
         val spec = project?.let { project(it, candidates) }
         val present = present(candidates)
         val zfl = spec?.get(SpecFileKind.ZFL) ?: present.filter { it.isA(".zfl") }
-        val markdown = present.filter { it.isA(".md") && (spec == null || Place.of(it).isInside(repository(project))) }
+        val markdown = present.filter { it.isA(".md") && (spec == null || Place.of(it).isInside(repositoryOf(project))) }
         val useCaseFolders = zfl.map { Place.of(it).parent }.filter { if (root == null) it == home else it.isInside(root) }.map { it.parent.child(USE_CASES) }.toSet()
         val iteration = source?.takeIf { Place.of(it).segments.last() == ITERATION }
         val listed = iteration?.let { iteration(it) }
@@ -115,7 +113,7 @@ internal class DossierFinder(
         if (root == null && files.isEmpty()) problem(DossierProblemKind.SOURCE, "the dossier file is outside every workspace folder, so only its own folder was looked at: open the folder of the project or add the files by hand")
         val ordered = ordered(listOfNotNull(project, iteration) + useCases + zfl + models + (others + byHand).map { it.second })
         val compared = since?.let { compared(it, ordered.map { file -> file.source.path }.toSet()) }
-        return DossierFiles(home.segments.joinToString("/"), (rootOfGit() ?: project?.let(::repository) ?: root)?.segments?.joinToString("/"), ordered, problems, compared)
+        return DossierFiles(home.segments.joinToString("/"), (rootOfGit() ?: project?.let(::repositoryOf) ?: root)?.segments?.joinToString("/"), ordered, problems, compared)
     }
 
     /** Adds `project.md` and gives the files of its `spec` block by kind; null when it has no block (spec:flows/project-spec#ps-r5). */
@@ -125,6 +123,7 @@ internal class DossierFinder(
         val spec = ProjectSpec.read(text.content) ?: return null
         for (problem in spec.problems) problem(DossierProblemKind.SOURCE, "line ${problem.line}: ${problem.message}", text.path)
         val known = (candidates.orEmpty() + host.openDocuments()).map { spellings.of(it) }.distinctBy(FileUris::key)
+        val places = SpecPlaces(uri, host, spellings, ::read, ::breathe)
         val found = SpecFileKind.entries.associateWith { mutableListOf<String>() }
         for (entry in spec.entries) for (file in entry.files) {
             val extension = READ[file.kind] ?: continue
@@ -132,7 +131,7 @@ internal class DossierFinder(
                 problem(DossierProblemKind.SOURCE, "line ${file.line}: a dossier only reads $extension files as ${file.kind.key}: ${file.path}", text.path)
                 continue
             }
-            val uris = placed(uri, entry, file, known)
+            val uris = places.find(entry, file, known)?.uris.orEmpty()
             if (uris.isEmpty()) problem(DossierProblemKind.SOURCE, "line ${file.line}: there is no ${file.path}" + if (entry.from.isEmpty()) "" else " in " + entry.from.joinToString(", "), text.path)
             // One that is no event model is said where it is listed (spec:flows/project-spec#ps-r6).
             val (models, others) = uris.partition { file.kind != SpecFileKind.EVENT_MODELS || (read(it) as? ClosedRead.Text)?.let { read -> eventModeling.isEventModel(it, read.text) } == true }
@@ -142,42 +141,6 @@ internal class DossierFinder(
         return found.mapValues { (_, uris) -> uris.distinctBy(FileUris::key) }
     }
 
-    /** The files of [file] in the first place of [entry] that has one (spec:flows/project-spec#ps-r3). */
-    private suspend fun placed(project: String, entry: SpecEntry, file: SpecFile, known: List<String>): List<String> {
-        val root = repository(project)
-        for (from in entry.from.ifEmpty { listOf(".") }) {
-            if (ResourceReferenceResolver.hasScheme(from)) {
-                val uri = from + "/" + encoded(file.segments.joinToString("/"))
-                if (!file.isPattern && read(uri) is ClosedRead.Text) return listOf(uri)
-                continue
-            }
-            val place = Place.of(resolve(uriOf(root.child(PROJECT)), encoded(from) + "/" + PROJECT)).parent
-            val open = known.filter { uri -> Place.of(uri).let { it.isInside(place) && file.matches(it.segments.drop(place.segments.size)) } }
-            val uris = if (file.isPattern) (listed(place, file) + open).map { spellings.of(it) }.distinctBy(FileUris::key).sortedBy(::pathOf)
-                else open.ifEmpty { listOf(spellings.of(uriOf(file.segments.fold(place, Place::child)))).filter { read(it) is ClosedRead.Text } }
-            if (uris.isNotEmpty()) return uris
-        }
-        return emptyList()
-    }
-
-    /** The files on disk that [file], which has a `*`, names from [place]: only the folders of its path are listed. */
-    private suspend fun listed(place: Place, file: SpecFile): List<String> {
-        var folders = listOf(place)
-        for (index in file.segments.indices) {
-            val isLast = index == file.segments.lastIndex
-            folders = if ('*' !in file.segments[index]) folders.map { it.child(file.segments[index]) } else folders.flatMap { folder ->
-                breathe()
-                val uri = uriOf(folder)
-                if (!uri.startsWith("file:")) emptyList()
-                else host.directories.entries(LoaderDocumentReader.loaderLocation(uri).trimEnd('/') + "/").orEmpty().filter { it.isDirectory != isLast && file.matches(index, it.name) }.map { folder.child(it.name) }
-            }
-        }
-        return folders.map(::uriOf).filter { '*' !in file.segments.last() && read(it) is ClosedRead.Text || '*' in file.segments.last() }
-    }
-
-    /** The root of the repository of `docs/project.md`. */
-    private fun repository(project: String): Place = Place.of(project).parent.let { if (it.segments.lastOrNull() == "docs") it.parent else it }
-
     /** The nearest folder of the dossier, or above it, that is a repository of git; null when the folders cannot be listed. */
     private suspend fun rootOfGit(): Place? {
         val start = uriOf(home)
@@ -186,8 +149,6 @@ internal class DossierFinder(
             host.directories.entries(LoaderDocumentReader.loaderLocation(uriOf(folder)).trimEnd('/') + "/").orEmpty().any { it.name == ".git" }
         }
     }
-
-    private fun uriOf(place: Place): String = canonical(place.root + "/" + place.segments.joinToString("/", transform = FileUris::encodeSegment))
 
     /** Adds the iteration [uri] and its contract, and gives its use cases; null when it cannot be read. */
     private suspend fun iteration(uri: String): List<String>? {
@@ -432,13 +393,6 @@ internal class DossierFinder(
         val place = Place.of(uri)
         return if (place.root == home.root) place.path(home).joinToString("/") else uri
     }
-
-    private fun encoded(path: String): String = path.split('/', '\\').joinToString("/", transform = FileUris::encodeSegment)
-
-    private fun resolve(base: String, reference: String): String = canonical(resolveZdlUri(base, reference))
-
-    /** One way to write an address, whatever the client or a model wrote. */
-    private fun canonical(uri: String): String = if (uri.startsWith("file:", ignoreCase = true)) FileUris.key(uri) else uri
 
     /** The extension of the file that a read of this address would open: a `file:` address ends at `#`, and is decoded. */
     private fun String.isA(extension: String): Boolean {

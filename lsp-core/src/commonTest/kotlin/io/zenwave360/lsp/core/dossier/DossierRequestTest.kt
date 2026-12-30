@@ -252,6 +252,74 @@ class DossierRequestTest {
         assertEquals(listOf("use-cases/old.md"), server(disk).ask(made).paths("USE_CASE"))
     }
 
+    /** spec:flows/project-spec#ps-r7, #ps-r9 */
+    @Test
+    fun theFilesOfAProjectHaveTheirTitleAndTheirPlace() = runTest {
+        val disk = Disk(
+            "$WS/docs/project.md" to """
+                ---
+                spec:
+                  - useCases: docs/use-cases/*-*.md
+                    eventModels: [docs/em/*.md, docs/em/shop.mmd]
+                    zfl: docs/flows/gone.zfl
+                    other: x
+                  - from: [../nowhere, "../orders", "https://e.org/orders/main"]
+                    zdl: orders.zdl
+                    zfl: buy.zfl
+                    openapi: api/openapi.yml
+                    asyncapi: [api/asyncapi.json, api/none.yml]
+                ---
+
+                # The *Shop* #
+
+                What we [sell](x.md), and
+                `how`.
+
+                More.
+            """.trimIndent(),
+            "$WS/docs/use-cases/02-pay.md" to "---\ntitle: no\n---\n# Pay an order\n",
+            "$WS/docs/use-cases/01-buy.md" to "no heading",
+            "$WS/docs/use-cases/README.md" to "# Index",
+            "$WS/docs/em/customer.md" to eventModel,
+            "$WS/docs/em/notes.md" to "# Notes",
+            "$WS/docs/em/shop.mmd" to "eventmodeling\n\ntf 01 ui Customer.Cart\n",
+            "file:///ws/orders/orders.zdl" to "config {\n    id \"urn:orders\"\n    title \"Orders - Checkout\"\n}\nentity Order {",
+            "file:///ws/orders/buy.zfl" to "flow BuyFlow {\n}\nflow ReturnFlow {\n}",
+            "file:///ws/orders/api/openapi.yml" to "openapi: 3.0.0\ninfo:\n  version: 1\n  title: \"Orders API\" # the one\npaths: {}",
+        )
+        val server = server(disk) { if (it.endsWith("asyncapi.json")) """{"asyncapi":"3.0.0","info":{"title":"Orders events"}}""" else error("404") }
+        server.applyResourceSettings(ZenwaveResourceSettings(allowedDomains = listOf("e.org")))
+        val answer = Json.parseToJsonElement(server.projectFiles("""{"textDocument":{"uri":"$WS/docs/project.md"}}""")).jsonObject
+        assertEquals(listOf("The Shop", "What we sell, and how."), listOf(answer.text("title"), answer.text("summary")))
+        assertEquals(
+            listOf(
+                "useCases docs/use-cases/01-buy.md 01-buy.md null", "useCases docs/use-cases/02-pay.md Pay an order null",
+                "eventModels docs/em/customer.md Customer null", "eventModels docs/em/shop.mmd shop.mmd null",
+                "zdl ../orders/orders.zdl Orders - Checkout ../orders", "zfl ../orders/buy.zfl BuyFlow, ReturnFlow ../orders",
+                "openapi ../orders/api/openapi.yml Orders API ../orders", "asyncapi https://e.org/orders/main/api/asyncapi.json Orders events https://e.org/orders/main",
+            ).sorted(),
+            answer.getValue("files").jsonArray.map { it.jsonObject }.map { "${it.text("kind")} ${it.text("path")} ${it.text("title")} ${it["from"]?.jsonPrimitive?.content}" }.sorted(),
+        )
+        assertEquals(
+            listOf("zfl docs/flows/gone.zfl 5 []", """asyncapi api/none.yml 11 ["../nowhere","../orders","https://e.org/orders/main"]"""),
+            answer.getValue("missing").jsonArray.map { it.jsonObject }.map { "${it.text("kind")} ${it.text("path")} ${it.text("line")} ${it.getValue("tried")}" },
+        )
+        val problems = answer.getValue("problems").jsonArray.map { it.jsonObject.text("line") + " " + it.jsonObject.text("message") }
+        assertTrue(problems.size == 2 && problems[0] == "4 docs/em/notes.md is not an event model of a known format" && problems[1].startsWith("6 Unknown key other"), problems.toString())
+
+        // The client finds them where the server cannot list; the text of the editor goes first.
+        disk.unreadable += "/ws/architecture/docs/use-cases"
+        server.open("$WS/docs/use-cases/02-pay.md", "# Pay now")
+        val found = Json.parseToJsonElement(server.projectFiles("""{"textDocument":{"uri":"$WS/docs/project.md"},"candidates":["$WS/docs/use-cases/01-buy.md"]}""")).jsonObject
+        assertEquals(listOf("01-buy.md", "Pay now"), found.getValue("files").jsonArray.map { it.jsonObject }.filter { it.text("kind") == "useCases" }.map { it.text("title") })
+
+        disk.texts["$WS/docs/project.md"] = "# Shop\n\n| a | b |\n"
+        val plain = Json.parseToJsonElement(server.projectFiles("""{"textDocument":{"uri":"$WS/docs/project.md"}}""")).jsonObject
+        assertEquals("false [] null", "${plain.text("hasSpec")} ${plain["files"]} ${plain["summary"]}")
+        assertFailsWith<DocumentRequestException> { server.projectFiles("""{"textDocument":{"uri":"$WS/docs/other.md"}}""") }
+        assertFailsWith<InvalidRequestParamsException> { server.projectFiles("""{"textDocument":{"uri":"$WS/docs/project.md"},"candidates":"a"}""") }
+    }
+
     @Test
     fun anEventModelAddedByHandOrOfAnotherVersionIsOne() = runTest {
         val disk = shop().also { it.texts["$WS/em/customer.md"] = eventModel }

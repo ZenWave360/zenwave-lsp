@@ -32,6 +32,7 @@ const EXPECTED_CUSTOM_REQUESTS = [
   'zenwave/flowWalk',
   'zenwave/dossier',
   'zenwave/navigationMap',
+  'zenwave/projectFiles',
   'zenwave/conceptAt',
   'zenwave/workspaceStatus',
 ];

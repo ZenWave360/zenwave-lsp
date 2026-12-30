@@ -28,6 +28,7 @@ object ZenwaveCustomRequests {
     const val FLOW_WALK = "zenwave/flowWalk"
     const val DOSSIER = "zenwave/dossier"
     const val NAVIGATION_MAP = "zenwave/navigationMap"
+    const val PROJECT_FILES = "zenwave/projectFiles"
     const val CONCEPT_AT = "zenwave/conceptAt"
     const val WORKSPACE_STATUS = "zenwave/workspaceStatus"
 
@@ -48,6 +49,7 @@ object ZenwaveCustomRequests {
         FLOW_WALK,
         DOSSIER,
         NAVIGATION_MAP,
+        PROJECT_FILES,
         CONCEPT_AT,
         WORKSPACE_STATUS,
     )

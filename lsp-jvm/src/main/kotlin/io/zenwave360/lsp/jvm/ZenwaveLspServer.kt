@@ -171,6 +171,14 @@ interface ZenwaveCustomRequests {
     @JsonRequest("zenwave/navigationMap")
     fun navigationMap(params: JsonElement?): CompletableFuture<JsonText>
 
+    /**
+     * The files that the `spec` block of a `docs/project.md` names (spec:flows/project-spec#ps-r7): `{hasSpec, title, summary, files,
+     * missing, problems}`. Params `{textDocument, candidates?}`. A -32602 error for malformed params, and a -32803 one when the document
+     * is not a `docs/project.md` or cannot be read.
+     */
+    @JsonRequest("zenwave/projectFiles")
+    fun projectFiles(params: JsonElement?): CompletableFuture<JsonText>
+
     /** `{representations: [{id, title, format, content}], defaultRepresentationId}`, or a -32803 error. */
     @JsonRequest("zenwave/preview")
     fun preview(request: PreviewRequest): CompletableFuture<JsonElement>
@@ -563,6 +571,9 @@ class ZenwaveLspServer(
 
     override fun navigationMap(params: JsonElement?): CompletableFuture<JsonText> =
         answer { JsonText(runBlocking { server.navigationMap(params.toString()) }) }
+
+    override fun projectFiles(params: JsonElement?): CompletableFuture<JsonText> =
+        answer { JsonText(runBlocking { server.projectFiles(params.toString()) }) }
 
     override fun preview(request: PreviewRequest): CompletableFuture<JsonElement> =
         answer {
