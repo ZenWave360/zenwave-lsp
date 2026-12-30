@@ -8,6 +8,10 @@ import io.zenwave360.language.docs.DossierSince
 import io.zenwave360.language.docs.SourceKind
 import io.zenwave360.language.eventmodeling.EventModeling
 import io.zenwave360.language.eventmodeling.lint.ZdlFile
+import io.zenwave360.language.eventmodeling.project.ProjectSpec
+import io.zenwave360.language.eventmodeling.project.SpecEntry
+import io.zenwave360.language.eventmodeling.project.SpecFile
+import io.zenwave360.language.eventmodeling.project.SpecFileKind
 import io.zenwave360.lsp.core.config.ResourceReferenceResolver
 import io.zenwave360.lsp.core.index.ClosedRead
 import io.zenwave360.lsp.core.index.WorkspaceDirectories
@@ -49,7 +53,8 @@ internal class DossierFiles(val base: String, val files: List<DossierFile>, val 
  * (spec:flows/dossier#dos-r26).
  *
  * A dossier made from an iteration has the use cases that it lists, wherever they are, and its verification contract, which is beside it
- * (spec:flows/dossier#dos-r30).
+ * (spec:flows/dossier#dos-r30). One made from `project.md` has the files of its `spec` block, wherever they are, instead of the ones by
+ * convention (spec:flows/project-spec#ps-r5); the glossary and the ADRs are the ones of its repository.
  *
  * A model that a flow or a use case names and that is not there is not a problem here: `dsl-docs` says it, with the name.
  */
@@ -84,13 +89,16 @@ internal class DossierFinder(
      * flow with its models, the models of the event models, the glossary and the ADRs. The order of the answer does not depend on it.
      */
     suspend fun find(added: List<String>, candidates: List<String>?, since: DossierSince?, from: String? = null): DossierFiles {
+        val source = from?.takeUnless(ResourceReferenceResolver::hasScheme)?.let { spellings.of(resolve(dossier, encoded(it))) }
+        val project = source?.takeIf { Place.of(it).segments.last() == PROJECT }
+        val spec = project?.let { project(it, candidates) }
         val present = present(candidates)
-        val zfl = present.filter { it.isA(".zfl") }
-        val markdown = present.filter { it.isA(".md") }
+        val zfl = spec?.get(SpecFileKind.ZFL) ?: present.filter { it.isA(".zfl") }
+        val markdown = present.filter { it.isA(".md") && (spec == null || Place.of(it).isInside(repository(project))) }
         val useCaseFolders = zfl.map { Place.of(it).parent }.filter { if (root == null) it == home else it.isInside(root) }.map { it.parent.child(USE_CASES) }.toSet()
-        val iteration = from?.takeUnless(ResourceReferenceResolver::hasScheme)?.let { spellings.of(resolve(dossier, encoded(it))) }?.takeIf { Place.of(it).segments.last() == ITERATION }
+        val iteration = source?.takeIf { Place.of(it).segments.last() == ITERATION }
         val listed = iteration?.let { iteration(it) }
-        val useCases = listed ?: markdown.filter { Place.of(it).parent in useCaseFolders }
+        val useCases = spec?.get(SpecFileKind.USE_CASES) ?: listed ?: markdown.filter { Place.of(it).parent in useCaseFolders }
         val others = listOf(SourceKind.GLOSSARY, SourceKind.ADR).flatMap { kind -> markdown.filter { markdownKind(it) == kind }.map { kind to it } }
         val byHand = added.mapNotNull { byHand(it) }
 
@@ -98,15 +106,79 @@ internal class DossierFinder(
         val linked = links + useCases.flatMap { add(SourceKind.USE_CASE, it) }
         for (link in linked) follow(link)
         for (uri in zfl) add(SourceKind.ZFL, uri).forEach { follow(it) }
-        addModelsOfEventModels(present.filter { it.isA(".zdl") })
+        val models = spec?.let { it[SpecFileKind.EVENT_MODELS].orEmpty() + it[SpecFileKind.ZDL].orEmpty() }.orEmpty()
+        for (uri in models) add(if (uri.isA(".zdl")) SourceKind.ZDL else SourceKind.EVENT_MODEL, uri)
+        addModelsOfEventModels(spec?.get(SpecFileKind.ZDL) ?: present.filter { it.isA(".zdl") })
         for ((kind, uri) in others) add(kind, uri)
 
         if (leftOut.isNotEmpty()) problem(DossierProblemKind.SOURCE, "only $maxFiles files were read and ${some(leftOut)} left out: put the dossier file in a smaller workspace folder")
         if (root == null && files.isEmpty()) problem(DossierProblemKind.SOURCE, "the dossier file is outside every workspace folder, so only its own folder was looked at: open the folder of the project or add the files by hand")
-        val ordered = ordered(listOfNotNull(iteration) + useCases + zfl + (others + byHand).map { it.second })
+        val ordered = ordered(listOfNotNull(project, iteration) + useCases + zfl + models + (others + byHand).map { it.second })
         val compared = since?.let { compared(it, ordered.map { file -> file.source.path }.toSet()) }
         return DossierFiles(home.segments.joinToString("/"), ordered, problems, compared)
     }
+
+    /** Adds `project.md` and gives the files of its `spec` block by kind; null when it has no block (spec:flows/project-spec#ps-r5). */
+    private suspend fun project(uri: String, candidates: List<String>?): Map<SpecFileKind, List<String>>? {
+        add(SourceKind.PROJECT, uri)
+        val text = files[SourceKind.PROJECT]?.singleOrNull()?.source ?: return null
+        val spec = ProjectSpec.read(text.content) ?: return null
+        for (problem in spec.problems) problem(DossierProblemKind.SOURCE, "line ${problem.line}: ${problem.message}", text.path)
+        val known = (candidates.orEmpty() + host.openDocuments()).map { spellings.of(it) }.distinctBy(FileUris::key)
+        val found = SpecFileKind.entries.associateWith { mutableListOf<String>() }
+        for (entry in spec.entries) for (file in entry.files) {
+            val extension = READ[file.kind] ?: continue
+            if (!file.path.endsWith(extension, ignoreCase = true)) {
+                problem(DossierProblemKind.SOURCE, "line ${file.line}: a dossier only reads $extension files as ${file.kind.key}: ${file.path}", text.path)
+                continue
+            }
+            val uris = placed(uri, entry, file, known)
+            if (uris.isEmpty()) problem(DossierProblemKind.SOURCE, "line ${file.line}: there is no ${file.path}" + if (entry.from.isEmpty()) "" else " in " + entry.from.joinToString(", "), text.path)
+            // One that is no event model is said where it is listed (spec:flows/project-spec#ps-r6).
+            val (models, others) = uris.partition { file.kind != SpecFileKind.EVENT_MODELS || (read(it) as? ClosedRead.Text)?.let { read -> eventModeling.isEventModel(it, read.text) } == true }
+            for (other in others) problem(DossierProblemKind.SOURCE, "line ${file.line}: ${pathOf(other)} is not an event model of a known format", text.path)
+            found.getValue(file.kind) += models
+        }
+        return found.mapValues { (_, uris) -> uris.distinctBy(FileUris::key) }
+    }
+
+    /** The files of [file] in the first place of [entry] that has one (spec:flows/project-spec#ps-r3). */
+    private suspend fun placed(project: String, entry: SpecEntry, file: SpecFile, known: List<String>): List<String> {
+        val root = repository(project)
+        for (from in entry.from.ifEmpty { listOf(".") }) {
+            if (ResourceReferenceResolver.hasScheme(from)) {
+                val uri = from + "/" + encoded(file.segments.joinToString("/"))
+                if (!file.isPattern && read(uri) is ClosedRead.Text) return listOf(uri)
+                continue
+            }
+            val place = Place.of(resolve(uriOf(root.child(PROJECT)), encoded(from) + "/" + PROJECT)).parent
+            val open = known.filter { uri -> Place.of(uri).let { it.isInside(place) && file.matches(it.segments.drop(place.segments.size)) } }
+            val uris = if (file.isPattern) (listed(place, file) + open).map { spellings.of(it) }.distinctBy(FileUris::key).sortedBy(::pathOf)
+                else open.ifEmpty { listOf(spellings.of(uriOf(file.segments.fold(place, Place::child)))).filter { read(it) is ClosedRead.Text } }
+            if (uris.isNotEmpty()) return uris
+        }
+        return emptyList()
+    }
+
+    /** The files on disk that [file], which has a `*`, names from [place]: only the folders of its path are listed. */
+    private suspend fun listed(place: Place, file: SpecFile): List<String> {
+        var folders = listOf(place)
+        for (index in file.segments.indices) {
+            val isLast = index == file.segments.lastIndex
+            folders = if ('*' !in file.segments[index]) folders.map { it.child(file.segments[index]) } else folders.flatMap { folder ->
+                breathe()
+                val uri = uriOf(folder)
+                if (!uri.startsWith("file:")) emptyList()
+                else host.directories.entries(LoaderDocumentReader.loaderLocation(uri).trimEnd('/') + "/").orEmpty().filter { it.isDirectory != isLast && file.matches(index, it.name) }.map { folder.child(it.name) }
+            }
+        }
+        return folders.map(::uriOf).filter { '*' !in file.segments.last() && read(it) is ClosedRead.Text || '*' in file.segments.last() }
+    }
+
+    /** The root of the repository of `docs/project.md`. */
+    private fun repository(project: String): Place = Place.of(project).parent.let { if (it.segments.lastOrNull() == "docs") it.parent else it }
+
+    private fun uriOf(place: Place): String = canonical(place.root + "/" + place.segments.joinToString("/", transform = FileUris::encodeSegment))
 
     /** Adds the iteration [uri] and its contract, and gives its use cases; null when it cannot be read. */
     private suspend fun iteration(uri: String): List<String>? {
@@ -373,9 +445,11 @@ internal class DossierFinder(
         private val SLICE = 4.milliseconds
         private const val USE_CASES = "use-cases"
         private const val ITERATION = "iteration.md"
+        private const val PROJECT = "project.md"
         private const val CONTRACT = "verification-contract.md"
         private val EXTENSIONS = setOf(".zfl", ".zdl", ".md")
-        private val KINDS = listOf(SourceKind.ITERATION, SourceKind.USE_CASE, SourceKind.VERIFICATION_CONTRACT, SourceKind.EVENT_MODEL, SourceKind.ZFL, SourceKind.ZDL, SourceKind.ADR, SourceKind.GLOSSARY)
+        private val KINDS = listOf(SourceKind.PROJECT, SourceKind.ITERATION, SourceKind.USE_CASE, SourceKind.VERIFICATION_CONTRACT, SourceKind.EVENT_MODEL, SourceKind.ZFL, SourceKind.ZDL, SourceKind.ADR, SourceKind.GLOSSARY)
+        private val READ = mapOf(SpecFileKind.USE_CASES to ".md", SpecFileKind.EVENT_MODELS to ".md", SpecFileKind.ZFL to ".zfl", SpecFileKind.ZDL to ".zdl")
         private val USE_CASE_SECTION = Regex("(?:^|\\n)## +use cases[^\\n]*(?:\\n(?!## )[^\\n]*)*", RegexOption.IGNORE_CASE)
         private val LINK = Regex("\\]\\([^)\\s]*\\)")
         private val ZDL = Regex("@zdl\\s*\\(")

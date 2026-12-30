@@ -200,6 +200,58 @@ class DossierRequestTest {
         assertContains(gone.problems, "docs/iterations/02/iteration.md: the file does not exist")
     }
 
+    /** spec:flows/dossier#dos-r30, spec:flows/project-spec#ps-r3 and #ps-r5. */
+    @Test
+    fun aDossierFromAProjectHasTheFilesOfItsSpecBlock() = runTest {
+        fun project(vararg lines: String) = "---\nspec:\n" + lines.joinToString("\n") + "\n---\n\n# Shop\n"
+        val disk = Disk(
+            "$WS/docs/project.md" to project(
+                "  - useCases: docs/cases/*-*.md", "    eventModels: [docs/em/*.md, docs/cases/README.md]",
+                "  - from: [../api, ../other]", "    zdl: [models/orders.zdl, models/gone.zdl]", "    zfl: flows/*.zfl", "    models: x",
+            ),
+            "$WS/docs/cases/02-back.md" to useCase("../../../other/flows/buy.zfl#BuyFlow", title = "Back"),
+            "$WS/docs/cases/01-buy.md" to useCase("../em/customer.md#buy"),
+            "$WS/docs/cases/README.md" to "# Index", "$WS/docs/em/customer.md" to eventModel,
+            "$WS/docs/adr/1.md" to "# One",
+            // By convention these would be in it.
+            "$WS/use-cases/old.md" to useCase("../business-flows/old.zfl"), "$WS/business-flows/old.zfl" to zfl("\"old.zdl\"", "OldFlow"), "$WS/business-flows/old.zdl" to zdl("Old"),
+            "file:///ws/api/models/orders.zdl" to zdl("Order"), "file:///ws/other/models/orders.zdl" to zdl("Other"),
+            "file:///ws/other/flows/buy.zfl" to zfl("\"../../api/models/orders.zdl\""),
+        )
+        val made = ""","selection":{"from":"docs/project.md"}"""
+        val answer = server(disk).ask(made)
+
+        assertEquals(listOf("docs/project.md"), answer.paths("PROJECT"))
+        assertEquals(listOf("docs/cases/01-buy.md", "docs/cases/02-back.md"), answer.paths("USE_CASE"))
+        assertEquals(listOf("docs/em/customer.md"), answer.paths("EVENT_MODEL"))
+        assertEquals(listOf("../other/flows/buy.zfl"), answer.paths("ZFL"))
+        assertEquals(listOf("../api/models/orders.zdl"), answer.paths("ZDL"))
+        assertEquals(listOf("docs/adr/1.md"), answer.paths("ADR"))
+        assertEquals(
+            listOf(
+                "docs/project.md: line 8: Unknown key models: an entry of spec has from, useCases, eventModels, zdl, zfl, openapi, asyncapi",
+                "docs/project.md: line 4: docs/cases/README.md is not an event model of a known format",
+                "docs/project.md: line 6: there is no models/gone.zdl in ../api, ../other",
+            ),
+            answer.problems,
+        )
+        // Without the folder next door the file comes from the address.
+        val away = Disk("$WS/docs/project.md" to project("  - from: [../gone, \"https://example.com/api\"]", "    zdl: orders.zdl"))
+        val remote = server(away, http = { if (it == "https://example.com/api/orders.zdl") zdl("Order") else error("fetched $it") })
+        remote.applyResourceSettings(ZenwaveResourceSettings(allowedDomains = listOf("example.com")))
+        remote.ask(made).let {
+            assertEquals(listOf("https://example.com/api/orders.zdl"), it.paths("ZDL"))
+            assertEquals(emptyList(), it.problems)
+        }
+        // On the web the client finds the files, and the server cannot list them.
+        val web = server(disk.also { it.unreadable += listOf("/ws/architecture/docs/cases", "/ws/architecture/docs/em") }).ask(made + ""","candidates":["$WS/docs/cases/01-buy.md","$WS/docs/em/customer.md"]""")
+        assertEquals(listOf("docs/cases/01-buy.md"), web.paths("USE_CASE"))
+        assertEquals(listOf("docs/em/customer.md"), web.paths("EVENT_MODEL"))
+        // Without the block the files are the ones by convention.
+        disk.texts["$WS/docs/project.md"] = "# Shop\n"
+        assertEquals(listOf("use-cases/old.md"), server(disk).ask(made).paths("USE_CASE"))
+    }
+
     @Test
     fun anEventModelAddedByHandOrOfAnotherVersionIsOne() = runTest {
         val disk = shop().also { it.texts["$WS/em/customer.md"] = eventModel }

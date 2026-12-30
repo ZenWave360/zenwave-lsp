@@ -1128,7 +1128,9 @@ class ZenwaveLspWireTest {
             answer["sources"].asJsonArray.map { it.asJsonObject["path"].asString },
         )
         answer["sources"].asJsonArray.forEach { assertTrue(java.nio.file.Files.exists(java.nio.file.Path.of(java.net.URI(it.asJsonObject["uri"].asString))), it.toString()) }
-        assertEquals(0, answer["outline"].asJsonObject["problems"].asJsonArray.size(), answer["outline"].asJsonObject["problems"].toString())
+        // The use cases of the fixture do not reach every command (spec:flows/dossier#dos-r27).
+        fun problemsOf(of: com.google.gson.JsonObject) = of["outline"].asJsonObject["problems"].asJsonArray.filter { it.asJsonObject["kind"].asString != "UNREACHED" }.map { it.toString() }
+        assertEquals(emptyList<String>(), problemsOf(answer))
         assertTrue("startOrderCheckout" in answer["document"].asJsonObject["content"].asString)
 
         val checked = request("zenwave/dossier", """{$dossier,"document":false,"action":{"check":{"id":"use-cases/place-an-order.md","checked":false}}}""").asJsonObject
@@ -1185,7 +1187,7 @@ class ZenwaveLspWireTest {
             val saved = request("zenwave/dossier", """{"textDocument":{"uri":"${uri(odd.resolve("a.dossier.json"))}"},"document":false}""").asJsonObject
             assertEquals("architects", saved["selection"].asJsonObject["preset"].asString)
             assertEquals(listOf("flows/buy#1.zfl", "flows/other.zfl", "models/orders.zdl"), saved["sources"].asJsonArray.map { it.asJsonObject["path"].asString }.filterNot { it.startsWith("..") })
-            assertEquals(0, saved["outline"].asJsonObject["problems"].asJsonArray.size(), saved["outline"].asJsonObject["problems"].toString())
+            assertEquals(emptyList<String>(), problemsOf(saved))
         } finally {
             java.nio.file.Files.delete(loop)
         }
