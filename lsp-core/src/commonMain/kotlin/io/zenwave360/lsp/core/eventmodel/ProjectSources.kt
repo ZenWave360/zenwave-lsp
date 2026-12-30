@@ -2,7 +2,10 @@ package io.zenwave360.lsp.core.eventmodel
 
 import io.zenwave360.language.eventmodeling.navigation.NavigationProblem
 import io.zenwave360.language.eventmodeling.project.ProjectSpec
+import io.zenwave360.language.eventmodeling.project.SpecEntry
+import io.zenwave360.language.eventmodeling.project.SpecFile
 import io.zenwave360.language.eventmodeling.project.SpecFileKind
+import io.zenwave360.lsp.core.config.ResourceReferenceResolver
 import io.zenwave360.lsp.core.dossier.DossierHost
 import io.zenwave360.lsp.core.dossier.FileSpellings
 import io.zenwave360.lsp.core.dossier.Place
@@ -19,6 +22,9 @@ import io.zenwave360.lsp.core.platform.LoaderDocumentReader
  * not [complete] some were not found, and [problems] says which.
  */
 internal class ProjectSources(val own: List<String>, val others: List<String>, val zfls: List<String>, val problems: List<NavigationProblem>, val complete: Boolean)
+
+/** What is wrong at a [line] of the block, from 1, and at the [path] written there when it is of one. */
+internal class SpecFinding(val line: Int, val path: String?, val message: String, val code: String)
 
 /**
  * Finds the project of an event model, and the files it is checked against (spec:flows/project-spec#ps-r5). [read] gives the text of the
@@ -37,12 +43,53 @@ internal class ProjectSourcesFinder(
 
     private class Project(val uri: String, val spec: ProjectSpec)
 
-    /** Null when [model] is of no project with a block: it is then checked against the files of the open folders. */
-    suspend fun of(model: String): ProjectSources? {
-        if ("://" !in model) return null
-        val own = above(Place.of(model).parent)
-        val project = own?.takeIf { isOpen(it) } ?: workspaceFolders.firstNotNullOfOrNull { folder -> project(Place.of(folder))?.takeIf { lists(it, model) } } ?: own
+    /** Null when [file], of this [kind], is of no project with a block: it is then checked against the files of the open folders. */
+    suspend fun of(file: String, kind: SpecFileKind): ProjectSources? {
+        if ("://" !in file) return null
+        val own = above(Place.of(file).parent)
+        val project = own?.takeIf { isOpen(it) } ?: workspaceFolders.firstNotNullOfOrNull { folder -> project(Place.of(folder))?.takeIf { lists(it, file, kind) } } ?: own
         return project?.let { sources(it) }
+    }
+
+    /** The event models of the projects that name the ZDL [zdl]: its own one and those of the open folders. */
+    suspend fun eventModelsOf(zdl: String): List<String> {
+        val projects = (listOfNotNull(above(Place.of(zdl).parent)) + workspaceFolders.mapNotNull { project(Place.of(it)) }).distinctBy { it.uri.lowercase() }
+        return projects.filter { lists(it, zdl, SpecFileKind.ZDL) }.flatMap { project -> files(project, SpecFileKind.EVENT_MODELS) }.distinctBy { it.lowercase() }
+    }
+
+    /**
+     * What is wrong in the block of [text], the one of the `project.md` [uri], by its line from 1 (spec:flows/project-spec#ps-r3). A file is
+     * only said to be missing where the folders can be listed. [isEventModel] says whether a file is one of a known format.
+     */
+    suspend fun problems(uri: String, text: String, isEventModel: (uri: String, text: String) -> Boolean): List<SpecFinding> {
+        val project = Project(FileUris.key(uri), ProjectSpec.read(text) ?: return emptyList())
+        val findings = project.spec.problems.map { SpecFinding(it.line, null, it.message, "spec.invalid") }.toMutableList()
+        if (entries(Place.of(project.uri).parent) == null) return findings
+        val places = places(project)
+        for (entry in project.spec.entries) for (file in entry.files) {
+            val found = places.find(entry, file, known())?.uris.orEmpty()
+            if (found.isEmpty()) findings += SpecFinding(file.line, file.path, missing(entry, file).replaceFirstChar(Char::uppercase), "spec.file-missing")
+            if (file.kind != SpecFileKind.EVENT_MODELS) continue
+            for (model in found) if ((read(model) as? ClosedRead.Text)?.let { isEventModel(model, it.text) } == false) {
+                findings += SpecFinding(file.line, file.path, "${FileUris.decode(model.substringAfterLast('/'))} is not an event model of a known format", "spec.format-unknown")
+            }
+        }
+        return findings
+    }
+
+    private fun missing(entry: SpecEntry, file: SpecFile): String {
+        val (addresses, folders) = entry.from.partition(ResourceReferenceResolver::hasScheme)
+        val inFolders = if (folders.isEmpty() && addresses.isNotEmpty()) null else "there is no ${file.path}" + if (folders.isEmpty()) "" else " in " + folders.joinToString(", ")
+        // Why is not known: the server is not told, and it is not said to be missing.
+        val atAddresses = addresses.ifEmpty { null }?.let {
+            "${if (inFolders == null) "${file.path} of " else ""}${it.joinToString(", ")} cannot be read: it is not there, it is private, or its domain is not in the allowed domains of the editor"
+        }
+        return listOfNotNull(inFolders, atAddresses).joinToString(", and ")
+    }
+
+    private suspend fun files(project: Project, kind: SpecFileKind): List<String> {
+        val places = places(project)
+        return project.spec.entries.flatMap { entry -> entry.files.filter { it.kind == kind }.flatMap { places.find(entry, it, known())?.uris.orEmpty() } }.map(FileUris::key)
     }
 
     private fun isOpen(project: Project): Boolean {
@@ -53,7 +100,6 @@ internal class ProjectSourcesFinder(
     /** The nearest one above, in the same repository. */
     private suspend fun above(folder: Place): Project? {
         for (place in generateSequence(folder) { it.parent }.takeWhile { it.segments.isNotEmpty() }) {
-            breathe()
             val entries = entries(place)
             if (entries == null || entries.any { it.isDirectory && it.name == DOCS }) project(place)?.let { return it }
             if (entries?.any { it.name == ".git" } == true) return null
@@ -79,12 +125,7 @@ internal class ProjectSourcesFinder(
 
     private fun places(project: Project) = SpecPlaces(project.uri, host, spellings, read, breathe)
 
-    private suspend fun lists(project: Project, model: String): Boolean {
-        val places = places(project)
-        return project.spec.entries.any { entry ->
-            entry.files.any { file -> file.kind == SpecFileKind.EVENT_MODELS && places.find(entry, file, known())?.uris.orEmpty().any { FileUris.key(it).equals(model, ignoreCase = true) } }
-        }
-    }
+    private suspend fun lists(project: Project, file: String, kind: SpecFileKind): Boolean = files(project, kind).any { it.equals(file, ignoreCase = true) }
 
     private suspend fun sources(project: Project): ProjectSources {
         val problems = project.spec.problems.map { it.line to it.message }.toMutableList()
@@ -92,7 +133,7 @@ internal class ProjectSourcesFinder(
         suspend fun found(kind: SpecFileKind): List<String> = project.spec.entries.flatMap { entry ->
             entry.files.filter { it.kind == kind }.flatMap { file ->
                 val uris = places.find(entry, file, known())?.uris.orEmpty().filter { it.endsWith(".${kind.key}", ignoreCase = true) }
-                if (uris.isEmpty()) problems += file.line to "there is no ${file.path}" + if (entry.from.isEmpty()) "" else " in " + entry.from.joinToString(", ")
+                if (uris.isEmpty()) problems += file.line to missing(entry, file)
                 uris.map(FileUris::key)
             }
         }.distinctBy { it.lowercase() }

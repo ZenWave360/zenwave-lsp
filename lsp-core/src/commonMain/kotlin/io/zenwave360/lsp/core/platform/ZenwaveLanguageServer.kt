@@ -282,6 +282,7 @@ class ZenwaveLanguageServer(
             importRuns.remove(uri)
             shownEventModels.remove(FileUris.key(uri))
             conflictFixes.remove(FileUris.key(uri))
+            zflsOfProjects.remove(FileUris.key(uri))
         }
         eventModels.closed(uri)
         if ((mayBeEventModel(uri) || isComparedZdl(uri)) && !usesEventModels()) eventModels.clear()
@@ -322,7 +323,9 @@ class ZenwaveLanguageServer(
         }
         eventModels.changedOnDisk(changes.associate { it.uri to (it.kind != WatchedFileChangeKind.DELETED) })
         // FV-R2: what a file on disk says changed, so the open documents that link it are to be checked again (an open file is not re-read)
-        return openDocumentsLinking(changes.map { it.uri }.filter { sessionStore.get(it) == null }).distinct()
+        // A file that a `spec` block names may be there now, or not any more.
+        val projects = if (changes.all { it.kind == WatchedFileChangeKind.CHANGED }) emptyList() else sessionStore.getAll().map { it.ref.uri }.filter(ProjectSourcesFinder::isProject)
+        return (openDocumentsLinking(changes.map { it.uri }.filter { sessionStore.get(it) == null }) + projects).distinct()
     }
 
     /** Whether the reference index is still being built, and whether it is partial (`zenwave/indexStatus`). */
@@ -389,7 +392,7 @@ class ZenwaveLanguageServer(
     }
 
     /** Whether some diagnostics of the open document [uri] come from other documents: they are found by [publishDiagnosticsWithLinks]. */
-    fun hasLinkCheck(uri: String): Boolean = uri.endsWith(".zfl") || isComparedZdl(uri) || isOpenEventModel(uri)
+    fun hasLinkCheck(uri: String): Boolean = uri.endsWith(".zfl") || isComparedZdl(uri) || isOpenEventModel(uri) || ProjectSourcesFinder.isProject(uri)
 
     fun hover(uri: String, position: Position): HoverResult? =
         withEntry(uri) { entry, snapshot ->
@@ -419,7 +422,7 @@ class ZenwaveLanguageServer(
                     ?: readUnopened(dependency)?.let { DocumentSnapshot(DocumentRef(dependency, "", UNOPENED_VERSION), it) }
                 document?.let { dependency to it }
             }.toMap()
-        return module.definition(snapshot, position, entry.parsedArtifact, RelatedDocuments(related))
+        return module.definition(snapshot, position, entry.parsedArtifact, withThoseOfTheProject(uri, related))
     }
 
     /**
@@ -458,6 +461,12 @@ class ZenwaveLanguageServer(
         val snapshot = sessionStore.get(uri) ?: return
         if (!linkChecks.isLatest(uri, check)) return
         val entry = getOrBuildCacheEntry(snapshot)
+        if (ProjectSourcesFinder.isProject(uri) && !entry.eventModel) {
+            val found = eventModels.projectDiagnostics(snapshot)
+            val before = linkChecks.shown(uri)
+            linkChecks.publish(uri, check, snapshot.text, found, now = { sessionStore.get(uri)?.text }) { publish(it, before.isNotEmpty() || it.isNotEmpty()) }
+            return
+        }
         if (entry.eventModel) {
             val sources = eventModels.sources(uri)
             if (!linkChecks.isLatest(uri, check)) return
@@ -494,11 +503,24 @@ class ZenwaveLanguageServer(
     /** The documents [dependencies] name, from the editor when open and otherwise read; what cannot be reached is absent. */
     private suspend fun relatedDocuments(uri: String, dependencies: List<String>): RelatedDocuments {
         val others = dependencies.distinct().filter { it != uri }
-        return RelatedDocuments(others.mapNotNull { dependency ->
+        return withThoseOfTheProject(uri, others.mapNotNull { dependency ->
             val document = sessionStore.get(dependency)
                 ?: readUnopened(dependency)?.let { DocumentSnapshot(DocumentRef(dependency, "", UNOPENED_VERSION), it) }
             document?.let { dependency to it }
         }.toMap())
+    }
+
+    /** The open ZFLs of a project with a `spec` block: any ZDL of it may be the one of their systems. */
+    private val zflsOfProjects = mutableSetOf<String>()
+
+    /** [found], what [uri] draws on, where a ZFL has the ZDLs of its project instead of other copies of them (spec:flows/project-spec#ps-r5). */
+    private suspend fun withThoseOfTheProject(uri: String, found: Map<String, DocumentSnapshot>): RelatedDocuments {
+        if (!uri.endsWith(".zfl") || uri.startsWith(ZENWAVE_SCHEME)) return RelatedDocuments(found)
+        val instead = eventModels.zdlsInstead(uri, found.filterKeys { it.endsWith(".zdl") }.mapValues { it.value.text })
+        lock.write { if (instead == null || sessionStore.get(uri) == null) zflsOfProjects -= FileUris.key(uri) else zflsOfProjects += FileUris.key(uri) }
+        if (instead.isNullOrEmpty()) return RelatedDocuments(found)
+        val own = instead.values.associate { (zdl, text) -> zdl to (sessionStore.get(zdl) ?: DocumentSnapshot(DocumentRef(zdl, "", UNOPENED_VERSION), text)) }
+        return RelatedDocuments(found + own, instead.mapValues { it.value.first })
     }
 
     /**
@@ -515,7 +537,13 @@ class ZenwaveLanguageServer(
         // A ZDL is not checked again because of itself, so two of them are enough to know.
         val changing = uris.asSequence().filter(::changesMaps).map(FileUris::key).distinct().take(2).toList()
         val zdls = if (changing.isEmpty()) emptyList() else sessionStore.getAll().map { it.ref.uri }.filter { zdl -> isComparedZdl(zdl) && changing.any { it != FileUris.key(zdl) } }
-        return models + zdls + uris.flatMap(::linking)
+        val isOfProject = uris.any { it.endsWith(".zdl") || ProjectSourcesFinder.isProject(it) }
+        val zfls = when {
+            !isOfProject -> emptyList()
+            uris.any(ProjectSourcesFinder::isProject) -> sessionStore.getAll().map { it.ref.uri }.filter { it.endsWith(".zfl") }
+            else -> lock.read { zflsOfProjects.toSet() }.mapNotNull { sessionStore.get(it)?.ref?.uri }
+        }
+        return (models + zdls + uris.flatMap(::linking) + zfls).distinct()
     }
 
     private fun changesMaps(uri: String) =
@@ -793,7 +821,7 @@ class ZenwaveLanguageServer(
             document?.let { dependency to it }
         }.toMap()
         // Not cached: the result depends on documents whose changes this entry does not track.
-        return module.hierarchy(snapshot, entry.parsedArtifact, RelatedDocuments(related))
+        return module.hierarchy(snapshot, entry.parsedArtifact, if (fromZenwave) RelatedDocuments(related) else withThoseOfTheProject(uri, related))
     }
 
     /**

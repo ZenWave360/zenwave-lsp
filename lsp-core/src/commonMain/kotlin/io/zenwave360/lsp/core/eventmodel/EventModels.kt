@@ -10,6 +10,8 @@ import io.zenwave360.language.eventmodeling.navigation.NavigationMaps
 import io.zenwave360.language.eventmodeling.navigation.NavigationPlace
 import io.zenwave360.language.eventmodeling.navigation.NavigationProblem
 import io.zenwave360.language.eventmodeling.navigation.NavigationResultKind
+import io.zenwave360.language.eventmodeling.project.SpecFileKind
+import io.zenwave360.language.zdl.ZdlParser
 import io.zenwave360.language.zfl.semantic.Severity
 import io.zenwave360.lsp.core.contracts.CodeAction
 import io.zenwave360.lsp.core.contracts.Diagnostic
@@ -145,21 +147,74 @@ internal class EventModels(
     }
 
     private suspend fun ofProject(now: Kept, model: String, candidates: List<String>?, checked: DocumentSnapshot?): EventModelSources? {
-        val folders = host.workspaceFolders()
-        val open = (host.openDocuments() + listOfNotNull(checked)).associate { FileUris.key(it.ref.uri).lowercase() to it.text }
-        val finder = ProjectSourcesFinder(host.files, folders, candidates, { open[FileUris.key(it).lowercase()]?.let(ClosedRead::Text) ?: now.readAnywhere(it) }, now::zdlsOf, ::giveWay)
-        val folder = model.substringBeforeLast('/').lowercase()
-        // Only where somebody tells of a new one. The one that is open may not be on disk.
-        val isTold = candidates == null && folders.any { WorkspaceFileRules.relativePath(FileUris.key(it).lowercase(), "$folder/a") != null } && open.keys.none(ProjectSourcesFinder::isProject)
-        if (isTold && now.isWithoutProject(folder)) return null
-        val project = finder.of(model) ?: return null.also { if (isTold) now.withoutProject(folder) }
+        val open = texts(checked)
+        val project = unlessKnownWithout(now, model, candidates, open) { finder(now, candidates, open).of(model, SpecFileKind.EVENT_MODELS) } ?: return null
         val unreadable = mutableListOf<String>()
         suspend fun <T : Any> of(sources: Sources<T>, paths: List<String>): List<T> {
-            // Nobody tells what changes on disk out of the workspace folders.
-            sources.outdated(paths.filter { path -> path.startsWith("file:") && folders.none { WorkspaceFileRules.relativePath(FileUris.key(it).lowercase(), path.lowercase()) != null } })
+            sources.outdated(paths.filterNot(::isWatched))
             return paths.mapNotNull { path -> open[path.lowercase()]?.let { sources.of(path, it) } ?: sources.read(path, unreadable) }
         }
         return EventModelSources(of(now.ownZdls, project.own) + of(now.zdls, project.others), of(now.zfls, project.zfls), project.complete, unreadable, project.problems)
+    }
+
+    /** The text of the open documents, by their key in lower case. */
+    private fun texts(checked: DocumentSnapshot? = null): Map<String, String> =
+        (host.openDocuments() + listOfNotNull(checked)).associate { FileUris.key(it.ref.uri).lowercase() to it.text }
+
+    private fun finder(now: Kept, candidates: List<String>?, open: Map<String, String>) =
+        ProjectSourcesFinder(host.files, host.workspaceFolders(), candidates, { open[FileUris.key(it).lowercase()]?.let(ClosedRead::Text) ?: now.readAnywhere(it) }, now::zdlsOf, ::giveWay)
+
+    /** Nobody tells what changes on disk out of the workspace folders. */
+    private fun isWatched(path: String) =
+        !path.startsWith("file:") || host.workspaceFolders().any { WorkspaceFileRules.relativePath(FileUris.key(it).lowercase(), path.lowercase()) != null }
+
+    /**
+     * What [find] gives of the project of [file]. When there was none it is not looked for at each key: until somebody tells of a new
+     * one or, where nobody does, for a while.
+     */
+    private suspend fun <T : Any> unlessKnownWithout(now: Kept, file: String, candidates: List<String>?, open: Map<String, String>, find: suspend () -> T?): T? {
+        // The one that is open may not be on disk.
+        val isKept = candidates == null && file.startsWith("file:") && open.keys.none(ProjectSourcesFinder::isProject)
+        if (isKept && now.isWithoutProject(file, isWatched(file))) return null
+        return find() ?: null.also { if (isKept) now.withoutProject(file) }
+    }
+
+    /**
+     * The ZDLs of the project of the ZFL [zfl] that go instead of those of [used], which are other copies of the same module
+     * (spec:flows/project-spec#ps-r5): by the address of each one of [used], the address and the text of the one of the project. Null
+     * when the ZFL is of no project.
+     */
+    suspend fun zdlsInstead(zfl: String, used: Map<String, String>): Map<String, Pair<String, String>>? {
+        val now = kept
+        val open = texts()
+        val file = FileUris.key(zfl)
+        val project = unlessKnownWithout(now, file, null, open) { finder(now, null, open).of(file, SpecFileKind.ZFL) } ?: return null
+        val named = project.own.map { it.lowercase() }.toSet()
+        val others = used.filterKeys { FileUris.key(it).lowercase() !in named }.mapNotNull { (uri, text) -> ZdlParser().readId(text)?.let { uri to it } }
+        if (others.isEmpty()) return emptyMap()
+        val own = project.own.mapNotNull { uri -> (open[uri.lowercase()] ?: (now.readAnywhere(uri) as? ClosedRead.Text)?.text)?.let { text -> ZdlParser().readId(text)?.let { it to (uri to text) } } }
+            // Two of the project with the same one: which is meant is not known.
+            .groupBy({ it.first }) { it.second }.mapNotNull { (id, copies) -> copies.singleOrNull()?.let { id to it } }.toMap()
+        return others.mapNotNull { (uri, id) -> own[id]?.let { uri to it } }.toMap()
+    }
+
+    /** What is wrong in the `spec` block of an open `project.md` (spec:flows/project-spec#ps-r3), at what is written there. */
+    suspend fun projectDiagnostics(snapshot: DocumentSnapshot): List<Diagnostic> {
+        val lines = snapshot.text.lines()
+        return finder(kept, null, texts()).problems(snapshot.ref.uri, snapshot.text, eventModeling::isEventModel).map { finding ->
+            val written = lines.getOrNull(finding.line - 1).orEmpty()
+            val at = finding.path?.let { path -> written.indexOf(path).takeIf { it >= 0 } }
+            val from = at ?: written.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+            Diagnostic(
+                uri = snapshot.ref.uri,
+                range = Range(Position(finding.line - 1, from), Position(finding.line - 1, if (at == null) written.trimEnd().length else at + finding.path.length)),
+                severity = DiagnosticSeverity.ERROR,
+                message = finding.message,
+                code = finding.code,
+                source = "zenwave",
+                data = mapOf("language" to "project"),
+            )
+        }
     }
 
     private fun found(candidates: List<String>, model: String) = Found(
@@ -213,7 +268,11 @@ internal class EventModels(
             val open = host.openDocuments().filter { mayBe(it.ref.uri) }.associateBy { FileUris.key(it.ref.uri) }
                 .filterKeys { onDisk.hasRootOf(it) && eventModeling.isOffered(it, path) }
             val unreadable = mutableListOf<String>()
-            val folders = (onDisk.files.filter(::mayBe) + open.keys).associateBy { it.lowercase() }.values
+            val inEditor = texts(zdl)
+            // Those of the project may be in a repository that is not open.
+            val ofProject = unlessKnownWithout(now, path, null, inEditor) { finder(now, null, inEditor).eventModelsOf(path).ifEmpty { null } }.orEmpty()
+            now.models.outdated(ofProject.filterNot(::isWatched))
+            val folders = (onDisk.files.filter(::mayBe) + open.keys + ofProject).associateBy { it.lowercase() }.values
                 .mapNotNull { file ->
                     if (!wanted()) return null
                     open[file]?.let { now.models.of(file, it.text) } ?: now.models.read(file, unreadable)
@@ -318,7 +377,7 @@ internal class EventModels(
         /** The ones that a project names, which go before the others with their `id`. */
         val ownZdls = Sources(".zdl", ::readAnywhere) { path, text -> ZdlFile(path, text, isOfProject = true) }
         val zfls = Sources(".zfl", ::readAnywhere) { path, text -> ZflFile(path, text) }
-        val models = Sources("", host::read, keepsText = { it.isEventModel }) { path, text ->
+        val models = Sources("", ::readAnywhere, keepsText = { it.isEventModel }) { path, text ->
             val isEventModel = eventModeling.isEventModel(path, text)
             ModelText(EventModelFile(path, if (isEventModel) text.removePrefix("\uFEFF") else ""), isEventModel)
         }
@@ -347,13 +406,13 @@ internal class EventModels(
         /** By the ZFL, the text that its `@zdl` were read from. */
         private val named = mutableMapOf<String, Pair<String, List<List<String>>>>()
 
-        /** The folders of event models that are of no project with a block. */
-        private val alone = mutableSetOf<String>()
+        /** The files that are of no project with a block, and when that was seen. */
+        private val alone = mutableMapOf<String, Double>()
 
-        fun isWithoutProject(folder: String): Boolean = lock.read { folder in alone }
+        fun isWithoutProject(file: String, isWatched: Boolean): Boolean = lock.read { alone[file]?.let { isWatched || settings.clock() - it < UNWATCHED_MILLIS } ?: false }
 
-        fun withoutProject(folder: String) {
-            lock.write { alone += folder }
+        fun withoutProject(file: String) {
+            lock.write { alone[file] = settings.clock() }
         }
 
         suspend fun readAnywhere(uri: String): ClosedRead {
@@ -514,6 +573,7 @@ internal class EventModels(
 
     private companion object {
         val EXTENSIONS = setOf(".zdl", ".zfl")
+        const val UNWATCHED_MILLIS = 10_000.0
         val LONE_CR = Regex("\r(?!\n)")
 
         /** The findings that a ZDL or a ZFL which the library was not given may explain. */

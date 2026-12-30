@@ -294,7 +294,7 @@ internal fun declaredZdlLocations(uri: String, model: Map<String, Any?>): Map<St
  * first location written, which is the one a missing-document diagnostic or an index entry names.
  */
 internal fun declaredZdlUris(uri: String, model: Map<String, Any?>, related: RelatedDocuments = RelatedDocuments.NONE): Map<String, String> =
-    declaredZdlUris(uri, model) { related.get(it) != null }
+    declaredZdlLocations(uri, model).mapValues { (_, locations) -> related.winner(locations) ?: locations.first() }
 
 /** The same winner, where [exists] says which locations are there. */
 internal fun declaredZdlUris(uri: String, model: Map<String, Any?>, exists: (String) -> Boolean): Map<String, String> =
