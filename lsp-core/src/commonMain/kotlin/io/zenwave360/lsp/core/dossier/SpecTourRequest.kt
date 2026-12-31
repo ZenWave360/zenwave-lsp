@@ -55,7 +55,8 @@ internal class SpecTourRequest(params: String) {
             return (listed + known.filter { it.isInside(folder) && (it.segments.size > depth + 1) == folders }.map { it.segments[depth] }).distinct().sorted()
         }
 
-        val docs = generateSequence(Place.of(asked).parent) { it.parent }.takeWhile { it.segments.isNotEmpty() }.firstOrNull { it.segments.last() == DOCS && text(it.child(PROJECT)) != null }
+        // The use cases may be beside `docs`, and not in it.
+        val docs = generateSequence(Place.of(asked).parent) { it.parent }.takeWhile { it.segments.isNotEmpty() }.map { if (it.segments.last() == DOCS) it else it.child(DOCS) }.firstOrNull { text(it.child(PROJECT)) != null }
             ?: throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri is of no project: no folder above it has a docs/project.md")
         val project = uriOf(docs.child(PROJECT))
         val found = DossierFinder(project, DossierFinder.folderOf(project, workspaceFolders.map { spellings.of(it) }), host, spellings).find(emptyList(), candidates, null, from = PROJECT)

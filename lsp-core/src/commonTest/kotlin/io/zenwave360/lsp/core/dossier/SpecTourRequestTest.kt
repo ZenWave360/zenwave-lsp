@@ -95,6 +95,22 @@ class SpecTourRequestTest {
     }
 
     @Test
+    fun useCasesMayBeBesideDocs() = runTest {
+        val shop = "file:///ws/shop"
+        val beside = mapOf(
+            "$DOCS/project.md" to "---\nspec:\n  - useCases: use-cases/*.md\n    eventModels: em/*.md\n---\n# Shop\n",
+            "$DOCS/brief.md" to "# Brief\n",
+            "$shop/use-cases/01-book.md" to files.getValue(useCase),
+            "$shop/em/person.md" to files.getValue("$DOCS/em/person.md"),
+            "$DOCS/tour/01-book.stakeholder.md" to "# Book\n\n## 1. A\n- at: Person.NewBooking\n- source: ../use-cases/01-book.md#3, brief.md, ../em/person.md#8\n\nText\n",
+        )
+        val answer = server(beside).ask("$shop/use-cases/01-book.md")
+        assertEquals("[]", answer.tour.getValue("problems").toString())
+        assertEquals(listOf("Book"), answer.titles)
+        assertEquals(listOf("../use-cases/01-book.md", "../em/person.md", "brief.md", "tour/01-book.stakeholder.md"), answer.getValue("sources").jsonArray.map { it.jsonObject.text("path") })
+    }
+
+    @Test
     fun aFileOfATourHasThatTour() = runTest {
         assertEquals(listOf("First"), server().ask("$DOCS/iterations/01-first/tour/01-book.stakeholder.md").titles)
     }
