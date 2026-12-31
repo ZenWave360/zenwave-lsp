@@ -683,6 +683,7 @@ class ModelVisualizationsTest {
                 "zenwave/dossier",
                 "zenwave/navigationMap",
                 "zenwave/projectFiles",
+                "zenwave/specTour",
                 "zenwave/conceptAt",
                 "zenwave/workspaceStatus",
             ),

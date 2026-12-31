@@ -121,7 +121,7 @@ class WorkerWireTest {
                     "zenwave/hierarchy", "zenwave/forwardReferences", "zenwave/reverseReferences", "zenwave/organizeZflServices",
                     "zenwave/eventFlowViews", "zenwave/preview", "zenwave/symbolAt", "zenwave/statResource", "zenwave/readResource",
                     "zenwave/indexStatus", "zenwave/flowExploration", "zenwave/flowStateGraph", "zenwave/flowTrace", "zenwave/flowWalk",
-                    "zenwave/dossier", "zenwave/navigationMap", "zenwave/projectFiles", "zenwave/conceptAt", "zenwave/workspaceStatus",
+                    "zenwave/dossier", "zenwave/navigationMap", "zenwave/projectFiles", "zenwave/specTour", "zenwave/conceptAt", "zenwave/workspaceStatus",
                 ),
                 (result.capabilities.experimental.customRequests as Array<String>).toList(),
             )

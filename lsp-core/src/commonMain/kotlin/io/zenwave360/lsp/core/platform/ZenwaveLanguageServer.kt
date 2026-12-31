@@ -678,6 +678,16 @@ class ZenwaveLanguageServer(
         return request.answer(dossierHost, FileSpellings(workspaceDirectories))
     }
 
+    /**
+     * `zenwave/specTour` (spec:flows/spec-walkthrough#walk-r14): `{project, folder, tour, sources, context?}` of a use case of a project, or
+     * of one of the files of its tour. [params] and the answer are the JSON of the request.
+     *
+     * @throws InvalidRequestParamsException for malformed params
+     * @throws DocumentRequestException when the document is no use case of a project, nor a file of the tour of one
+     */
+    suspend fun specTour(params: String): String =
+        io.zenwave360.lsp.core.dossier.SpecTourRequest(params).answer(dossierHost, FileSpellings(workspaceDirectories), workspaceFolders.toList())
+
     /** The selection a dossier file has; the default one when it does not exist or is empty. */
     private suspend fun savedDossier(uri: String): DossierSelection {
         fun unreadable(reason: String): Nothing = throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "$uri cannot be read: $reason")
