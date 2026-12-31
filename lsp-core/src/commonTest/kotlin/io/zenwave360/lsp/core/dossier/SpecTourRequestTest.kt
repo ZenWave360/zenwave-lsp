@@ -107,6 +107,10 @@ class SpecTourRequestTest {
         val answer = server(beside).ask("$shop/use-cases/01-book.md")
         assertEquals("[]", answer.tour.getValue("problems").toString())
         assertEquals(listOf("Book"), answer.titles)
+        // At the root of what the editor shows, as on the web.
+        val web = beside.mapKeys { it.key.replace(shop, "vscode-vfs://mount") }
+        val candidates = web.keys.joinToString(",") { "\"$it\"" }
+        assertEquals(listOf("Book"), server(web).ask("vscode-vfs://mount/use-cases/01-book.md", ",\"candidates\":[$candidates]").titles)
         assertEquals(listOf("../use-cases/01-book.md", "../em/person.md", "brief.md", "tour/01-book.stakeholder.md"), answer.getValue("sources").jsonArray.map { it.jsonObject.text("path") })
     }
 
