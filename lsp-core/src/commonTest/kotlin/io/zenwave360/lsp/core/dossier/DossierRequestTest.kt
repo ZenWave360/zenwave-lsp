@@ -252,6 +252,22 @@ class DossierRequestTest {
         assertEquals(listOf("use-cases/old.md"), server(disk).ask(made).paths("USE_CASE"))
     }
 
+    /** spec:flows/project-spec#ps-r2 */
+    @Test
+    fun useCasesCanBeNested() = runTest {
+        val disk = Disk(
+            "$WS/docs/project.md" to "---\nspec:\n  - useCases: docs/use-cases/**/*-*.md\n---\n\n# Shop\n",
+            "$WS/docs/use-cases/01-buy.md" to "# Buy", "$WS/docs/use-cases/citizen/02-pay.md" to "# Pay", "$WS/docs/use-cases/citizen/vip/03-skip.md" to "# Skip",
+            "$WS/docs/use-cases/citizen/README.md" to "# Index", "$WS/docs/use-cases/.old/04-gone.md" to "# Gone", "$WS/docs/use-cases/node_modules/05-other.md" to "# Other",
+        )
+        suspend fun paths(more: String = "") = Json.parseToJsonElement(server(disk).projectFiles("""{"textDocument":{"uri":"$WS/docs/project.md"}$more}""")).jsonObject
+            .getValue("files").jsonArray.map { it.jsonObject.text("path") }
+        assertEquals(listOf("docs/use-cases/01-buy.md", "docs/use-cases/citizen/02-pay.md", "docs/use-cases/citizen/vip/03-skip.md"), paths().sorted())
+        // On the web the client finds them.
+        disk.unreadable += listOf("/ws/architecture/docs/use-cases", "/ws/architecture/docs/use-cases/citizen")
+        assertEquals(listOf("docs/use-cases/citizen/02-pay.md"), paths(""","candidates":["$WS/docs/use-cases/citizen/02-pay.md","$WS/docs/use-cases/.old/04-gone.md"]"""))
+    }
+
     /** spec:flows/project-spec#ps-r7, #ps-r9 */
     @Test
     fun theFilesOfAProjectHaveTheirTitleAndTheirPlace() = runTest {

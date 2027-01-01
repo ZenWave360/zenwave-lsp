@@ -4,6 +4,7 @@ import io.zenwave360.language.eventmodeling.project.SpecEntry
 import io.zenwave360.language.eventmodeling.project.SpecFile
 import io.zenwave360.lsp.core.config.ResourceReferenceResolver
 import io.zenwave360.lsp.core.index.ClosedRead
+import io.zenwave360.lsp.core.index.DirectoryEntry
 import io.zenwave360.lsp.core.platform.FileUris
 import io.zenwave360.lsp.core.platform.LoaderDocumentReader
 import io.zenwave360.lsp.core.zfl.resolveZdlUri
@@ -45,18 +46,37 @@ internal class SpecPlaces(
         var folders = listOf(place)
         for (index in file.segments.indices) {
             val isLast = index == file.segments.lastIndex
+            if (file.isAnyFolders(index)) {
+                folders = withFolders(folders, file, index)
+                continue
+            }
             folders = if ('*' !in file.segments[index]) folders.map { it.child(file.segments[index]) } else folders.flatMap { folder ->
-                breathe()
-                val uri = uriOf(folder)
-                if (!uri.startsWith("file:")) emptyList()
-                else host.directories.entries(LoaderDocumentReader.loaderLocation(uri).trimEnd('/') + "/").orEmpty().filter { it.isDirectory != isLast && file.matches(index, it.name) }.map { folder.child(it.name) }
+                entries(folder).filter { it.isDirectory != isLast && file.matches(index, it.name) }.map { folder.child(it.name) }
             }
         }
         return folders.map(::uriOf).filter { '*' !in file.segments.last() && read(it) is ClosedRead.Text || '*' in file.segments.last() }
     }
 
+    /** [folders] and the ones below them that the `**` at [index] goes through. A link that goes back to one of them ends at [MAX_DEPTH]. */
+    private suspend fun withFolders(folders: List<Place>, file: SpecFile, index: Int): List<Place> {
+        val all = folders.toMutableList()
+        var level = folders
+        repeat(MAX_DEPTH) {
+            level = level.flatMap { folder -> entries(folder).filter { it.isDirectory && file.matches(index, it.name) }.map { folder.child(it.name) } }
+            all += level
+        }
+        return all.distinctBy(::uriOf)
+    }
+
+    private suspend fun entries(folder: Place): List<DirectoryEntry> {
+        breathe()
+        val uri = uriOf(folder)
+        return if (uri.startsWith("file:")) host.directories.entries(LoaderDocumentReader.loaderLocation(uri).trimEnd('/') + "/").orEmpty() else emptyList()
+    }
+
     private companion object {
         const val NAME = "project.md"
+        const val MAX_DEPTH = 12
     }
 }
 
