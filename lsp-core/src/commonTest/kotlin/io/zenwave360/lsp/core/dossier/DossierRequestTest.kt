@@ -229,7 +229,7 @@ class DossierRequestTest {
         assertEquals(listOf("docs/adr/1.md"), answer.paths("ADR"))
         assertEquals(
             listOf(
-                "docs/project.md: line 8: Unknown key models: an entry of spec has from, useCases, eventModels, zdl, zfl, openapi, asyncapi",
+                "docs/project.md: line 8: Unknown key models: an entry of spec has from, useCases, eventModels, zdl, zfl, openapi, asyncapi, iterations, glossary, adrs",
                 "docs/project.md: line 4: docs/cases/README.md is not an event model of a known format",
                 "docs/project.md: line 6: there is no models/gone.zdl in ../api, ../other",
             ),
@@ -334,6 +334,50 @@ class DossierRequestTest {
         assertEquals("false [] null", "${plain.text("hasSpec")} ${plain["files"]} ${plain["summary"]}")
         assertFailsWith<DocumentRequestException> { server.projectFiles("""{"textDocument":{"uri":"$WS/docs/other.md"}}""") }
         assertFailsWith<InvalidRequestParamsException> { server.projectFiles("""{"textDocument":{"uri":"$WS/docs/project.md"},"candidates":"a"}""") }
+    }
+
+    /** spec:flows/project-spec#ps-r13, ps-r14, ps-r15, ps-r16. */
+    @Test
+    fun theIterationsOfAProjectHaveWhatIsBesideThem() = runTest {
+        val it = "$WS/docs/iterations"
+        val disk = Disk(
+            "$WS/docs/project.md" to "---\nspec:\n  - useCases: docs/use-cases/*.md\n---\n\n# Shop\n",
+            "$WS/docs/use-cases/buy.md" to "# Buy\n\n- **Actor:** Buyer, or staff\n", "$WS/docs/use-cases/pay.md" to "# Pay",
+            "$it/9-first/iteration.md" to "# First\n\n## Use cases\n\n- [Pay](../../use-cases/pay.md)\n- [Buy](../../use-cases/buy.md) outcomes 1\n- [Gone](../../use-cases/gone.md)\n\n## Left out\n\n[Scope](../../scope.md)\n",
+            "$it/9-first/verification-contract.md" to "# C\n\napproved: 2026-12-28\n", "$it/9-first/evc.md" to "# The checks\n",
+            "$it/9-first/assurance-report.md" to "# R\n\n- **Result:** 1 of 2 *guarantees* demonstrated\n\n## Decision\n\nreleased: no, it is slow\n",
+            "$it/10-next/iteration.md" to "no title", "$it/10-next/verification-contract.md" to "# C\n\napproved:\n", "$it/10-next/tour/buy.architect.md" to "# T",
+            "$WS/docs/tasks.md" to "# Tasks", "$WS/GLOSSARY.md" to "# Words", "$WS/docs/adr/1.md" to "# One decision",
+        )
+        suspend fun answer() = Json.parseToJsonElement(server(disk).projectFiles("""{"textDocument":{"uri":"$WS/docs/project.md"}}""")).jsonObject
+        val usual = answer()
+        assertEquals(listOf("useCases Buy Buyer, or staff", "useCases Pay null", "glossary Words null", "adrs One decision null"), usual.getValue("files").jsonArray.map { it.jsonObject }.map { "${it.text("kind")} ${it.text("title")} ${it["actor"]?.jsonPrimitive?.content}" })
+        fun short(json: kotlinx.serialization.json.JsonElement?) = json.toString().replace("$WS/docs/", "").replace("\"", "")
+        assertEquals(
+            listOf(
+                "{path:docs/iterations/10-next/iteration.md,uri:iterations/10-next/iteration.md,title:iteration.md,shared:false,useCases:[],contract:{uri:iterations/10-next/verification-contract.md,approved:},others:[]}",
+                "{path:docs/iterations/9-first/iteration.md,uri:iterations/9-first/iteration.md,title:First,shared:false,useCases:[use-cases/pay.md,use-cases/buy.md],contract:{uri:iterations/9-first/verification-contract.md,approved:2026-12-28}," +
+                    "report:{uri:iterations/9-first/assurance-report.md,result:1 of 2 guarantees demonstrated,released:no},others:[{uri:iterations/9-first/evc.md,title:The checks}]}",
+            ),
+            usual.getValue("iterations").jsonArray.map { short(it) },
+        )
+        assertEquals("[{path:docs/tasks.md,uri:tasks.md}] []", "${short(usual["boards"])} ${usual["missing"]}")
+
+        // In a shared folder there is neither; the names are the ones of the block, and the board is of this repository.
+        disk.texts["$WS/docs/project.md"] = "---\nspec:\n  - useCases: docs/use-cases/*.md\n  - from: ../plans\n    iterations:\n      files: [v/*.md, one/it.md]\n      contract: evc.md\n      board: plan/board.md\n" +
+            "  - iterations: {files: docs/none.md, board: https://e.org/b}\n    glossary: words.md\n---\n\n# Shop\n"
+        disk.texts += mapOf(
+            "file:///ws/plans/v/1.md" to "# V1\n\n[Buy](../../architecture/docs/use-cases/buy.md)", "file:///ws/plans/v/2.md" to "# V2", "file:///ws/plans/v/evc.md" to "# Not one",
+            "file:///ws/plans/one/it.md" to "# One", "file:///ws/plans/one/evc.md" to "# C\n\napproved: soon", "$WS/plan/board.md" to "# B",
+        )
+        val own = answer()
+        assertEquals(
+            listOf("V1 true [use-cases/buy.md] null ../plans", "Not one true [] null ../plans", "V2 true [] null ../plans", "One false [] {uri:file:///ws/plans/one/evc.md} ../plans").sorted(),
+            own.getValue("iterations").jsonArray.map { it.jsonObject }.map { "${it.text("title")} ${it.text("shared")} ${short(it["useCases"])} ${short(it["contract"])} ${it.text("from")}" }.sorted(),
+        )
+        assertEquals("[{path:plan/board.md,uri:$WS/plan/board.md}]", short(own["boards"]))
+        assertEquals(listOf("iterations docs/none.md", "glossary words.md"), own.getValue("missing").jsonArray.map { it.jsonObject }.map { "${it.text("kind")} ${it.text("path")}" })
+        assertEquals(listOf("a/2", "a/9-b", "a/10-a", "b"), listOf("b", "a/10-a", "a/2", "a/9-b").sortedWith(NaturalOrder))
     }
 
     @Test
@@ -740,7 +784,7 @@ class DossierRequestTest {
 
         val architects = server.ask(""","document":false,"action":{"preset":"architects"}""")
         assertEquals("architects", architects.getValue("selection").jsonObject.text("preset"))
-        assertEquals("useCases,flows,blueprints,adrs,glossary,lifecycles", architects.getValue("outline").jsonObject.getValue("parts").jsonArray.joinToString(",") { it.jsonObject.text("id") })
+        assertEquals("useCases,flows,blueprints,adrs,glossary", architects.getValue("outline").jsonObject.getValue("parts").jsonArray.joinToString(",") { it.jsonObject.text("id") })
     }
 
     @Test

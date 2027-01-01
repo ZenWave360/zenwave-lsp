@@ -4,6 +4,9 @@ import io.zenwave360.language.docs.SourceKind
 import io.zenwave360.language.docs.SpecTourFile
 import io.zenwave360.language.docs.SpecTourInput
 import io.zenwave360.language.docs.SpecTours
+import io.zenwave360.language.eventmodeling.project.IterationNames
+import io.zenwave360.language.eventmodeling.project.ProjectSpec
+import io.zenwave360.language.eventmodeling.project.SpecFileKind
 import io.zenwave360.lsp.core.index.ClosedRead
 import io.zenwave360.lsp.core.index.yieldToEventLoop
 import io.zenwave360.lsp.core.platform.FileUris
@@ -21,7 +24,7 @@ import kotlinx.serialization.json.put
 
 /**
  * `zenwave/specTour` (spec:flows/spec-walkthrough#walk-r14): the tour of a use case, asked for with it or with one of the files of the tour. It
- * finds them, in the folder `tour` of an iteration or of `docs`, and what explains the models: the brief, the scope, the ADRs and
+ * finds them, in the folder `tour` of an iteration (spec:flows/project-spec#ps-r13) or of `docs`, and what explains the models: the brief, the scope, the ADRs and
  * the verification contracts. The rest are the files of the project.
  */
 internal class SpecTourRequest(params: String) {
@@ -61,7 +64,14 @@ internal class SpecTourRequest(params: String) {
         val project = uriOf(docs.child(PROJECT))
         val found = DossierFinder(project, DossierFinder.folderOf(project, workspaceFolders.map { spellings.of(it) }), host, spellings).find(emptyList(), candidates, null, from = PROJECT)
 
-        val iterations = names(docs.child(ITERATIONS), folders = true).map { docs.child(ITERATIONS).child(it) }.reversed()
+        // By convention a folder of `docs/iterations` is one, also before its file is written.
+        val spec = text(docs.child(PROJECT))?.let(ProjectSpec::read)
+        val places = SpecPlaces(project, host, spellings, { uri -> host.read(openAs[uri] ?: uri) }, ::yieldToEventLoop)
+        val named = spec?.entries.orEmpty().flatMap { entry -> entry.files.filter { it.kind == SpecFileKind.ITERATIONS }.map { entry to it } }
+        val contracts = (if (named.isEmpty()) names(docs.child(ITERATIONS), folders = true).map { docs.child(ITERATIONS).child(it) to IterationNames.DEFAULT.contract }
+            else named.flatMap { (entry, file) -> places.find(entry, file, known.map(::uriOf))?.uris.orEmpty().map { Place.of(it).parent to file.names!!.contract } })
+            .distinct().sortedWith(compareByDescending(NaturalOrder) { uriOf(it.first) })
+        val iterations = contracts.map { it.first }.distinct()
         val file = FileUris.decode(asked.substringAfterLast('/'))
         val written = TOUR_FILE.matchEntire(file)?.groupValues?.get(1)
         val useCase = found.files.filter { it.source.kind == SourceKind.USE_CASE }.firstOrNull { if (written == null) FileUris.key(it.uri).equals(FileUris.key(asked), ignoreCase = true) else it.uri.substringAfterLast('/').let(FileUris::decode) == "$written.md" }
@@ -75,7 +85,7 @@ internal class SpecTourRequest(params: String) {
         val sources = found.files.filter { it.source.kind in KINDS }.map { it.uri to it.source }
         suspend fun read(place: Place): Pair<String, SpecTourFile>? = text(place)?.let { uriOf(place) to SpecTourFile(place.path(docs).joinToString("/"), it) }
         val background = BACKGROUND.mapNotNull { read(docs.child(it)) } + found.files.filter { it.source.kind == SourceKind.ADR }.map { it.uri to SpecTourFile(it.source.path, it.source.content) } +
-            iterations.mapNotNull { read(it.child(CONTRACT)) }
+            contracts.mapNotNull { (folder, name) -> read(folder.child(name)) }
         val files = ofTour(folder).mapNotNull { read(folder.child(it)) }
         yieldToEventLoop()
         val input = SpecTourInput(useCase.source.path, sources.map { it.second }, background.map { it.second }, files.map { it.second }, found.base)
@@ -96,7 +106,6 @@ internal class SpecTourRequest(params: String) {
         const val PROJECT = "project.md"
         const val ITERATIONS = "iterations"
         const val TOUR = "tour"
-        const val CONTRACT = "verification-contract.md"
         val BACKGROUND = listOf("brief.md", "scope.md")
         val KINDS = setOf(SourceKind.USE_CASE, SourceKind.EVENT_MODEL, SourceKind.ZDL, SourceKind.ZFL)
         val TOUR_FILE = Regex("(.+)\\.(?:stakeholder|architect|doubts)\\.md")

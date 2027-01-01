@@ -129,6 +129,20 @@ class SpecTourRequestTest {
         assertEquals("$DOCS/tour", server(files.filterKeys { "/iterations/" !in it }).ask().text("folder"))
     }
 
+    /** spec:flows/project-spec#ps-r13 */
+    @Test
+    fun theIterationsAreTheOnesOfTheBlock() = runTest {
+        val own = files.filterKeys { "/iterations/" !in it } + mapOf(
+            "$DOCS/project.md" to files.getValue("$DOCS/project.md").replace("spec:\n", "spec:\n  - iterations: {files: plan/*/it.md, contract: evc.md}\n"),
+            "${DOCS.removeSuffix("/docs")}/plan/9/it.md" to "# 9", "${DOCS.removeSuffix("/docs")}/plan/10/it.md" to "# 10",
+            "${DOCS.removeSuffix("/docs")}/plan/9/tour/01-book.stakeholder.md" to story("Ninth"), "${DOCS.removeSuffix("/docs")}/plan/10/evc.md" to "# C\n\n## G1 One\n\n[Book](../../docs/use-cases/01-book.md)\n",
+        )
+        val answer = server(own).ask()
+        assertEquals(listOf("Ninth"), answer.titles)
+        assertContains(answer.getValue("sources").toString(), "/plan/10/evc.md")
+        assertEquals("${DOCS.removeSuffix("/docs")}/plan/10/tour", server(own.filterKeys { "/tour/" !in it }).ask().text("folder"))
+    }
+
     @Test
     fun whatIsOpenGoesBeforeTheDiskAndTheClientMayGiveTheFiles() = runTest {
         val server = server()

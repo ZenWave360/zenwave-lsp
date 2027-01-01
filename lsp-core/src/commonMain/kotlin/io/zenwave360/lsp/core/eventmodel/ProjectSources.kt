@@ -68,7 +68,7 @@ internal class ProjectSourcesFinder(
         val places = places(project)
         for (entry in project.spec.entries) for (file in entry.files) {
             val found = places.find(entry, file, known())?.uris.orEmpty()
-            if (found.isEmpty()) findings += SpecFinding(file.line, file.path, missing(entry, file).replaceFirstChar(Char::uppercase), "spec.file-missing")
+            if (found.isEmpty() && !file.isDefault) findings += SpecFinding(file.line, file.path, missing(entry, file).replaceFirstChar(Char::uppercase), "spec.file-missing")
             if (file.kind != SpecFileKind.EVENT_MODELS) continue
             for (model in found) if ((read(model) as? ClosedRead.Text)?.let { isEventModel(model, it.text) } == false) {
                 findings += SpecFinding(file.line, file.path, "${FileUris.decode(model.substringAfterLast('/'))} is not an event model of a known format", "spec.format-unknown")

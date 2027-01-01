@@ -68,6 +68,11 @@ internal class SpecPlaces(
         return all.distinctBy(::uriOf)
     }
 
+    /** The Markdown files of [folder], without the ones of its folders. */
+    suspend fun markdownIn(folder: Place, known: List<String>): List<String> =
+        (entries(folder).filter { !it.isDirectory }.map { folder.child(it.name) } + known.map(Place::of).filter { it.parent == folder })
+            .filter { it.segments.last().endsWith(".md", ignoreCase = true) }.map { spellings.of(uriOf(it)) }.distinctBy(FileUris::key)
+
     private suspend fun entries(folder: Place): List<DirectoryEntry> {
         breathe()
         val uri = uriOf(folder)

@@ -1,8 +1,11 @@
 package io.zenwave360.lsp.core.dossier
 
+import io.zenwave360.language.docs.ProjectMarkdown
 import io.zenwave360.language.eventmodeling.EventModeling
+import io.zenwave360.language.eventmodeling.project.IterationNames
 import io.zenwave360.language.eventmodeling.project.ProjectSpec
 import io.zenwave360.language.eventmodeling.project.SpecFileKind
+import io.zenwave360.lsp.core.config.ResourceReferenceResolver
 import io.zenwave360.lsp.core.index.ClosedRead
 import io.zenwave360.lsp.core.index.yieldToEventLoop
 import io.zenwave360.lsp.core.platform.FileUris
@@ -17,7 +20,10 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** `zenwave/projectFiles` (spec:flows/project-spec#ps-r7): the files that the `spec` block of a `docs/project.md` names, each with its title and its place. */
+/**
+ * `zenwave/projectFiles` (spec:flows/project-spec#ps-r7): the files that the `spec` block of a `docs/project.md` names, each with its title
+ * and its place. The iterations go with what is beside them and what is written there (spec:flows/project-spec#ps-r14, ps-r15).
+ */
 internal class ProjectFilesRequest(params: String) {
     val uri: String
 
@@ -51,9 +57,10 @@ internal class ProjectFilesRequest(params: String) {
         val known = (candidates + openAs.keys).map { spellings.of(it) }.distinctBy(FileUris::key)
         val places = SpecPlaces(project, host, spellings, ::read, ::yieldToEventLoop)
         val seen = mutableSetOf<Pair<SpecFileKind, String>>()
-        for (entry in spec?.entries.orEmpty()) for (file in entry.files) {
+        val iterations = mutableListOf<IterationFile>()
+        for (entry in spec?.let { it.entries + it.defaults }.orEmpty()) for (file in entry.files) {
             val found = places.find(entry, file, known)
-            if (found == null) missing += buildJsonObject {
+            if (found == null && !file.isDefault) missing += buildJsonObject {
                 put("kind", file.kind.key)
                 put("path", file.path)
                 put("line", file.line)
@@ -61,34 +68,105 @@ internal class ProjectFilesRequest(params: String) {
             }
             for (uri in found?.uris.orEmpty()) {
                 if (!seen.add(file.kind to FileUris.key(uri))) continue
-                val place = Place.of(uri)
-                val path = if (place.root == root.root) place.path(root).joinToString("/") else uri
+                val path = pathOf(uri, root)
                 val content = (read(uri) as? ClosedRead.Text)?.text
                 if (file.kind == SpecFileKind.EVENT_MODELS && content != null && !eventModeling.isEventModel(uri, content)) {
                     problems += file.line to "$path is not an event model of a known format"
                     continue
                 }
+                file.names?.let { iterations += IterationFile(uri, path, content.orEmpty(), found?.from, it) }
+                if (file.kind == SpecFileKind.ITERATIONS) continue
                 files += buildJsonObject {
                     put("kind", file.kind.key)
                     put("path", path)
                     put("uri", uri)
                     put("title", content?.let { SpecTitles.of(file.kind, uri, it) } ?: SpecTitles.nameOf(uri))
                     found?.from?.let { put("from", it) }
+                    if (file.kind == SpecFileKind.USE_CASES) content?.let(ProjectMarkdown::actorOf)?.let { put("actor", SpecTitles.plain(it)) }
                 }
             }
+        }
+        val listed = seen.groupBy({ it.first }, { it.second })
+        val useCases = listed[SpecFileKind.USE_CASES].orEmpty().toSet()
+        val own = listed.values.flatten().toSet()
+        val inFolder = iterations.groupingBy { it.folder }.eachCount()
+
+        /** The file called [name] beside [iteration], with its text; null when it is not there. */
+        suspend fun beside(iteration: IterationFile, name: String): Pair<String, String>? {
+            val uri = if (iteration.uri.startsWith("http")) resolve(iteration.uri, encoded(name)).also(host::namedBySpec) else spellings.of(uriOf(iteration.folder.child(name)))
+            return (read(uri) as? ClosedRead.Text)?.let { uri to it.text }
+        }
+        suspend fun answerOf(iteration: IterationFile): JsonObject {
+            val isShared = inFolder.getValue(iteration.folder) > 1
+            val contract = if (isShared) null else beside(iteration, iteration.names.contract)
+            val report = if (isShared) null else beside(iteration, iteration.names.report)
+            val named = own + listOfNotNull(contract, report).map { FileUris.key(it.first) }
+            val others = if (isShared) emptyList() else places.markdownIn(iteration.folder, known).filter { FileUris.key(it) !in named }.sortedWith(compareBy(NaturalOrder) { it })
+            return buildJsonObject {
+                put("path", iteration.path)
+                put("uri", iteration.uri)
+                put("title", SpecTitles.heading(iteration.text) ?: SpecTitles.nameOf(iteration.uri))
+                iteration.from?.let { put("from", it) }
+                put("shared", isShared)
+                put("useCases", buildJsonArray {
+                    ProjectMarkdown.linksOfIteration(iteration.text).filter { !ResourceReferenceResolver.hasScheme(it) }.map { spellings.of(resolve(iteration.uri, it)) }
+                        .distinctBy(FileUris::key).filter { FileUris.key(it) in useCases }.forEach { add(it) }
+                })
+                contract?.let { (uri, text) ->
+                    put("contract", buildJsonObject { put("uri", uri); ProjectMarkdown.approvalOf(text)?.let { put("approved", it.date.orEmpty()) } })
+                }
+                report?.let { (uri, text) ->
+                    put("report", buildJsonObject {
+                        put("uri", uri)
+                        ProjectMarkdown.resultOf(text)?.let { put("result", SpecTitles.plain(it)) }
+                        ProjectMarkdown.releaseOf(text)?.let { put("released", if (it.isNo) "no" else it.date.orEmpty()) }
+                    })
+                }
+                put("others", buildJsonArray {
+                    for (uri in others) add(buildJsonObject { put("uri", uri); put("title", (read(uri) as? ClosedRead.Text)?.text?.let(SpecTitles::heading) ?: SpecTitles.nameOf(uri)) })
+                })
+            }
+        }
+        val iterationAnswers = iterations.sortedWith(compareByDescending(NaturalOrder) { it.path }).map { answerOf(it) }
+        // Of the repository of project.md, also when the iterations are in another one.
+        val boards = iterations.distinctBy { it.names.board }.mapNotNull { (_, _, _, _, names) ->
+            if (names.isBoardAddress) names.board to names.board
+            else spellings.of(uriOf(names.board.split('/').filter { it.isNotEmpty() && it != "." }.fold(root, Place::child))).takeIf { read(it) is ClosedRead.Text }?.let { names.board to it }
         }
         return buildJsonObject {
             put("hasSpec", spec != null)
             put("title", SpecTitles.heading(text))
             put("summary", SpecTitles.paragraph(text))
             put("files", buildJsonArray { files.forEach { add(it) } })
+            put("iterations", buildJsonArray { iterationAnswers.forEach { add(it) } })
+            put("boards", buildJsonArray { for ((path, uri) in boards) add(buildJsonObject { put("path", path); put("uri", uri) }) })
             put("missing", buildJsonArray { missing.forEach { add(it) } })
             put("problems", buildJsonArray { problems.sortedBy { it.first }.forEach { (line, message) -> add(buildJsonObject { put("line", JsonPrimitive(line)); put("message", message) }) } })
         }.toString()
     }
 
+    private data class IterationFile(val uri: String, val path: String, val text: String, val from: String?, val names: IterationNames) {
+        val folder: Place get() = Place.of(uri).parent
+    }
+
+    private fun pathOf(uri: String, root: Place): String = Place.of(uri).let { if (it.root == root.root) it.path(root).joinToString("/") else uri }
+
     private companion object {
         val eventModeling = EventModeling()
+    }
+}
+
+/** By name, with the numbers as numbers: `9-b` goes before `10-a` (spec:flows/project-spec#ps-r9). */
+internal object NaturalOrder : Comparator<String> {
+    private val PART = Regex("\\d+|\\D+")
+
+    override fun compare(a: String, b: String): Int {
+        val (one, other) = listOf(a, b).map { text -> PART.findAll(text).map { it.value }.toList() }
+        for ((x, y) in one.zip(other)) {
+            val order = if (x[0].isDigit() && y[0].isDigit()) x.trimStart('0').let { n -> y.trimStart('0').let { m -> compareValuesBy(n, m, { it.length }, { it }) } } else x.compareTo(y, ignoreCase = true)
+            if (order != 0) return order
+        }
+        return if (one.size != other.size) one.size - other.size else a.compareTo(b)
     }
 }
 
@@ -105,7 +183,7 @@ internal object SpecTitles {
     private val JSON_TITLE = Regex("\"info\"\\s*:\\s*\\{[^{}]*?\"title\"\\s*:\\s*\"([^\"]*)\"")
 
     fun of(kind: SpecFileKind, uri: String, text: String): String? = when (kind) {
-        SpecFileKind.USE_CASES, SpecFileKind.EVENT_MODELS -> if (uri.endsWith(".md", ignoreCase = true)) heading(text) else null
+        SpecFileKind.USE_CASES, SpecFileKind.EVENT_MODELS, SpecFileKind.ITERATIONS, SpecFileKind.GLOSSARY, SpecFileKind.ADRS -> if (uri.endsWith(".md", ignoreCase = true)) heading(text) else null
         SpecFileKind.ZDL -> ("{" + CONFIG.find("\n" + text)?.groupValues?.get(1).orEmpty()).let(ZDL_TITLE::find)?.let { it.groupValues[1] + it.groupValues[2] }
         SpecFileKind.ZFL -> FLOW.findAll(text).map { it.groupValues[1] }.distinct().joinToString(", ")
         SpecFileKind.OPENAPI, SpecFileKind.ASYNCAPI -> JSON_TITLE.find(text)?.groupValues?.get(1)
@@ -123,5 +201,5 @@ internal object SpecTitles {
 
     private fun body(text: String) = text.replace(FRONT_MATTER, "").lines()
 
-    private fun plain(text: String) = text.replace(LINK) { it.groupValues[1] }.replace(MARKS, "").trim()
+    fun plain(text: String) = text.replace(LINK) { it.groupValues[1] }.replace(MARKS, "").trim()
 }
