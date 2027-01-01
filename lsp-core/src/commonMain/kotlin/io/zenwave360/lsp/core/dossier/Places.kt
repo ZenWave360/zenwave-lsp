@@ -51,11 +51,4 @@ internal class FileSpellings(private val directories: WorkspaceDirectories) {
             }
         }
     }
-
-    /** [uri], which may not exist, with the spelling of its folder. */
-    suspend fun inFolder(uri: String): String {
-        val place = Place.of(uri)
-        if (!uri.startsWith("file:", ignoreCase = true) || place.segments.size < 2) return uri
-        return of(place.root + "/" + place.parent.segments.joinToString("/", transform = FileUris::encodeSegment)) + "/" + FileUris.encodeSegment(place.segments.last())
-    }
 }

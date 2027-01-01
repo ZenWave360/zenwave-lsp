@@ -155,10 +155,9 @@ interface ZenwaveCustomRequests {
     fun flowWalk(request: FlowWalkRequest): CompletableFuture<JsonElement>
 
     /**
-     * The dossier of a `*.dossier.json` file, which may not exist yet (spec:flows/dossier#dos-r24): `{selection, outline, document?,
-     * sources: [{path, uri, kind}]}`. Params `{textDocument, selection?, action?: {check: {id, checked}} | {full: {id, full}} | {preset},
-     * title?, date?, versions?, document?, candidates?}`. A -32602 error for malformed params, with the reason, and a -32803 one when
-     * the text of the file, used without `selection`, cannot be read.
+     * The dossier of an iteration or of a `project.md` (spec:flows/dossier#dos-r42): `{document: {content, problems}, sources: [{path, uri,
+     * kind}]}`. Params `{textDocument, project?, design?: {aggregates, commands, events, apis}, title?, date?, versions?, candidates?,
+     * since?}`. A -32602 error for malformed params, with the reason, and a -32803 one when the document cannot be read.
      */
     @JsonRequest("zenwave/dossier")
     fun dossier(params: JsonElement?): CompletableFuture<JsonElement>
@@ -170,6 +169,22 @@ interface ZenwaveCustomRequests {
      */
     @JsonRequest("zenwave/navigationMap")
     fun navigationMap(params: JsonElement?): CompletableFuture<JsonText>
+
+    /**
+     * The files that the `spec` block of a `docs/project.md` names (spec:flows/project-spec#ps-r7): `{hasSpec, title, summary, files,
+     * missing, problems}`. Params `{textDocument, candidates?}`. A -32602 error for malformed params, and a -32803 one when the document
+     * is not a `docs/project.md` or cannot be read.
+     */
+    @JsonRequest("zenwave/projectFiles")
+    fun projectFiles(params: JsonElement?): CompletableFuture<JsonText>
+
+    /**
+     * The Spec Tour of a use case (spec:flows/spec-walkthrough#walk-r14): `{project, folder, tour, sources: [{path, uri}], context?}`. Params
+     * `{textDocument, candidates?, context?}`, with the use case or a file of its tour. A -32602 error for malformed params, and a -32803
+     * one when the document is neither.
+     */
+    @JsonRequest("zenwave/specTour")
+    fun specTour(params: JsonElement?): CompletableFuture<JsonText>
 
     /** `{representations: [{id, title, format, content}], defaultRepresentationId}`, or a -32803 error. */
     @JsonRequest("zenwave/preview")
@@ -561,8 +576,14 @@ class ZenwaveLspServer(
     override fun dossier(params: JsonElement?): CompletableFuture<JsonElement> =
         answer { JsonParser.parseString(runBlocking { server.dossier(params.toString()) }) }
 
+    override fun specTour(params: JsonElement?): CompletableFuture<JsonText> =
+        answer { JsonText(runBlocking { server.specTour(params.toString()) }) }
+
     override fun navigationMap(params: JsonElement?): CompletableFuture<JsonText> =
         answer { JsonText(runBlocking { server.navigationMap(params.toString()) }) }
+
+    override fun projectFiles(params: JsonElement?): CompletableFuture<JsonText> =
+        answer { JsonText(runBlocking { server.projectFiles(params.toString()) }) }
 
     override fun preview(request: PreviewRequest): CompletableFuture<JsonElement> =
         answer {

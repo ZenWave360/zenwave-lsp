@@ -105,6 +105,24 @@ class DestinationConflictTest {
         assertEquals(emptyList(), server.fixes())
     }
 
+    /** spec:flows/project-spec#ps-r5 */
+    @Test
+    fun theEventModelsOfItsProjectCountFromARepositoryThatIsNotOpen() = runTest {
+        val near = "file:///c%3A/my%20work/domain/em/order.md"
+        fun disk(models: String) = Disk(near to fence(), ZDL to zdl(), "$WS/docs/project.md" to "---\nspec:\n  - from: ../domain\n    eventModels: $models\n  - zdl: models/*.zdl\n---\n")
+        val disk = disk("em/*.md")
+        val server = server(disk)
+        server.open(ZDL, zdl())
+        assertEquals(FileUris.key(near), server.conflicts().single().relatedInformation.single().uri)
+        // Nobody tells of what changes there.
+        disk.texts[FileUris.key(near)] = fence("getOrder", "Order")
+        assertEquals(emptyList(), server.conflicts())
+
+        val other = server(disk("em/other.md"))
+        other.open(ZDL, zdl())
+        assertEquals(emptyList(), other.conflicts())
+    }
+
     @Test
     fun aFixOfAnOlderTextIsNotOffered() = runTest {
         val server = server(Disk(MODEL to fence()))

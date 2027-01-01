@@ -1,11 +1,11 @@
 package io.zenwave360.lsp.core.platform
 
-import io.zenwave360.language.docs.DossierSelection
 import io.zenwave360.lsp.core.catalogue.PluginCatalogues
 import io.zenwave360.lsp.core.dossier.DossierFinder
 import io.zenwave360.lsp.core.dossier.DossierHost
 import io.zenwave360.lsp.core.dossier.DossierRequest
 import io.zenwave360.lsp.core.dossier.FileSpellings
+import io.zenwave360.lsp.core.dossier.ProjectFilesRequest
 import io.zenwave360.lsp.core.contracts.CodeAction
 import io.zenwave360.lsp.core.contracts.CompletionItem
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
@@ -20,6 +20,7 @@ import io.zenwave360.lsp.core.contracts.Diagnostic
 import io.zenwave360.lsp.core.architecture.ArchitectureConceptRef
 import io.zenwave360.lsp.core.architecture.ArchitectureConceptSearchResult
 import io.zenwave360.lsp.core.architecture.WorkspaceArchitecturePlane
+import io.zenwave360.lsp.core.resource.AbsoluteCredentials
 import io.zenwave360.lsp.core.resource.AbsoluteHttpFetch
 import io.zenwave360.lsp.core.resource.AbsoluteHttpReads
 import io.zenwave360.lsp.core.resource.AbsoluteUriNotAllowed
@@ -33,7 +34,10 @@ import io.zenwave360.lsp.core.resource.DocumentImports
 import io.zenwave360.lsp.core.resource.ZenwaveResourceService
 import io.zenwave360.lsp.core.resource.ZenwaveResourceSettings
 import io.zenwave360.lsp.core.resource.ZenwaveResources
+import io.zenwave360.lsp.core.resource.HeaderedHttpFetch
 import io.zenwave360.lsp.core.resource.platformAbsoluteHttpFetch
+import io.zenwave360.lsp.core.resource.platformHeaderedHttpFetch
+import io.zenwave360.lsp.core.resource.readOfSpec
 import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.KnownDocuments
 import io.zenwave360.lsp.core.contracts.RelatedDocuments
@@ -58,6 +62,7 @@ import io.zenwave360.lsp.core.xref.toForwardTarget
 import io.zenwave360.lsp.core.eventmodel.EventModelHost
 import io.zenwave360.lsp.core.eventmodel.EventModels
 import io.zenwave360.lsp.core.eventmodel.NavigationMapRequest
+import io.zenwave360.lsp.core.eventmodel.ProjectSourcesFinder
 import io.zenwave360.lsp.core.index.BackgroundIndexSettings
 import io.zenwave360.lsp.core.index.BackgroundReferenceIndexer
 import io.zenwave360.lsp.core.index.ClosedFileIndexing
@@ -101,7 +106,12 @@ class ZenwaveLanguageServer(
     indexSettings: BackgroundIndexSettings = BackgroundIndexSettings(),
     /** What the delay of the checks of the links is measured with. */
     timeSource: TimeSource = TimeSource.Monotonic,
+    /** As [absoluteHttp], for the addresses that may carry a credential. */
+    private val credentialHttp: HeaderedHttpFetch = platformHeaderedHttpFetch(),
 ) {
+    /** The addresses that the `spec` block of a project names, the only direct ones that a credential is asked for. */
+    private val specAddresses = mutableSetOf<String>()
+
     private val lock = PlatformReadWriteLock()
     private var resourceSettings = ZenwaveResourceSettings()
     private val parsedCache = linkedMapOf<String, DocumentCacheEntry>()
@@ -163,6 +173,8 @@ class ZenwaveLanguageServer(
 
     private val eventModelHost = object : EventModelHost {
         override val directories get() = workspaceDirectories
+
+        override val files get() = dossierHost
 
         override fun workspaceFolders() = this@ZenwaveLanguageServer.workspaceFolders
 
@@ -278,6 +290,7 @@ class ZenwaveLanguageServer(
             importRuns.remove(uri)
             shownEventModels.remove(FileUris.key(uri))
             conflictFixes.remove(FileUris.key(uri))
+            zflsOfProjects.remove(FileUris.key(uri))
         }
         eventModels.closed(uri)
         if ((mayBeEventModel(uri) || isComparedZdl(uri)) && !usesEventModels()) eventModels.clear()
@@ -318,7 +331,9 @@ class ZenwaveLanguageServer(
         }
         eventModels.changedOnDisk(changes.associate { it.uri to (it.kind != WatchedFileChangeKind.DELETED) })
         // FV-R2: what a file on disk says changed, so the open documents that link it are to be checked again (an open file is not re-read)
-        return openDocumentsLinking(changes.map { it.uri }.filter { sessionStore.get(it) == null }).distinct()
+        // A file that a `spec` block names may be there now, or not any more.
+        val projects = if (changes.all { it.kind == WatchedFileChangeKind.CHANGED }) emptyList() else sessionStore.getAll().map { it.ref.uri }.filter(ProjectSourcesFinder::isProject)
+        return (openDocumentsLinking(changes.map { it.uri }.filter { sessionStore.get(it) == null }) + projects).distinct()
     }
 
     /** Whether the reference index is still being built, and whether it is partial (`zenwave/indexStatus`). */
@@ -385,7 +400,7 @@ class ZenwaveLanguageServer(
     }
 
     /** Whether some diagnostics of the open document [uri] come from other documents: they are found by [publishDiagnosticsWithLinks]. */
-    fun hasLinkCheck(uri: String): Boolean = uri.endsWith(".zfl") || isComparedZdl(uri) || isOpenEventModel(uri)
+    fun hasLinkCheck(uri: String): Boolean = uri.endsWith(".zfl") || isComparedZdl(uri) || isOpenEventModel(uri) || ProjectSourcesFinder.isProject(uri)
 
     fun hover(uri: String, position: Position): HoverResult? =
         withEntry(uri) { entry, snapshot ->
@@ -415,7 +430,7 @@ class ZenwaveLanguageServer(
                     ?: readUnopened(dependency)?.let { DocumentSnapshot(DocumentRef(dependency, "", UNOPENED_VERSION), it) }
                 document?.let { dependency to it }
             }.toMap()
-        return module.definition(snapshot, position, entry.parsedArtifact, RelatedDocuments(related))
+        return module.definition(snapshot, position, entry.parsedArtifact, withThoseOfTheProject(uri, related))
     }
 
     /**
@@ -454,6 +469,12 @@ class ZenwaveLanguageServer(
         val snapshot = sessionStore.get(uri) ?: return
         if (!linkChecks.isLatest(uri, check)) return
         val entry = getOrBuildCacheEntry(snapshot)
+        if (ProjectSourcesFinder.isProject(uri) && !entry.eventModel) {
+            val found = eventModels.projectDiagnostics(snapshot)
+            val before = linkChecks.shown(uri)
+            linkChecks.publish(uri, check, snapshot.text, found, now = { sessionStore.get(uri)?.text }) { publish(it, before.isNotEmpty() || it.isNotEmpty()) }
+            return
+        }
         if (entry.eventModel) {
             val sources = eventModels.sources(uri)
             if (!linkChecks.isLatest(uri, check)) return
@@ -490,11 +511,24 @@ class ZenwaveLanguageServer(
     /** The documents [dependencies] name, from the editor when open and otherwise read; what cannot be reached is absent. */
     private suspend fun relatedDocuments(uri: String, dependencies: List<String>): RelatedDocuments {
         val others = dependencies.distinct().filter { it != uri }
-        return RelatedDocuments(others.mapNotNull { dependency ->
+        return withThoseOfTheProject(uri, others.mapNotNull { dependency ->
             val document = sessionStore.get(dependency)
                 ?: readUnopened(dependency)?.let { DocumentSnapshot(DocumentRef(dependency, "", UNOPENED_VERSION), it) }
             document?.let { dependency to it }
         }.toMap())
+    }
+
+    /** The open ZFLs of a project with a `spec` block: any ZDL of it may be the one of their systems. */
+    private val zflsOfProjects = mutableSetOf<String>()
+
+    /** [found], what [uri] draws on, where a ZFL has the ZDLs of its project instead of other copies of them (spec:flows/project-spec#ps-r5). */
+    private suspend fun withThoseOfTheProject(uri: String, found: Map<String, DocumentSnapshot>): RelatedDocuments {
+        if (!uri.endsWith(".zfl") || uri.startsWith(ZENWAVE_SCHEME)) return RelatedDocuments(found)
+        val instead = eventModels.zdlsInstead(uri, found.filterKeys { it.endsWith(".zdl") }.mapValues { it.value.text })
+        lock.write { if (instead == null || sessionStore.get(uri) == null) zflsOfProjects -= FileUris.key(uri) else zflsOfProjects += FileUris.key(uri) }
+        if (instead.isNullOrEmpty()) return RelatedDocuments(found)
+        val own = instead.values.associate { (zdl, text) -> zdl to (sessionStore.get(zdl) ?: DocumentSnapshot(DocumentRef(zdl, "", UNOPENED_VERSION), text)) }
+        return RelatedDocuments(found + own, instead.mapValues { it.value.first })
     }
 
     /**
@@ -507,15 +541,21 @@ class ZenwaveLanguageServer(
 
     /** Those of all of [uris]: they may be thousands, so what is the same for many is looked for once. */
     private fun openDocumentsLinking(uris: List<String>): List<String> {
-        val models = if (uris.any(eventModels::reads)) openEventModels() else emptyList()
+        val models = if (uris.any { eventModels.reads(it) || ProjectSourcesFinder.isProject(it) }) openEventModels() else emptyList()
         // A ZDL is not checked again because of itself, so two of them are enough to know.
         val changing = uris.asSequence().filter(::changesMaps).map(FileUris::key).distinct().take(2).toList()
         val zdls = if (changing.isEmpty()) emptyList() else sessionStore.getAll().map { it.ref.uri }.filter { zdl -> isComparedZdl(zdl) && changing.any { it != FileUris.key(zdl) } }
-        return models + zdls + uris.flatMap(::linking)
+        val isOfProject = uris.any { it.endsWith(".zdl") || ProjectSourcesFinder.isProject(it) }
+        val zfls = when {
+            !isOfProject -> emptyList()
+            uris.any(ProjectSourcesFinder::isProject) -> sessionStore.getAll().map { it.ref.uri }.filter { it.endsWith(".zfl") }
+            else -> lock.read { zflsOfProjects.toSet() }.mapNotNull { sessionStore.get(it)?.ref?.uri }
+        }
+        return (models + zdls + uris.flatMap(::linking) + zfls).distinct()
     }
 
     private fun changesMaps(uri: String) =
-        eventModels.reads(uri) || mayBeEventModel(uri) && (sessionStore.get(uri) == null || isOpenEventModel(uri) || eventModels.wasEventModel(uri))
+        eventModels.reads(uri) || ProjectSourcesFinder.isProject(uri) || mayBeEventModel(uri) && (sessionStore.get(uri) == null || isOpenEventModel(uri) || eventModels.wasEventModel(uri))
 
     /** The ones that link [uri], when it matters to them. */
     private fun linking(uri: String): List<String> {
@@ -581,35 +621,42 @@ class ZenwaveLanguageServer(
     }
 
     /**
-     * `zenwave/dossier` (spec:flows/dossier#dos-r24): the selection, the outline and the document of a dossier file, which may not
-     * exist yet, with the files they come from. [params] and the answer are the JSON of the request; nothing is kept of either.
+     * `zenwave/dossier` (spec:flows/dossier#dos-r42): `{document, sources}`, the dossier of an iteration or of a `project.md`, open or not,
+     * and the files it comes from. [params] and the answer are the JSON of the request; nothing is kept of either.
      *
-     * @throws InvalidRequestParamsException for malformed params, a selection that cannot be read included
-     * @throws DocumentRequestException when the request has no selection and the dossier file cannot be read
+     * @throws InvalidRequestParamsException for malformed params
+     * @throws DocumentRequestException when the document is not Markdown, or cannot be read
      */
     suspend fun dossier(params: String): String {
         val request = DossierRequest(params)
-        val uri = request.uri
-        if (!uri.substringBefore('#').endsWith(".dossier.json")) {
-            throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri is not a .dossier.json file")
-        }
-        val selection = request.selection ?: savedDossier(uri)
         val spellings = FileSpellings(workspaceDirectories)
-        val dossier = spellings.inFolder(uri)
-        val folder = DossierFinder.folderOf(dossier, workspaceFolders.map { spellings.of(it) })
-        val files = DossierFinder(dossier, folder, dossierHost, spellings).find(selection.files, request.candidates, request.since)
-        return request.answer(files, selection)
+        val uri = spellings.of(request.uri)
+        if (!uri.endsWith(".md", ignoreCase = true)) throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "${request.uri} is neither an iteration nor a project.md")
+        val openAs = sessionStore.getAll().map { it.ref.uri }.firstOrNull { spellings.of(it) == uri }
+        when (dossierHost.read(openAs ?: uri)) {
+            is ClosedRead.Text -> {}
+            ClosedRead.Missing -> throw DocumentRequestException(DocumentFailureKind.DOCUMENT_NOT_FOUND, "${request.uri} does not exist")
+            ClosedRead.Failed -> throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "${request.uri} cannot be read")
+        }
+        val folder = DossierFinder.folderOf(uri, workspaceFolders.map { spellings.of(it) })
+        return request.answer(DossierFinder(uri, folder, dossierHost, spellings).find(request.candidates, request.since, request.project))
     }
 
     /**
      * `zenwave/navigationMap` (spec:flows/navigation-map#nav-r13): `{graph, mermaid, problems}` of the event models in the folder of one
-     * of them, open or not, also when that one is gone. [params] and the answer are the JSON of the request.
+     * of them, open or not, also when that one is gone, or of the ones of a project when it is its `docs/project.md`. [params] and the answer are the JSON of the request.
      *
      * @throws InvalidRequestParamsException for malformed params
      * @throws DocumentRequestException when the document is not a file of an event model, or no event model is left in its folder
      */
     suspend fun navigationMap(params: String): String {
         val request = NavigationMapRequest(params)
+        if (ProjectSourcesFinder.isProject(request.uri)) {
+            val spellings = FileSpellings(workspaceDirectories)
+            val project = spellings.of(request.uri)
+            val folder = DossierFinder.folderOf(project, workspaceFolders.map { spellings.of(it) })
+            return request.answer(DossierFinder(project, folder, dossierHost, spellings).find(request.candidates))
+        }
         if (!mayBeEventModel(request.uri)) {
             throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "${request.uri} is not a file of an event model")
         }
@@ -618,34 +665,28 @@ class ZenwaveLanguageServer(
         return request.answer(eventModels, eventModelHost, watched)
     }
 
-    /** The selection a dossier file has; the default one when it does not exist or is empty. */
-    private suspend fun savedDossier(uri: String): DossierSelection {
-        fun unreadable(reason: String): Nothing = throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "$uri cannot be read: $reason")
-        val text = when (val read = dossierHost.read(uri)) {
-            is ClosedRead.Text -> read.text.removePrefix(DossierFinder.BOM)
-            // Not the default when the file may be there: a client would write it over what the file has.
-            ClosedRead.Missing -> if (isAbsent(uri)) "" else unreadable("it is not certain that it does not exist")
-            ClosedRead.Failed -> unreadable("it is not open and the server cannot open it")
-        }
-        if (text.isBlank()) return DossierSelection()
-        return try {
-            DossierRequest.selection(text)
-        } catch (e: IllegalArgumentException) {
-            unreadable(DossierRequest.firstLine(e))
-        }
+    /**
+     * `zenwave/projectFiles` (spec:flows/project-spec#ps-r7): `{hasSpec, title, summary, files, iterations, boards, missing, problems}` of a `docs/project.md`,
+     * open or not. [params] and the answer are the JSON of the request.
+     *
+     * @throws InvalidRequestParamsException for malformed params
+     * @throws DocumentRequestException when the document is not a `docs/project.md`, or cannot be read
+     */
+    suspend fun projectFiles(params: String): String {
+        val request = ProjectFilesRequest(params)
+        if (!ProjectSourcesFinder.isProject(request.uri)) throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "${request.uri} is not a docs/project.md")
+        return request.answer(dossierHost, FileSpellings(workspaceDirectories))
     }
 
-    /** The nearest folder above it that can be listed does not have it, or not the folder it would be in. */
-    private suspend fun isAbsent(uri: String): Boolean {
-        var path = LoaderDocumentReader.loaderLocation(uri)
-        while ('/' in path) {
-            val name = path.substringAfterLast('/')
-            val entries = workspaceDirectories.entries(path.removeSuffix(name))
-            if (entries != null) return entries.none { it.name.equals(name, ignoreCase = true) }
-            path = path.substringBeforeLast('/')
-        }
-        return false
-    }
+    /**
+     * `zenwave/specTour` (spec:flows/spec-walkthrough#walk-r14): `{project, folder, tour, sources, context?}` of a use case of a project, or
+     * of one of the files of its tour. [params] and the answer are the JSON of the request.
+     *
+     * @throws InvalidRequestParamsException for malformed params
+     * @throws DocumentRequestException when the document is no use case of a project, nor a file of the tour of one
+     */
+    suspend fun specTour(params: String): String =
+        io.zenwave360.lsp.core.dossier.SpecTourRequest(params).answer(dossierHost, FileSpellings(workspaceDirectories), workspaceFolders.toList())
 
     private val dossierHost = object : DossierHost {
         override val directories get() = workspaceDirectories
@@ -655,6 +696,10 @@ class ZenwaveLanguageServer(
         override suspend fun read(uri: String): ClosedRead = sessionStore.get(uri)?.let { ClosedRead.Text(it.text) }
             // A `@zdl` may name a `zenwave:` or an allowed `http(s)` address, read as for the other requests about a flow.
             ?: if (uri.startsWith("file:")) readClosedFile(uri) else readUnopened(uri)?.let { ClosedRead.Text(it) } ?: ClosedRead.Failed
+
+        override fun namedBySpec(uri: String) {
+            AbsoluteUriPolicy.parse(uri)?.let { lock.write { specAddresses += it.url } }
+        }
 
         override fun zdlAlternatives(uri: String, text: String): List<List<String>> {
             val snapshot = sessionStore.get(uri)
@@ -770,7 +815,7 @@ class ZenwaveLanguageServer(
             document?.let { dependency to it }
         }.toMap()
         // Not cached: the result depends on documents whose changes this entry does not track.
-        return module.hierarchy(snapshot, entry.parsedArtifact, RelatedDocuments(related))
+        return module.hierarchy(snapshot, entry.parsedArtifact, if (fromZenwave) RelatedDocuments(related) else withThoseOfTheProject(uri, related))
     }
 
     /**
@@ -835,7 +880,9 @@ class ZenwaveLanguageServer(
                 AbsoluteUriPolicy.isAbsoluteHttp(uri) -> {
                     openedProjectManifest(uri) ?: run {
                         val canonical = AbsoluteUriPolicy.parse(uri) ?: throw AbsoluteUriNotAllowed(uri, null)
-                        AbsoluteHttpReads.read(absoluteHttp, resourceSettings.allowedDomains, canonical)
+                        val mayAsk = credentials.enabled && lock.read { canonical.url in specAddresses }
+                        if (mayAsk) AbsoluteCredentials(credentials, credentialHttp).readOfSpec(resourceSettings.allowedDomains, canonical)
+                        else AbsoluteHttpReads.read(absoluteHttp, resourceSettings.allowedDomains, canonical)
                     }
                 }
                 // A file: URI whose path is an http(s) URL is not a file and is not fetched, even when the host is allowed.

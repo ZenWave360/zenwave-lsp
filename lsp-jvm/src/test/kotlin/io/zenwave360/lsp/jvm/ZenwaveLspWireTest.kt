@@ -1108,7 +1108,7 @@ class ZenwaveLspWireTest {
         root.toFile().deleteRecursively()
     }
 
-    /** DOS-R23, DOS-R24, on a copy of Arcadia whose folders have spaces and accents. The same test is in node-ipc.test.mjs. */
+    /** DOS-R23, DOS-R42, on a copy of Arcadia whose folders have spaces and accents. The same test is in node-ipc.test.mjs. */
     @Test
     fun aDossierIsFoundReadAndAnsweredFromTheFilesOnDisk() {
         val root = java.nio.file.Files.createTempDirectory("dossier espa\u00f1ol")
@@ -1117,23 +1117,27 @@ class ZenwaveLspWireTest {
         // As VS Code writes it: `file:///c%3A/...`, percent-encoded.
         fun uri(path: java.nio.file.Path) = path.toUri().toASCIIString().replace(Regex("^file:///([A-Za-z]):/")) { "file:///${it.groupValues[1].lowercase()}%3A/" }.trimEnd('/')
         request("initialize", """{"processId":null,"rootUri":null,"workspaceFolders":[{"uri":"${uri(architecture)}","name":"architecture"}],"capabilities":{}}""")
-        val file = architecture.resolve("arcadia.dossier.json")
+        java.nio.file.Files.writeString(architecture.resolve("project.md"), "# Arcadia Editions\n")
+        val file = architecture.resolve("project.md")
         val dossier = """"textDocument":{"uri":"${uri(file)}"}"""
 
-        val answer = request("zenwave/dossier", """{$dossier,"selection":{"preset":"architects"},"date":"2026-12-24"}""").asJsonObject
+        val answer = request("zenwave/dossier", """{$dossier,"date":"2026-12-24"}""").asJsonObject
         val api = "../arcadia-editions-modulith-api"
         assertEquals(
-            listOf("use-cases/place-an-order.md", "use-cases/put-a-product-on-sale.md", "business-flows/place-order-flow.zfl") +
+            listOf("project.md", "use-cases/place-an-order.md", "use-cases/put-a-product-on-sale.md", "business-flows/place-order-flow.zfl") +
                 listOf("orders-checkout", "catalog-inventory", "payments-processing", "fulfillment-shipping", "notifications-consumer", "catalog-products").map { "$api/$it-domain-model.zdl" },
             answer["sources"].asJsonArray.map { it.asJsonObject["path"].asString },
         )
         answer["sources"].asJsonArray.forEach { assertTrue(java.nio.file.Files.exists(java.nio.file.Path.of(java.net.URI(it.asJsonObject["uri"].asString))), it.toString()) }
-        assertEquals(0, answer["outline"].asJsonObject["problems"].asJsonArray.size(), answer["outline"].asJsonObject["problems"].toString())
-        assertTrue("startOrderCheckout" in answer["document"].asJsonObject["content"].asString)
+        // The use cases of the fixture do not reach every command (spec:flows/dossier#dos-r27).
+        fun problemsOf(of: com.google.gson.JsonObject) = of["document"].asJsonObject["problems"].asJsonArray.filter { it.asJsonObject["kind"].asString != "UNREACHED" }.map { it.toString() }
+        assertEquals(emptyList<String>(), problemsOf(answer))
+        val content = answer["document"].asJsonObject["content"].asString
+        assertTrue(Regex("#L\\d+ \"Command OrdersCheckoutService.startOrderCheckout\"\\)") in content)
+        assertFalse("classDiagram" in content)
 
-        val checked = request("zenwave/dossier", """{$dossier,"document":false,"action":{"check":{"id":"use-cases/place-an-order.md","checked":false}}}""").asJsonObject
-        assertFalse(checked.has("document"))
-        assertTrue(checked["selection"].asJsonObject.has("items"))
+        val exported = request("zenwave/dossier", """{$dossier,"design":{"aggregates":true}}""").asJsonObject
+        assertTrue("classDiagram" in exported["document"].asJsonObject["content"].asString)
 
         // What changed since another version, that the client read.
         val zdl = "$api/orders-checkout-domain-model.zdl"
@@ -1147,20 +1151,16 @@ class ZenwaveLspWireTest {
             })
         }
         fun compared(change: (String) -> String) =
-            request("zenwave/dossier", """{$dossier,"selection":{"preset":"architects"},"since":${since(change)}}""").asJsonObject["document"].asJsonObject["content"].asString
+            request("zenwave/dossier", """{$dossier,"since":${since(change)}}""").asJsonObject["document"].asJsonObject["content"].asString
         assertTrue(Regex("## Changes since `v1\\.0`\\s+No changes in the use cases") in compared { it })
         assertTrue("- Removed: `beginOrderCheckout`" in compared { it.replace("startOrderCheckout(", "beginOrderCheckout(") })
         assertEquals("since.files must be an array", errorOf("zenwave/dossier", """{$dossier,"since":{"label":"v1.0"}}""")["message"].asString)
 
-        java.nio.file.Files.writeString(file, "{ not json")
-        val (code, data) = requestError("zenwave/dossier", "{$dossier}")
+        val (code, data) = requestError("zenwave/dossier", """{"textDocument":{"uri":"${uri(architecture.resolve("gone.md"))}"}}""")
         assertEquals(-32803, code)
-        assertEquals("documentUnreadable", data!!.asJsonObject["kind"].asString)
-        val invalid = errorOf("zenwave/dossier", """{$dossier,"selection":{"version":2}}""")
-        assertEquals(-32602, invalid["code"].asInt)
-        assertTrue("version 2" in invalid["message"].asString, invalid.toString())
+        assertEquals("documentNotFound", data!!.asJsonObject["kind"].asString)
         assertEquals("textDocument.uri is required", errorOf("zenwave/dossier", "{}")["message"].asString)
-        assertEquals(-32602, errorOf("zenwave/dossier", """{$dossier,"selection":${"{\"items\":[".repeat(200)}${"]}".repeat(200)}}""")["code"].asInt)
+        assertEquals(-32602, errorOf("zenwave/dossier", """{$dossier,"candidates":${"[".repeat(400)}${"]".repeat(400)}}""")["code"].asInt)
 
         // A folder with `#` in its name, a link to a folder above and a link with another case.
         val windows = java.io.File.separatorChar == '\\'
@@ -1177,15 +1177,14 @@ class ZenwaveLspWireTest {
         write("flows/buy#1.zfl", zfl("BuyFlow", "../models/orders.zdl"))
         write("flows/other.zfl", zfl("OtherFlow", if (windows) "../Models/ORDERS.zdl" else "../models/orders.zdl"))
         write("models/orders.zdl", "@aggregate entity Order { code String }\nservice OrderService for (Order) { createOrder(Order) Order withEvents OrderCreated }\nevent OrderCreated { code String }\n")
-        write("a.dossier.json", "\uFEFF{\"preset\":\"architects\"}")
+        write("project.md", "\uFEFF# Odd\n")
         val loop = odd.resolve("loop")
         if (windows) assertEquals(0, ProcessBuilder("cmd", "/c", "mklink", "/J", loop.toString(), odd.toString()).redirectErrorStream(true).start().also { it.inputStream.readBytes() }.waitFor())
         else java.nio.file.Files.createSymbolicLink(loop, odd)
         try {
-            val saved = request("zenwave/dossier", """{"textDocument":{"uri":"${uri(odd.resolve("a.dossier.json"))}"},"document":false}""").asJsonObject
-            assertEquals("architects", saved["selection"].asJsonObject["preset"].asString)
-            assertEquals(listOf("flows/buy#1.zfl", "flows/other.zfl", "models/orders.zdl"), saved["sources"].asJsonArray.map { it.asJsonObject["path"].asString }.filterNot { it.startsWith("..") })
-            assertEquals(0, saved["outline"].asJsonObject["problems"].asJsonArray.size(), saved["outline"].asJsonObject["problems"].toString())
+            val saved = request("zenwave/dossier", """{"textDocument":{"uri":"${uri(odd.resolve("project.md"))}"}}""").asJsonObject
+            assertEquals(listOf("project.md", "flows/buy#1.zfl", "flows/other.zfl", "models/orders.zdl"), saved["sources"].asJsonArray.map { it.asJsonObject["path"].asString }.filterNot { it.startsWith("..") })
+            assertEquals(emptyList<String>(), problemsOf(saved))
         } finally {
             java.nio.file.Files.delete(loop)
         }

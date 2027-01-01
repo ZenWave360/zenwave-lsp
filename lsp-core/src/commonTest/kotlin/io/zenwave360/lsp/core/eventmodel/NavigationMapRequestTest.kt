@@ -69,13 +69,14 @@ class NavigationMapRequestTest {
 
     private fun ZenwaveLanguageServer.open(uri: String, text: String, languageId: String = "markdown") = open(DocumentSnapshot(DocumentRef(uri, languageId, 1), text))
 
-    private fun params(uri: String, candidates: List<String>?) = buildJsonObject {
+    private fun params(uri: String, candidates: List<String>?, only: Boolean = false) = buildJsonObject {
+        if (only) put("only", JsonPrimitive(true))
         put("textDocument", buildJsonObject { put("uri", JsonPrimitive(uri)) })
         candidates?.let { put("candidates", buildJsonArray { it.forEach { add(JsonPrimitive(it)) } }) }
     }.toString()
 
-    private suspend fun ZenwaveLanguageServer.map(uri: String = MODEL, candidates: List<String>? = null): JsonObject =
-        Json.parseToJsonElement(navigationMap(params(uri, candidates))).jsonObject
+    private suspend fun ZenwaveLanguageServer.map(uri: String = MODEL, candidates: List<String>? = null, only: Boolean = false): JsonObject =
+        Json.parseToJsonElement(navigationMap(params(uri, candidates, only))).jsonObject
 
     private fun JsonObject.list(name: String): List<JsonObject> = (getValue("graph").jsonObject.getValue(name) as JsonArray).map { it.jsonObject }
 
@@ -110,6 +111,60 @@ class NavigationMapRequestTest {
         assertTrue(answer.text("mermaid").startsWith("flowchart LR\n"))
         assertEquals(setOf("em/a%20model.md", "em/b.mmd", "em/README.md", "models/shop%20one.zdl"), disk.read.map { it.removePrefix("$KEY/") }.toSet(), "no other file is read")
         assertEquals(answer, server.map("$WS/em/b.mmd"), "it is the same from any of them")
+    }
+
+    /** spec:flows/navigation-map#nav-r22 */
+    @Test
+    fun oneFileHasAMapOfItsOwn() = runTest {
+        val server = server(Disk(MODEL to fence("Customer.Form"), "$WS/em/b.mmd" to model("Clerk.Desk"), ZDL to zdl()))
+        val answer = server.map(only = true)
+        assertEquals(listOf("Customer.Form"), answer.screens())
+        assertEquals(listOf("$KEY/em/a%20model.md"), answer.files())
+        assertEquals(listOf("Customer.Form", "Clerk.Desk"), server.map().screens())
+    }
+
+    /** spec:flows/navigation-map#nav-r22 */
+    @Test
+    fun theMapOfAProjectHasTheEventModelsOfItsSpecBlock() = runTest {
+        val project = "---\nspec:\n  - eventModels: [docs/one/*.md, docs/two/b.md, docs/gone.md]\n  - from: [../api]\n    zdl: shop.zdl\n---\n\n# Shop\n"
+        val disk = Disk(
+            "$WS/docs/project.md" to project, "$WS/docs/one/a.md" to fence("Customer.Form"), "$WS/docs/two/b.md" to fence("Clerk.Desk"), "$WS/docs/two/c.md" to fence("No.Listed"),
+            "$WS/../api/shop.zdl".replace("dise%C3%B1o/../", "") to zdl(), ZDL to zdl("buy"),
+        )
+        val answer = server(disk).map("$WS/docs/project.md")
+        assertEquals(listOf("Customer.Form", "Clerk.Desk"), answer.screens())
+        assertEquals(listOf("placeOrder", "placeOrder"), answer.inZdl(), "the ZDL is the one that the project says")
+        assertEquals(listOf("$KEY/docs/project.md"), answer.problems())
+
+        val none = assertFailsWith<DocumentRequestException> { server(Disk("$WS/docs/project.md" to "# Shop\n", MODEL to fence("Customer.Form"))).map("$WS/docs/project.md") }
+        assertEquals(DocumentFailureKind.UNSUPPORTED_DOCUMENT, none.kind)
+    }
+
+    /** spec:flows/project-spec#ps-r5 */
+    @Test
+    fun theMapOfAFileHasTheZdlsOfTheSpecBlockOfItsProject() = runTest {
+        val near = WS.replace("/dise%C3%B1o", "")
+        val project = "---\nspec:\n  - eventModels: em/*.md\n    zfl: flows/billing.zfl\n  - from: [../gone, ../api]\n    zdl: shop.zdl\n---\n\n# Shop\n"
+        // The flow names another copy of the module, nearer than the one of the block.
+        val zfl = "systems { @zdl(\"copy.zdl\") Shop { service OrderService { commands: buy } } }\nflow Billing { start Purchase { sku String } when Purchase do buy { service Shop.OrderService emits OrderPlaced } }"
+        val disk = Disk(
+            "$WS/docs/project.md" to project, MODEL to fence("Customer.Form"), "$WS/flows/billing.zfl" to zfl, "$WS/flows/copy.zdl" to zdl("buy"), "$near/api/shop.zdl" to zdl(),
+            "$WS/em/models/shop.zdl" to zdl("buy"),
+        )
+        val server = server(disk).also { it.watchesFiles = true }
+        for (only in listOf(true, false)) {
+            val answer = server.map(only = only)
+            assertEquals(listOf("placeOrder"), answer.inZdl())
+            assertEquals(emptyList(), answer.problems())
+        }
+        // Nobody tells of what is out of the workspace folders.
+        disk.texts[FileUris.key("$near/api/shop.zdl")] = zdl("other")
+        assertEquals(emptyList(), server.map().inZdl())
+        disk.texts.remove(FileUris.key("$near/api/shop.zdl"))
+        assertEquals(listOf("$KEY/docs/project.md"), server.map().problems().distinct())
+        // What the editor has of project.md goes first.
+        server.open("$WS/docs/project.md", "# Shop\n")
+        assertEquals(emptyList(), server.map().problems())
     }
 
     @Test
@@ -164,7 +219,7 @@ class NavigationMapRequestTest {
         val disk = Disk(
             MODEL to fence("Customer.Form"), "$WS/em/b.mmd" to model("Clerk.Desk"), ZDL to zdl(),
             "$WS/models/a%20broken.zdl" to zdl(id = "urn:acme:stock").replace("service OrderService for (Order) {", "service {"),
-            "$WS/flows/a%20broken.zfl" to "flow {", "$WS/models/locked.zdl" to "",
+            "$WS/flows/a%20broken.zfl" to "flow { placeOrder", "$WS/flows/of-others.zfl" to "flow { bakeBread", "$WS/models/locked.zdl" to "",
         )
         disk.onRead = { if ("locked" in it) throw IllegalStateException("EBUSY: resource busy or locked") }
         val server = server(disk)

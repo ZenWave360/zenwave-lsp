@@ -200,7 +200,7 @@ internal class ZflFlowChecks(
 
         /** The winning ZDL of each system (NAV-R9): the first location [related] reaches. Systems with none are left out. */
         private fun winningZdlUris(uri: String, model: Map<String, Any?>, related: RelatedDocuments): Map<String, String> =
-            declaredZdlLocations(uri, model).mapNotNull { (system, locations) -> locations.firstOrNull { related.get(it) != null }?.let { system to it } }.toMap()
+            declaredZdlLocations(uri, model).mapNotNull { (system, locations) -> related.winner(locations)?.let { system to it } }.toMap()
 
         private fun parseWinners(uri: String, winners: Map<String, String>, related: RelatedDocuments, cache: ZflExplorationCache): Map<String, ZdlModel> {
             val parsed = mutableMapOf<String, ZdlModel?>()

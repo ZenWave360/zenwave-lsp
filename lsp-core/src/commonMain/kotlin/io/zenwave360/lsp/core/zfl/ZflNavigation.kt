@@ -26,7 +26,7 @@ internal class ZflNavigation(
 
     /** The first location of [system] that [related] reaches: its winning ZDL (NAV-R9). */
     private fun winner(system: String, related: RelatedDocuments): String? =
-        zdlBySystem[system]?.firstOrNull { related.get(it) != null }
+        zdlBySystem[system]?.let(related::winner)
 
     /** The location named by the `@zdl("...")` string under [position], resolved against this document (any one of the list). */
     private fun zdlStringAt(position: Position): String? =

@@ -6,6 +6,7 @@ import io.zenwave360.lsp.core.contracts.DocumentRef
 import io.zenwave360.lsp.core.contracts.DocumentSnapshot
 import io.zenwave360.lsp.core.contracts.Position
 import io.zenwave360.lsp.core.contracts.Range
+import io.zenwave360.lsp.core.dossier.DossierHost
 import io.zenwave360.lsp.core.index.BackgroundIndexSettings
 import io.zenwave360.lsp.core.index.ClosedRead
 import io.zenwave360.lsp.core.index.DirectoryEntry
@@ -121,6 +122,86 @@ class EventModelDiagnosticsTest {
         }
         assertEquals(DiagnosticSeverity.INFO, severity())
         assertEquals(DiagnosticSeverity.ERROR, severity(ZDL to zdl(id = "urn:acme:other")))
+    }
+
+    private fun project(spec: String) = "---\nspec:\n$spec---\n\n# Shop\n"
+
+    /** spec:flows/project-spec#ps-r5 */
+    @Test
+    fun anEventModelIsCheckedAgainstTheZdlsOfItsProjectAndNoOther() = runTest {
+        val project = "$WS/docs/project.md"
+        val server = server(Disk(project to project("  - eventModels: docs/*.md\n    zdl: spec/shop.zdl\n"), "$WS/spec/shop.zdl" to zdl(), ZDL to zdl("old")))
+        server.open(MODEL, fence())
+        assertEquals(emptyList(), server.found())
+
+        // Another block is taken up at once.
+        val edited = project("  - eventModels: docs/*.md\n    zdl: docs/models/*.zdl\n")
+        server.open(project, edited)
+        assertEquals(listOf(MODEL), server.openDocumentsLinking(project))
+        assertEquals(listOf("em.command-missing 4:10-25"), server.found())
+
+        // One that names a file that is not there does not say that a module is missing.
+        server.change(project, project("  - eventModels: docs/*.md\n    zdl: spec/gone.zdl\n"), 2)
+        assertEquals(emptyList(), server.found())
+    }
+
+    /** spec:flows/project-spec#ps-r5 */
+    @Test
+    fun anEventModelOfTheRepositoryNextDoorIsOfTheOpenProjectThatNamesIt() = runTest {
+        val model = "file:///c%3A/my%20work/domain/em/order.md"
+        val files = arrayOf("$WS/docs/project.md" to project("  - from: ../domain\n    eventModels: em/*.md\n  - zdl: docs/models/*.zdl\n"), ZDL to zdl(), model to fence(), "file:///c%3A/my%20work/domain/.git/HEAD" to "")
+        val server = server(Disk(*files))
+        server.open(model, fence())
+        assertEquals(emptyList(), server.found(model))
+        // The block of its own repository, when that one is open too, goes first.
+        val own = "file:///c%3A/my%20work/domain"
+        val both = server(Disk(*files, "$own/docs/project.md" to project("  - zdl: own.zdl\n"), "$own/own.zdl" to zdl("buy")), WS, own)
+        both.open(model, fence())
+        assertEquals(listOf("em.command-missing 4:10-25"), both.found(model))
+    }
+
+    /** spec:flows/project-spec#ps-r3 */
+    @Test
+    fun whatIsWrongInTheBlockIsAtItsLineInProjectMd() = runTest {
+        val project = "$WS/docs/project.md"
+        val text = project("  - from: [../gone, ../other]\n    zdl: [shop.zdl, gone.zdl]\n  - eventModels: docs/*.md\n    models: a.zdl\n    openapi: api.yml\n")
+        val other = "file:///c%3A/my%20work/other/shop.zdl"
+        val server = server(Disk(project to text, other to zdl(), MODEL to fence(), "$WS/api.yml" to ""))
+        server.open(project, text)
+        assertTrue(server.hasLinkCheck(project))
+        assertEquals(listOf("spec.invalid 5:4-17", "spec.file-missing 3:20-28", "spec.format-unknown 4:17-26"), server.found(project))
+        val missing = assertNotNull(server.diagnosticsWithLinks(project)).single { it.code == "spec.file-missing" }
+        assertEquals("There is no gone.zdl in ../gone, ../other", missing.message)
+        assertEquals(DiagnosticSeverity.ERROR, missing.severity)
+        assertEquals(listOf(project), server.workspaceFilesChanged(listOf(WatchedFileChange("$WS/new.zdl", WatchedFileChangeKind.CREATED))))
+
+        server.change(project, project("  - from: [../gone, https://example.org/main]\n    zdl: gone.zdl\n"), 2)
+        assertEquals("There is no gone.zdl in ../gone, and https://example.org/main cannot be read: it is not there, it is private and the editor has no credential for it, or its domain is not in the allowed domains of the editor", server.diagnosticsWithLinks(project)!!.single().message)
+
+        // Without a block there is nothing to say, and it is said once.
+        server.change(project, "# Shop\n", 3)
+        val published = mutableListOf<List<Diagnostic>>()
+        repeat(2) { server.publishDiagnosticsWithLinks(project) { published += it } }
+        assertTrue(published.flatten().isEmpty() && published.size <= 1)
+    }
+
+    /** spec:flows/project-spec#ps-r5 */
+    @Test
+    fun aZflOfAProjectUsesItsZdlInsteadOfAnotherCopyOfTheModule() = runTest {
+        val project = "$WS/docs/project.md"
+        val zfl = "$WS/flows/billing.zfl"
+        val flow = "systems {\n  @zdl(\"copy.zdl\")\n  Shop { service OrderService { commands: placeOrder } }\n}\nflow Billing {\n  start Purchase { sku String }\n  when Purchase do placeOrder { service Shop.OrderService emits OrderPlaced }\n}\n"
+        val block = project("  - zfl: flows/*.zfl\n    zdl: spec/shop.zdl\n")
+        val server = server(Disk(project to block, zfl to flow, "$WS/flows/copy.zdl" to zdl(), "$WS/spec/shop.zdl" to zdl()))
+        server.open(zfl, flow, "zfl")
+        suspend fun at(line: Int, name: String) = server.definitionReading(zfl, Position(line, flow.lines()[line].indexOf(name) + 1)).map { FileUris.key(it.uri).substringAfter("/shop/") }
+        assertEquals(listOf("spec/shop.zdl"), at(6, "placeOrder"))
+        assertEquals(listOf("flows/copy.zdl"), at(1, "copy.zdl"), "the text of the @zdl opens the file that it names")
+        assertEquals(listOf(zfl), server.openDocumentsLinking("$WS/spec/shop.zdl"))
+
+        server.open(project, "# Shop\n")
+        assertEquals(listOf(zfl), server.openDocumentsLinking(project))
+        assertEquals(listOf("flows/copy.zdl"), at(6, "placeOrder"))
     }
 
     @Test
@@ -415,6 +496,12 @@ class EventModelDiagnosticsTest {
     private fun eventModels(disk: Disk, maxFoldersOutside: Int, log: (String) -> Unit = {}) = EventModels(
         object : EventModelHost {
             override val directories = disk
+            override val files = object : DossierHost {
+                override val directories = disk
+                override fun openDocuments() = emptyList<String>()
+                override suspend fun read(uri: String) = ClosedRead.Text(disk.read(uri))
+                override fun zdlAlternatives(uri: String, text: String) = emptyList<List<String>>()
+            }
             override fun workspaceFolders() = emptyList<String>()
             override fun openDocuments() = emptyList<DocumentSnapshot>()
             override suspend fun read(uri: String) = ClosedRead.Text(disk.read(uri))

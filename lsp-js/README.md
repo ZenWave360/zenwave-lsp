@@ -73,8 +73,10 @@ hover, definition, references, document symbols and formatting. `capabilities.ex
 | `zenwave/flowTrace` | `{ textDocument: { uri }, flow?: string, start?: string, finding?: { check: string, line: number, subject?: string }, stateId?: string, semantics?, checks? }` | `{ mermaid, start, trace }`: a Mermaid `sequenceDiagram` (FX-R12) and its steps (as the `trace` of FX-R7). With `finding` (a finding of the result of `zenwave/flowExploration`: its `check` and `range.line`, and `subject` when several share them) it is the finding's trace with the last step marked with the check; with `stateId` (a node of the state graph) it is the shortest trace to that state, unmarked. Exactly one of the two. `flow` is needed when the document has several flows, `start` when the flow has several starts. `semantics` and `checks` are those of `zenwave/flowExploration`; a request with the same document version, ZDLs, flow, semantics and checks as the last check reuses its exploration instead of exploring again. `-32602` for an unknown finding or state, a finding with no trace, both or neither given, or a malformed param |
 | `textDocument/inlayHint` (standard LSP, `inlayHintProvider`) | `{ textDocument: { uri }, range }` | for a ZFL, `may fail: A, B` at the end of each `call … returns` line that is not async, the errors of the union its ZDL method declares (ZFL-X6), one hint per line: `[{ position, label, tooltip, paddingLeft }]` |
 | `zenwave/flowWalk` | `{ textDocument: { uri }, flow?: string }` | The walk of a flow over the lifecycles of its view (FV-R4, FV-R5), for FV-R8 and FV-R9: `{ flow, variants: [{ variantId, title, failing, findings, boundReached }], endLines: [{ line, outcome, members: [{ member, expected, atRest, reachesExpected, failingVariants }] }] }`. `variantId` is the EF-R25 variant id of `zenwave/eventFlowViews`, `line` is 1-based, a finding is `{ check, severity, message, line, member, command, states }`. A flow without a view has no variants and no end lines. `flow` is needed when the document has several flows; the ZDLs and the reuse of the last check are those of `zenwave/flowExploration`. `-32602` for an unknown flow or a malformed param |
-| `zenwave/dossier` | `{ textDocument: { uri }, selection?, action?: { check: { id, checked } } \| { full: { id, full } } \| { preset }, title?: string, date?: string, versions?: { repository, tag?, commit?, uncommitted? }[], document?: boolean, candidates?: string[], since?: { label, files: { path, text }[], missing?: string[] } }` | The dossier of a `*.dossier.json` file (DOS-R24), which may not exist yet: `{ selection, outline: { parts, problems }, document?: { content, problems }, sources: { path, uri, kind }[] }`, the shapes of `dsl-docs`. `selection` is the one after `action`; the server keeps nothing. See below |
-| `zenwave/navigationMap` | `{ textDocument: { uri }, candidates?: string[] }` | The navigation map (NAV-R13) of the event models in the folder of one of them, open or not: `{ graph, mermaid, problems: { file, message }[] }`. `graph` is `{ screens, actions, views, edges, unused, findings, files }`, the JSON of `dsl-eventmodeling`. See below |
+| `zenwave/dossier` | `{ textDocument: { uri }, project?: uri, design?: { aggregates?, commands?, events?, apis? }, title?: string, date?: string, versions?: { repository, tag?, commit?, uncommitted? }[], candidates?: string[], since?: { label, files: { path, text }[], missing?: string[] } }` | The dossier of an iteration or of a `project.md` (DOS-R42): `{ document: { content, problems }, sources: { path, uri, kind }[] }`. The server keeps nothing. See below |
+| `zenwave/navigationMap` | `{ textDocument: { uri }, candidates?: string[], only?: boolean }` | The navigation map (NAV-R13) of the event models in the folder of one of them, open or not: `{ graph, mermaid, problems: { file, message }[] }`. `graph` is `{ screens, actions, views, edges, unused, findings, files }`, the JSON of `dsl-eventmodeling`. See below |
+| `zenwave/projectFiles` | `{ textDocument: { uri }, candidates?: string[] }` | The files that the `spec` block of a `docs/project.md` names (PS-R7), open or not: `{ hasSpec, title, summary, files: { kind, path, uri, title, from? }[], missing: { kind, path, line, tried }[], problems: { line, message }[] }`. `kind` is the key of the block, `path` is relative to the repository, and `from` is the place that has the file when it is not the repository |
+| `zenwave/specTour` | `{ textDocument: { uri }, candidates?: string[], context?: boolean }` | The Spec Tour (WALK-R14) of a use case of a project, asked for with it or with a file of its tour: `{ project, folder, tour, sources: { path, uri }[], context?: { text, version } }`. `tour` is the `SpecTour` of `dsl-docs`, whose paths are those of `sources`; without files its `stories` are empty. `folder` is where its files are or go, and `context` is what the authors of a tour read |
 
 Architecture manifests use `artifacts`, `docs`, and `consumers` grouping kinds; resource entries use the non-colliding
 `artifact` or `doc` kind, with the manifest artifact type or docs key in `uiHints.type` or `uiHints.key`. Consumer entries
@@ -126,36 +128,36 @@ text that it was worked out for.
 
 ### Dossier
 
-Without `selection`, `zenwave/dossier` uses the text of the dossier file, open or on disk, and the default one when the file does not
-exist or is empty. `document: false` skips the Markdown. The server finds the files (DOS-R23): in the workspace folder that holds the
-dossier file every `.zfl`, the `.md` of a `use-cases/` folder beside a folder with a `.zfl`, every `GLOSSARY.md` and `docs/adr/*.md`,
-skipping dot-directories, `node_modules`, `target`, `build` and `dist`; the ZDLs that the flows and the use cases name, also outside
-that folder; and `selection.files`. A document open in the editor goes before the file, and counts as found when it was never saved.
-Only `.zfl`, `.zdl` and `.md` files are read. A link to a folder is not followed.
+`textDocument` is a `project.md`, for the whole project, or an iteration, for what its use cases reach. `design` adds the annex of an
+export (DOS-R37), with the aggregates unless `aggregates` is `false`.
 
-At most 2000 folders are looked at and 500 files read, and as many of `since`; past any, `outline.problems` says so. The files of
-`selection.files` are read first, then the use cases and what they link, each flow with its models, the glossary and the ADRs. A dossier file outside every workspace
-folder has only the files of its own folder, without the folders inside it, the `.md` of the `use-cases/` beside that folder when it has a
-`.zfl`, what they name, and `selection.files`. Where the file system does not tell `A` from `a`, a file has the path it has on disk,
-whatever its links say.
+The files are those of the `spec` block of the project (DOS-R41): `project`, or the nearest `docs/project.md` above an iteration. Without a
+block they are found in the workspace folder that holds the document (DOS-R23): every `.zfl`, the `.md` of a `use-cases/` folder beside a
+folder with a `.zfl`, every `GLOSSARY.md` and `docs/adr/*.md`, skipping dot-directories, `node_modules`, `target`, `build` and `dist`; and
+the ZDLs that the flows and the use cases name, also outside that folder. An iteration has the use cases that it links to, and the contract
+beside it. A document open in the editor goes before the file, and counts as found when it was never saved. Only `.zfl`, `.zdl` and `.md`
+files are read. A link to a folder is not followed.
 
-`path` is relative to the folder of the dossier file, with `/`, and starts the ids of the elements: `business-flows/buy.zfl#BuyFlow`.
+At most 2000 folders are looked at and 500 files read, and as many of `since`; past any, `document.problems` says so. The use cases and what
+they link are read first, then each flow with its models, the glossary and the ADRs. Without a block, a document outside every workspace
+folder has only what it links to. Where the file system does not tell `A` from `a`, a file has the path it has on disk, whatever its links
+say.
 
-The marks of the selection (`new`, `byHand` and `stale` of an item, `ordered`) are written by the server; send them back as they came.
-Leave `new` out of the file when saving it: from then on nothing is new.
+`path` is relative to the folder of the document, with `/`. The links of the Markdown are from that folder too. A link to an element has a
+title with its kind and its name, `"Command OrderService.createOrder"`; no other link has one.
 
-The worker, and any scheme but `file:`, has no folders to list and no files to read: there a dossier has the documents that are open,
-and `outline.problems` says so. A client that looks for the files itself opens them and sends their URIs in `candidates`, which are
-taken instead of listing the folders.
+The worker, and any scheme but `file:`, has no folders to list and no files to read: there a dossier has the documents that are open. A
+client that looks for the files itself opens them, `docs/project.md` included, and sends their URIs in `candidates`, which are taken instead
+of listing the folders.
 
 `since: { label, files: [{ path, text }], missing?: [path] }` is another version to compare with (DOS-R14): the text that the use cases,
 flows and ZDLs of the dossier had then, by the `path` they have in `sources`, or would have had when they were deleted since. A present
 file that is in neither `files` nor `missing` is new. `missing` are those whose old text is not known, as in a repository without that
-tag. The document then starts with what changed, and the nodes of the outline have `change`: `NEW` or `CHANGED`. The server reads no
+tag. The document then starts with what changed. The server reads no
 git and keeps nothing: the client sends `since` in each request.
 
-Malformed params, a `selection` that cannot be read included, are `-32602` with the reason. A dossier file that cannot be read is
-`-32803` `documentUnreadable`, and one with another extension `unsupportedDocument`.
+Malformed params are `-32602` with the reason. A document that does not exist is `-32803` `documentNotFound`, one that cannot be read
+`documentUnreadable`, and one that is not Markdown `unsupportedDocument`.
 
 ### Navigation map
 
