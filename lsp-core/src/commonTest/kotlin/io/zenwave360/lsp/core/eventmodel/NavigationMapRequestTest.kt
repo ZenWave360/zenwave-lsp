@@ -219,7 +219,7 @@ class NavigationMapRequestTest {
         val disk = Disk(
             MODEL to fence("Customer.Form"), "$WS/em/b.mmd" to model("Clerk.Desk"), ZDL to zdl(),
             "$WS/models/a%20broken.zdl" to zdl(id = "urn:acme:stock").replace("service OrderService for (Order) {", "service {"),
-            "$WS/flows/a%20broken.zfl" to "flow {", "$WS/models/locked.zdl" to "",
+            "$WS/flows/a%20broken.zfl" to "flow { placeOrder", "$WS/flows/of-others.zfl" to "flow { bakeBread", "$WS/models/locked.zdl" to "",
         )
         disk.onRead = { if ("locked" in it) throw IllegalStateException("EBUSY: resource busy or locked") }
         val server = server(disk)
