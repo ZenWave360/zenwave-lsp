@@ -1464,7 +1464,7 @@ describe('Plugin catalogue (MP-R16) over Node IPC', { timeout: 120_000 }, () => 
   });
 });
 
-describe('zenwave/dossier (DOS-R23, DOS-R24) over Node IPC', { timeout: 120_000 }, () => {
+describe('zenwave/dossier (DOS-R23, DOS-R42) over Node IPC', { timeout: 120_000 }, () => {
   let server;
   let root;
 
@@ -1472,6 +1472,7 @@ describe('zenwave/dossier (DOS-R23, DOS-R24) over Node IPC', { timeout: 120_000 
     // A copy of Arcadia whose folders have spaces and accents. The same test is in ZenwaveLspWireTest.
     root = mkdtempSync(join(tmpdir(), 'dossier español '));
     cpSync(new URL('./fixtures/arcadia-dossier', import.meta.url), root, { recursive: true });
+    writeFileSync(join(root, 'arcadia-editions-architecture/project.md'), '# Arcadia Editions\n');
     server = startServer(['--node-ipc']);
     await server.connection.sendRequest('initialize', {
       processId: process.pid, rootUri: null, capabilities: {},
@@ -1487,41 +1488,45 @@ describe('zenwave/dossier (DOS-R23, DOS-R24) over Node IPC', { timeout: 120_000 
 
   // As VS Code writes it: `file:///c%3A/...`, percent-encoded.
   const uri = (path) => pathToFileURL(join(root, path)).href.replace(/^file:\/\/\/([A-Za-z]):/, (_, drive) => `file:///${drive.toLowerCase()}%3A`);
-  const file = 'arcadia-editions-architecture/arcadia.dossier.json';
+  const file = 'arcadia-editions-architecture/project.md';
   const ask = (params) => server.connection.sendRequest('zenwave/dossier', { textDocument: { uri: uri(file) }, ...params });
 
-  test('finds the files, answers each action and keeps nothing', async () => {
-    const answer = await ask({ selection: { preset: 'architects' }, date: '2026-12-24' });
+  test('finds the files and writes the document, with the annex of an export', async () => {
+    const answer = await ask({ date: '2026-12-24' });
     const api = ['orders-checkout', 'catalog-inventory', 'payments-processing', 'fulfillment-shipping', 'notifications-consumer', 'catalog-products'];
     assert.deepEqual(answer.sources.map((source) => source.path), [
-      'use-cases/place-an-order.md', 'use-cases/put-a-product-on-sale.md', 'business-flows/place-order-flow.zfl',
+      'project.md', 'use-cases/place-an-order.md', 'use-cases/put-a-product-on-sale.md', 'business-flows/place-order-flow.zfl',
       ...api.map((name) => `../arcadia-editions-modulith-api/${name}-domain-model.zdl`),
     ]);
     for (const source of answer.sources) assert.ok(existsSync(fileURLToPath(source.uri)), source.uri);
-    assert.deepEqual(answer.outline.problems.filter(({ kind }) => kind !== 'UNREACHED'), []);
-    assert.ok(answer.document.content.includes('startOrderCheckout'));
+    assert.deepEqual(answer.document.problems.filter(({ kind }) => kind !== 'UNREACHED'), []);
+    assert.match(answer.document.content, /\[`startOrderCheckout`\]\([^)]+#L\d+ "Command OrdersCheckoutService\.startOrderCheckout"\)/);
+    assert.ok(!answer.document.content.includes('classDiagram'));
+    assert.ok((await ask({ design: {} })).document.content.includes('classDiagram'));
+  });
 
-    const id = 'use-cases/place-an-order.md';
-    const checked = await ask({ document: false, action: { check: { id, checked: false } } });
-    assert.ok(!('document' in checked));
-    const useCase = (result) => result.outline.parts.find((part) => part.id === 'useCases').children.find((node) => node.id === id);
-    assert.equal(useCase(checked).checked, false);
-    assert.equal(useCase(await ask({ document: false })).checked, true, 'the file does not exist: the default');
-    assert.equal(useCase(await ask({ document: false, selection: checked.selection })).checked, false);
+  test('the dossier of an iteration has only its use cases', async () => {
+    const iteration = 'arcadia-editions-architecture/docs/iterations/01/iteration.md';
+    mkdirSync(join(root, iteration, '..'), { recursive: true });
+    writeFileSync(join(root, iteration), '# 01\n\n- **Goal:** sell\n\n## Use cases\n\n- [Sale](../../../use-cases/put-a-product-on-sale.md)\n');
+    const answer = await server.connection.sendRequest('zenwave/dossier', { textDocument: { uri: uri(iteration) } });
+    assert.deepEqual(answer.sources.map(({ path }) => path).slice(0, 2), ['iteration.md', '../../../use-cases/put-a-product-on-sale.md']);
+    assert.ok(!answer.document.content.includes('startOrderCheckout'));
+    rmSync(join(root, iteration));
   });
 
   // The same test is in ZenwaveLspWireTest.
   test('it says what changed since another version, that the client read', async () => {
-    const answer = await ask({ selection: { preset: 'architects' } });
+    const answer = await ask();
     const files = answer.sources.map(({ path, uri }) => ({ path, text: readFileSync(fileURLToPath(uri), 'utf8') }));
-    const compared = (more) => ask({ selection: { preset: 'architects' }, since: { label: 'v1.0', ...more } });
+    const compared = (more) => ask({ since: { label: 'v1.0', ...more } });
     const same = await compared({ files });
     assert.match(same.document.content, /## Changes since `v1\.0`\s+No changes in the use cases/);
     const zdl = '../arcadia-editions-modulith-api/orders-checkout-domain-model.zdl';
     const old = files.map((file) => (file.path === zdl ? { ...file, text: file.text.replace('startOrderCheckout(', 'beginOrderCheckout(') } : file));
     const changed = await compared({ files: old });
     assert.match(changed.document.content, /- Removed: `beginOrderCheckout`/);
-    assert.ok(JSON.stringify(changed.outline).includes('"change":"NEW"'));
+    assert.ok(changed.document.content.includes('(**New**)'));
     const missing = await compared({ files: files.filter((file) => file.path !== zdl), missing: [zdl] });
     assert.ok(missing.document.content.includes(`there is no \`v1.0\` for: \`${zdl}\``));
     const invalid = await requestFailure(server, 'zenwave/dossier', { textDocument: { uri: uri(file) }, since: { label: 'v1.0' } });
@@ -1534,21 +1539,18 @@ describe('zenwave/dossier (DOS-R23, DOS-R24) over Node IPC', { timeout: 120_000 
     await server.connection.sendNotification('textDocument/didOpen', {
       textDocument: { uri: added, languageId: 'markdown', version: 1, text: '# A new one\n' },
     });
-    assert.ok((await ask({ document: false })).sources.some((source) => source.path === 'use-cases/a new one.md'));
+    assert.ok((await ask()).sources.some((source) => source.path === 'use-cases/a new one.md'));
     await server.connection.sendNotification('textDocument/didClose', { textDocument: { uri: added } });
-    assert.ok(!(await ask({ document: false })).sources.some((source) => source.path === 'use-cases/a new one.md'));
+    assert.ok(!(await ask()).sources.some((source) => source.path === 'use-cases/a new one.md'));
   });
 
-  test('a file or a selection that cannot be read is an error with its reason', async () => {
-    writeFileSync(join(root, file), '{ not json');
-    const unreadable = await requestFailure(server, 'zenwave/dossier', { textDocument: { uri: uri(file) } });
-    assert.equal(unreadable.code, REQUEST_FAILED);
-    assert.equal(unreadable.data.kind, 'documentUnreadable');
-    const invalid = await requestFailure(server, 'zenwave/dossier', { textDocument: { uri: uri(file) }, selection: { version: 2 } });
-    assert.equal(invalid.code, INVALID_PARAMS);
-    assert.match(invalid.message, /version 2/);
-    assert.equal((await requestFailure(server, 'zenwave/dossier', {})).message, 'textDocument.uri is required');
-    const deep = await requestFailure(server, 'zenwave/dossier', { textDocument: { uri: uri(file) }, selection: JSON.parse('{"items":['.repeat(1500) + ']}'.repeat(1500)) });
+  test('a document that cannot be read is an error with its reason', async () => {
+    const failure = (params) => requestFailure(server, 'zenwave/dossier', params);
+    const gone = await failure({ textDocument: { uri: uri('arcadia-editions-architecture/gone.md') } });
+    assert.equal(gone.code, REQUEST_FAILED);
+    assert.equal(gone.data.kind, 'documentNotFound');
+    assert.equal((await failure({})).message, 'textDocument.uri is required');
+    const deep = await failure({ textDocument: { uri: uri(file) }, candidates: JSON.parse('['.repeat(1500) + ']'.repeat(1500)) });
     assert.equal(deep.code, INVALID_PARAMS);
     assert.match(deep.message, /more than 200 levels/);
   });
@@ -1566,21 +1568,21 @@ describe('zenwave/dossier (DOS-R23, DOS-R24) over Node IPC', { timeout: 120_000 
     write(`${ws}/flows/other.zfl`, zfl(windows ? '../Models/ORDERS.zdl' : '../models/orders.zdl').replace('BuyFlow', 'OtherFlow'));
     write(`${ws}/models/orders.zdl`, '@aggregate entity Order { code String }\nservice OrderService for (Order) { createOrder(Order) Order withEvents OrderCreated }\nevent OrderCreated { code String }\n');
     write(`${ws}/secret.txt`, 'secret');
-    write(`${ws}/a.dossier.json`, '\uFEFF{"preset":"architects"}');
+    write(`${ws}/project.md`, '\uFEFF---\nspec:\n  - zfl: flows/*.zfl\n---\n');
     symlinkSync(join(root, ws), join(root, ws, 'loop'), 'junction');
-    const there = (name, params) => server.connection.sendRequest('zenwave/dossier', { textDocument: { uri: uri(`${ws}/${name}`) }, document: false, ...params });
+    const there = (name, params) => server.connection.sendRequest('zenwave/dossier', { textDocument: { uri: uri(`${ws}/${name}`) }, ...params });
     const paths = (answer) => answer.sources.map((source) => source.path).filter((path) => !path.startsWith('..'));
 
-    const saved = await there('a.dossier.json');
-    assert.equal(saved.selection.preset, 'architects');
-    assert.deepEqual(paths(saved), ['flows/buy#1.zfl', 'flows/other.zfl', 'models/orders.zdl']);
-    assert.deepEqual(saved.outline.problems.filter(({ kind }) => kind !== 'UNREACHED'), []);
-    assert.equal((await there('new.dossier.json')).selection.preset, 'stakeholders');
-    const secret = await there('a.dossier.json', { selection: { files: ['secret.txt#a.md'] } });
-    assert.deepEqual(secret.outline.problems.filter(({ kind }) => kind !== 'UNREACHED').map((problem) => problem.message), ['the file does not exist']);
+    const own = await there('project.md');
+    assert.deepEqual(paths(own), ['project.md', 'flows/buy#1.zfl', 'flows/other.zfl', 'models/orders.zdl']);
+    assert.deepEqual(own.document.problems.filter(({ kind }) => kind !== 'UNREACHED'), []);
+    write(`${ws}/project.md`, '# By convention\n');
+    assert.deepEqual(paths(await there('project.md')), paths(own));
+    write(`${ws}/project.md`, '---\nspec:\n  - zdl: secret.txt#a.zdl\n---\n');
+    assert.ok(!JSON.stringify(await there('project.md')).includes('"secret"'));
     if (windows) {
-      const other = await server.connection.sendRequest('zenwave/dossier', { textDocument: { uri: uri(`${ws}/new.dossier.json`).replace('arcadia-editions-architecture', 'Arcadia-Editions-Architecture') } });
-      assert.deepEqual(paths(other), paths(saved));
+      const other = await server.connection.sendRequest('zenwave/dossier', { textDocument: { uri: uri(`${ws}/project.md`).replace('arcadia-editions-architecture', 'Arcadia-Editions-Architecture') } });
+      assert.deepEqual(paths(other), ['project.md']);
     }
     rmSync(join(root, ws), { recursive: true, force: true });
   });

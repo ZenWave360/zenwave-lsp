@@ -155,10 +155,9 @@ interface ZenwaveCustomRequests {
     fun flowWalk(request: FlowWalkRequest): CompletableFuture<JsonElement>
 
     /**
-     * The dossier of a `*.dossier.json` file, which may not exist yet (spec:flows/dossier#dos-r24): `{selection, outline, document?,
-     * sources: [{path, uri, kind}]}`. Params `{textDocument, selection?, action?: {check: {id, checked}} | {full: {id, full}} | {preset},
-     * title?, date?, versions?, document?, candidates?}`. A -32602 error for malformed params, with the reason, and a -32803 one when
-     * the text of the file, used without `selection`, cannot be read.
+     * The dossier of an iteration or of a `project.md` (spec:flows/dossier#dos-r42): `{document: {content, problems}, sources: [{path, uri,
+     * kind}]}`. Params `{textDocument, project?, design?: {aggregates, commands, events, apis}, title?, date?, versions?, candidates?,
+     * since?}`. A -32602 error for malformed params, with the reason, and a -32803 one when the document cannot be read.
      */
     @JsonRequest("zenwave/dossier")
     fun dossier(params: JsonElement?): CompletableFuture<JsonElement>

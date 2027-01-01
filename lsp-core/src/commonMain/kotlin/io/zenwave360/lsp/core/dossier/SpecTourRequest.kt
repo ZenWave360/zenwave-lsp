@@ -62,7 +62,7 @@ internal class SpecTourRequest(params: String) {
         val docs = generateSequence(Place.of(asked).parent) { if (it.segments.isEmpty()) null else it.parent }.map { if (it.segments.lastOrNull() == DOCS) it else it.child(DOCS) }.firstOrNull { text(it.child(PROJECT)) != null }
             ?: throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri is of no project: no folder above it has a docs/project.md")
         val project = uriOf(docs.child(PROJECT))
-        val found = DossierFinder(project, DossierFinder.folderOf(project, workspaceFolders.map { spellings.of(it) }), host, spellings).find(emptyList(), candidates, null, from = PROJECT)
+        val found = DossierFinder(project, DossierFinder.folderOf(project, workspaceFolders.map { spellings.of(it) }), host, spellings).find(candidates)
 
         // By convention a folder of `docs/iterations` is one, also before its file is written.
         val spec = text(docs.child(PROJECT))?.let(ProjectSpec::read)

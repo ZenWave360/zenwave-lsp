@@ -134,8 +134,8 @@ class SpecCredentialsTest {
         val flow = "systems {\n  @zdl(\"$address\")\n  Orders { service OrderService { commands: placeOrder } }\n}\nflow Buy {\n  start Purchase { sku String }\n  when Purchase do placeOrder { service Orders.OrderService }\n}\n"
         val net = isPrivate(401)
         val asked = Asked(mapOf(raw to token()))
-        val server = server(net, asked, "  - zfl: flows/buy.zfl\n", files = mapOf(zfl to flow, "file:///ws/shop/shop.dossier.json" to "{}"))
-        server.dossier("""{"textDocument":{"uri":"file:///ws/shop/shop.dossier.json"},"selection":{"from":"docs/project.md"},"candidates":["$zfl","$project"]}""")
+        val server = server(net, asked, "  - zfl: flows/buy.zfl\n", files = mapOf(zfl to flow))
+        server.dossier("""{"textDocument":{"uri":"$project"},"candidates":["$zfl","$project"]}""")
         assertEquals(setOf(address to emptyMap()), net.sent.toSet())
         assertEquals(emptyList(), asked.requests)
     }

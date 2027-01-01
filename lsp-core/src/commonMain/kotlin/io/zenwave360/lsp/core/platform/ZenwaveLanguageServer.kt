@@ -1,6 +1,5 @@
 package io.zenwave360.lsp.core.platform
 
-import io.zenwave360.language.docs.DossierSelection
 import io.zenwave360.lsp.core.catalogue.PluginCatalogues
 import io.zenwave360.lsp.core.dossier.DossierFinder
 import io.zenwave360.lsp.core.dossier.DossierHost
@@ -622,24 +621,25 @@ class ZenwaveLanguageServer(
     }
 
     /**
-     * `zenwave/dossier` (spec:flows/dossier#dos-r24): the selection, the outline and the document of a dossier file, which may not
-     * exist yet, with the files they come from. [params] and the answer are the JSON of the request; nothing is kept of either.
+     * `zenwave/dossier` (spec:flows/dossier#dos-r42): `{document, sources}`, the dossier of an iteration or of a `project.md`, open or not,
+     * and the files it comes from. [params] and the answer are the JSON of the request; nothing is kept of either.
      *
-     * @throws InvalidRequestParamsException for malformed params, a selection that cannot be read included
-     * @throws DocumentRequestException when the request has no selection and the dossier file cannot be read
+     * @throws InvalidRequestParamsException for malformed params
+     * @throws DocumentRequestException when the document is not Markdown, or cannot be read
      */
     suspend fun dossier(params: String): String {
         val request = DossierRequest(params)
-        val uri = request.uri
-        if (!uri.substringBefore('#').endsWith(".dossier.json")) {
-            throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "$uri is not a .dossier.json file")
-        }
-        val selection = request.selection ?: savedDossier(uri)
         val spellings = FileSpellings(workspaceDirectories)
-        val dossier = spellings.inFolder(uri)
-        val folder = DossierFinder.folderOf(dossier, workspaceFolders.map { spellings.of(it) })
-        val files = DossierFinder(dossier, folder, dossierHost, spellings).find(selection.files, request.candidates, request.since, selection.from)
-        return request.answer(files, selection)
+        val uri = spellings.of(request.uri)
+        if (!uri.endsWith(".md", ignoreCase = true)) throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "${request.uri} is neither an iteration nor a project.md")
+        val openAs = sessionStore.getAll().map { it.ref.uri }.firstOrNull { spellings.of(it) == uri }
+        when (dossierHost.read(openAs ?: uri)) {
+            is ClosedRead.Text -> {}
+            ClosedRead.Missing -> throw DocumentRequestException(DocumentFailureKind.DOCUMENT_NOT_FOUND, "${request.uri} does not exist")
+            ClosedRead.Failed -> throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "${request.uri} cannot be read")
+        }
+        val folder = DossierFinder.folderOf(uri, workspaceFolders.map { spellings.of(it) })
+        return request.answer(DossierFinder(uri, folder, dossierHost, spellings).find(request.candidates, request.since, request.project))
     }
 
     /**
@@ -655,7 +655,7 @@ class ZenwaveLanguageServer(
             val spellings = FileSpellings(workspaceDirectories)
             val project = spellings.of(request.uri)
             val folder = DossierFinder.folderOf(project, workspaceFolders.map { spellings.of(it) })
-            return request.answer(DossierFinder(project, folder, dossierHost, spellings).find(emptyList(), request.candidates, null, from = "project.md"))
+            return request.answer(DossierFinder(project, folder, dossierHost, spellings).find(request.candidates))
         }
         if (!mayBeEventModel(request.uri)) {
             throw DocumentRequestException(DocumentFailureKind.UNSUPPORTED_DOCUMENT, "${request.uri} is not a file of an event model")
@@ -687,35 +687,6 @@ class ZenwaveLanguageServer(
      */
     suspend fun specTour(params: String): String =
         io.zenwave360.lsp.core.dossier.SpecTourRequest(params).answer(dossierHost, FileSpellings(workspaceDirectories), workspaceFolders.toList())
-
-    /** The selection a dossier file has; the default one when it does not exist or is empty. */
-    private suspend fun savedDossier(uri: String): DossierSelection {
-        fun unreadable(reason: String): Nothing = throw DocumentRequestException(DocumentFailureKind.DOCUMENT_UNREADABLE, "$uri cannot be read: $reason")
-        val text = when (val read = dossierHost.read(uri)) {
-            is ClosedRead.Text -> read.text.removePrefix(DossierFinder.BOM)
-            // Not the default when the file may be there: a client would write it over what the file has.
-            ClosedRead.Missing -> if (isAbsent(uri)) "" else unreadable("it is not certain that it does not exist")
-            ClosedRead.Failed -> unreadable("it is not open and the server cannot open it")
-        }
-        if (text.isBlank()) return DossierSelection()
-        return try {
-            DossierRequest.selection(text)
-        } catch (e: IllegalArgumentException) {
-            unreadable(DossierRequest.firstLine(e))
-        }
-    }
-
-    /** The nearest folder above it that can be listed does not have it, or not the folder it would be in. */
-    private suspend fun isAbsent(uri: String): Boolean {
-        var path = LoaderDocumentReader.loaderLocation(uri)
-        while ('/' in path) {
-            val name = path.substringAfterLast('/')
-            val entries = workspaceDirectories.entries(path.removeSuffix(name))
-            if (entries != null) return entries.none { it.name.equals(name, ignoreCase = true) }
-            path = path.substringBeforeLast('/')
-        }
-        return false
-    }
 
     private val dossierHost = object : DossierHost {
         override val directories get() = workspaceDirectories

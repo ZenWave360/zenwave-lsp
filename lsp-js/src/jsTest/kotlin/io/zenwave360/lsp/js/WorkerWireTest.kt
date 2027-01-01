@@ -403,23 +403,24 @@ class WorkerWireTest {
     fun aDossierHasTheOpenDocumentsWhenThereIsNoFileSystem(): Promise<Unit> {
         val client = WorkerClient("/base/kotlin/lsp-js-package/dist/browser/zenwave-lsp-worker.js")
         val root = "vscode-vfs://github/shop/models"
-        fun params(more: Pair<String, Any?>) = jsonObject("textDocument" to jsonObject("uri" to "$root/a.dossier.json"), more)
+        fun params(name: String) = jsonObject("textDocument" to jsonObject("uri" to "$root/$name"))
         return client.request("initialize", jsonObject("processId" to null, "rootUri" to root, "capabilities" to jsonObject())).then { _: dynamic ->
             client.notify("initialized", jsonObject())
+            client.notify("textDocument/didOpen", textDocumentItem("$root/project.md", "markdown", 1, "# Shop\n"))
             client.notify("textDocument/didOpen", textDocumentItem("$root/flows/buy.zfl", "zfl", 1,
                 "systems {\n    @zdl(\"../orders.zdl\") Shop { service OrderService for (Order) { commands: createOrder } }\n}\n" +
                     "flow BuyFlow {\n    start Buy { code String }\n    when Buy do createOrder { service Shop.OrderService emits OrderCreated }\n    end { completed: OrderCreated }\n}\n"))
             client.notify("textDocument/didOpen", textDocumentItem("$root/orders.zdl", "zdl", 1,
                 "@aggregate entity Order { code String }\nservice OrderService for (Order) { createOrder(Order) Order withEvents OrderCreated }\nevent OrderCreated { code String }\n"))
-            client.request("zenwave/dossier", params("selection" to jsonObject()))
+            client.request("zenwave/dossier", params("project.md"))
         }.then { answer: dynamic ->
-            assertEquals("flows/buy.zfl,orders.zdl", (answer.sources as Array<dynamic>).joinToString(",") { it.path as String })
-            val problems = answer.outline.problems as Array<dynamic>
+            assertEquals("project.md,flows/buy.zfl,orders.zdl", (answer.sources as Array<dynamic>).joinToString(",") { it.path as String })
+            val problems = answer.document.problems as Array<dynamic>
             assertTrue((problems.single().message as String).contains("the folders cannot be listed here"), JSON.stringify(problems))
             assertTrue((answer.document.content as String).contains("createOrder"))
-            client.requestError("zenwave/dossier", params("document" to false))
+            client.requestError("zenwave/dossier", params("docs/iterations/01/iteration.md"))
         }.then { error: dynamic ->
-            assertEquals("documentUnreadable", error.data.kind, "without a selection: the file may exist")
+            assertEquals("documentUnreadable", error.data.kind, "it may exist, and nobody opened it")
             client.worker.terminate()
             assertEquals(null, client.workerError)
         }
