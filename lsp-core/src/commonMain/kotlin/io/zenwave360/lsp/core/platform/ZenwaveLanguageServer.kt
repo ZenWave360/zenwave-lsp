@@ -673,7 +673,7 @@ class ZenwaveLanguageServer(
     }
 
     /**
-     * `zenwave/projectFiles` (spec:flows/project-spec#ps-r7): `{hasSpec, title, summary, files, iterations, boards, missing, problems}` of a `docs/project.md`,
+     * `zenwave/projectFiles` (spec:flows/project-spec#ps-r7): `{hasSpec, title, summary, files, iterations, boards, questions, missing, problems}` of a `docs/project.md`,
      * open or not. [params] and the answer are the JSON of the request.
      *
      * @throws InvalidRequestParamsException for malformed params

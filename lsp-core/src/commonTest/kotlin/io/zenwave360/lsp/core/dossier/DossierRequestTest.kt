@@ -424,6 +424,46 @@ class DossierRequestTest {
     }
 
     @Test
+    fun theOpenQuestionsSayWhichIterationsTheyStop() = runTest {
+        val q = "$WS/docs/questions"
+        fun iteration(vararg useCases: String) = "# One\n\n" + useCases.joinToString("\n") { "- [x](../../use-cases/$it.md)" }
+        val disk = Disk(
+            "$WS/docs/project.md" to "---\nspec:\n  - useCases: docs/use-cases/*.md\n---\n\n# Shop\n",
+            "$WS/docs/use-cases/buy.md" to "# Buy", "$WS/docs/use-cases/pay.md" to "# Pay", "$WS/docs/use-cases/old.md" to "# Old", "$WS/docs/use-cases/later.md" to "# Later",
+            "$WS/docs/iterations/1/iteration.md" to iteration("old", "buy"), "$WS/docs/iterations/1/assurance-report.md" to "# R\n\nreleased: 2026-12-28\n",
+            "$WS/docs/iterations/2/iteration.md" to iteration("buy", "pay"), "$WS/docs/iterations/2/assurance-report.md" to "# R\n\nreleased: no\n",
+            "$WS/docs/iterations/3/iteration.md" to iteration("buy"),
+        )
+        suspend fun answer() = Json.parseToJsonElement(server(disk).projectFiles("""{"textDocument":{"uri":"$WS/docs/project.md"}}""")).jsonObject.getValue("questions").jsonArray.map { it.jsonObject }
+        assertEquals(emptyList(), answer())
+
+        fun question(number: String, blocks: String) = "$q/Q-$number.md" to "# Q-$number One\n\nstatus: open\n$blocks\n\n## Problem\n"
+        disk.texts += mapOf(
+            question("10-two", "blocks: [Pay](../use-cases/pay.md), T-08"), question("1", "blocks: [Buy](../use-cases/buy.md)"), question("2", "blocks: [Old](../use-cases/old.md)"),
+            question("3", "blocks: [Later](../use-cases/later.md)"), question("4", "blocks: T-08, T-09"), question("5", "blocks: all"), question("6", "blocks: nothing"),
+            question("7", "iteration: all"), question("8", "blocks: nothing yet"), question("9", "blocks: [Pay](../use-cases/pay.md), [Scope](../scope.md)"),
+            "$q/README.md" to "# The questions", "$WS/docs/use-cases/Q-11.md" to "# Not one",
+        )
+        fun short(json: kotlinx.serialization.json.JsonElement?) = json!!.jsonArray.joinToString(",") { it.jsonPrimitive.content.removePrefix("$WS/docs/").removeSuffix(".md").removeSuffix("/iteration") }
+        assertEquals(
+            listOf(
+                "Q-1 One | false | use-cases/buy |  | iterations/3,iterations/2 | null",
+                "Q-2 One | false | use-cases/old |  |  | null",
+                "Q-3 One | false | use-cases/later |  |  | null",
+                "Q-4 One | false |  | T-08,T-09 |  | null",
+                "Q-5 One | true |  |  | iterations/3,iterations/2 | null",
+                "Q-6 One | false |  |  |  | null",
+                "Q-7 One | false |  |  |  | It does not say what it blocks",
+                "Q-8 One | false |  |  |  | What it blocks cannot be read: nothing yet",
+                "Q-9 One | false | use-cases/pay |  | iterations/2 | It blocks ../scope.md, which is no use case of the project",
+                "Q-10-two One | false | use-cases/pay | T-08 | iterations/2 | null",
+            ),
+            answer().map { "${it.text("title")} | ${it.text("all")} | ${short(it["useCases"])} | ${short(it["tasks"])} | ${short(it["iterations"])} | ${it["problem"]?.jsonPrimitive?.content}" },
+        )
+        assertEquals("docs/questions/Q-1.md", answer().first().text("path"))
+    }
+
+    @Test
     fun aFileOfAnotherVersionHasTheKindItHasNow() = runTest {
         val disk = shop().also { it.texts["$WS/em/customer.md"] = eventModel }
         fun old(path: String, text: String = eventModel) = DocsSource(SourceKind.USE_CASE, path, text)
