@@ -69,8 +69,7 @@ jobs:
   publish-snapshot:
     needs: wait-for-dsl-snapshot
     if: vars.PUBLISH_MAVEN == 'true'
-    # Pilot for git-maven-publisher snapshots (zenwave360/maven-snapshots, branch main); back to @main once merged there.
-    uses: ZenWave360/release-workflows/.github/workflows/publish-snapshots-gradle.yml@feature/git-snapshots
+    uses: ZenWave360/release-workflows/.github/workflows/publish-snapshots-gradle.yml@main
     with:
       publish-snapshots: ${{ github.event_name == 'workflow_dispatch' && inputs.publish-snapshots }}
       publish-git-snapshots: true
