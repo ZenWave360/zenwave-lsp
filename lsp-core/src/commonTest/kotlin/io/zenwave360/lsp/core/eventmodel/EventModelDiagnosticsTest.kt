@@ -187,6 +187,22 @@ class EventModelDiagnosticsTest {
 
     /** spec:flows/project-spec#ps-r5 */
     @Test
+    fun correctingTheLineOfTheOnlyFindingOfAProjectSaysThatNoneIsLeft() = runTest {
+        val project = "$WS/docs/project.md"
+        fun text(path: String) = project("  - useCases: $path\n")
+        val server = server(Disk(project to text("use-cases/***-*.md"), "$WS/use-cases/a/UC-1.md" to "# One"))
+        val published = mutableListOf<List<String>>()
+        suspend fun check() = server.publishDiagnosticsWithLinks(project) { found -> published += found.map { it.code!! } }
+        server.open(project, text("use-cases/***-*.md"))
+        check()
+        // Two edits with only the last one checked, as when the user types.
+        server.change(project, text("use-cases/**" + "*-*.md "), 2)
+        server.change(project, text("use-cases/**" + "/*-*.md"), 3)
+        repeat(2) { check() }
+        assertEquals(listOf(listOf("spec.invalid"), emptyList()), published)
+    }
+
+    @Test
     fun aZflOfAProjectUsesItsZdlInsteadOfAnotherCopyOfTheModule() = runTest {
         val project = "$WS/docs/project.md"
         val zfl = "$WS/flows/billing.zfl"

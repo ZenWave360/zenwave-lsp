@@ -291,6 +291,7 @@ class ZenwaveLanguageServer(
             shownEventModels.remove(FileUris.key(uri))
             conflictFixes.remove(FileUris.key(uri))
             zflsOfProjects.remove(FileUris.key(uri))
+            projectsWithFindings.remove(FileUris.key(uri))
         }
         eventModels.closed(uri)
         if ((mayBeEventModel(uri) || isComparedZdl(uri)) && !usesEventModels()) eventModels.clear()
@@ -471,8 +472,11 @@ class ZenwaveLanguageServer(
         val entry = getOrBuildCacheEntry(snapshot)
         if (ProjectSourcesFinder.isProject(uri) && !entry.eventModel) {
             val found = eventModels.projectDiagnostics(snapshot)
-            val before = linkChecks.shown(uri)
-            linkChecks.publish(uri, check, snapshot.text, found, now = { sessionStore.get(uri)?.text }) { publish(it, before.isNotEmpty() || it.isNotEmpty()) }
+            val key = FileUris.key(uri)
+            linkChecks.publish(uri, check, snapshot.text, found, now = { sessionStore.get(uri)?.text }) {
+                val hadSome = lock.write { if (it.isEmpty()) projectsWithFindings.remove(key) else !projectsWithFindings.add(key) }
+                publish(it, hadSome || it.isNotEmpty())
+            }
             return
         }
         if (entry.eventModel) {
@@ -517,6 +521,9 @@ class ZenwaveLanguageServer(
             document?.let { dependency to it }
         }.toMap())
     }
+
+    /** The open `project.md` whose last published list was not empty. An edit forgets what was found on its line, and the client still shows it. */
+    private val projectsWithFindings = mutableSetOf<String>()
 
     /** The open ZFLs of a project with a `spec` block: any ZDL of it may be the one of their systems. */
     private val zflsOfProjects = mutableSetOf<String>()
