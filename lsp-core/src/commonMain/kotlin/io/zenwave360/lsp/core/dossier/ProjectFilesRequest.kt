@@ -22,7 +22,8 @@ import kotlinx.serialization.json.put
 
 /**
  * `zenwave/projectFiles` (spec:flows/project-spec#ps-r7): the files that the `spec` block of a `docs/project.md` names, each with its title
- * and its place. The iterations go with what is beside them and what is written there (spec:flows/project-spec#ps-r14, ps-r15).
+ * and its place. The iterations go with what is beside them and what is written there (spec:flows/project-spec#ps-r14, ps-r15), and the open
+ * questions with what they stop (spec:flows/project-spec#ps-r18).
  */
 internal class ProjectFilesRequest(params: String) {
     val uri: String
@@ -96,22 +97,25 @@ internal class ProjectFilesRequest(params: String) {
             val uri = if (iteration.uri.startsWith("http")) resolve(iteration.uri, encoded(name)).also(host::namedBySpec) else spellings.of(uriOf(iteration.folder.child(name)))
             return (read(uri) as? ClosedRead.Text)?.let { uri to it.text }
         }
+        suspend fun useCasesIn(from: String, links: List<String>): List<String> =
+            links.filter { !ResourceReferenceResolver.hasScheme(it) }.map { spellings.of(resolve(from, it)) }.distinctBy(FileUris::key).filter { FileUris.key(it) in useCases }
+        /** The iterations that are not released, with the keys of their use cases. */
+        val pending = mutableListOf<Pair<String, Set<String>>>()
         suspend fun answerOf(iteration: IterationFile): JsonObject {
             val isShared = inFolder.getValue(iteration.folder) > 1
             val contract = if (isShared) null else beside(iteration, iteration.names.contract)
             val report = if (isShared) null else beside(iteration, iteration.names.report)
             val named = own + listOfNotNull(contract, report).map { FileUris.key(it.first) }
             val others = if (isShared) emptyList() else places.markdownIn(iteration.folder, known).filter { FileUris.key(it) !in named }.sortedWith(compareBy(NaturalOrder) { it })
+            val ownUseCases = useCasesIn(iteration.uri, ProjectMarkdown.linksOfIteration(iteration.text))
+            if (report?.second?.let(ProjectMarkdown::releaseOf)?.date == null) pending += iteration.uri to ownUseCases.map(FileUris::key).toSet()
             return buildJsonObject {
                 put("path", iteration.path)
                 put("uri", iteration.uri)
                 put("title", SpecTitles.heading(iteration.text) ?: SpecTitles.nameOf(iteration.uri))
                 iteration.from?.let { put("from", it) }
                 put("shared", isShared)
-                put("useCases", buildJsonArray {
-                    ProjectMarkdown.linksOfIteration(iteration.text).filter { !ResourceReferenceResolver.hasScheme(it) }.map { spellings.of(resolve(iteration.uri, it)) }
-                        .distinctBy(FileUris::key).filter { FileUris.key(it) in useCases }.forEach { add(it) }
-                })
+                put("useCases", buildJsonArray { ownUseCases.forEach { add(it) } })
                 contract?.let { (uri, text) ->
                     put("contract", buildJsonObject { put("uri", uri); ProjectMarkdown.approvalOf(text)?.let { put("approved", it.date.orEmpty()) } })
                 }
@@ -128,6 +132,28 @@ internal class ProjectFilesRequest(params: String) {
             }
         }
         val iterationAnswers = iterations.sortedWith(compareByDescending(NaturalOrder) { it.path }).map { answerOf(it) }
+        suspend fun questionOf(uri: String, text: String): JsonObject {
+            val blocks = ProjectMarkdown.blocksOf(text)
+            val own = blocks?.links.orEmpty().map { it to useCasesIn(uri, listOf(it)).firstOrNull() }
+            val keys = own.mapNotNull { it.second }.map(FileUris::key)
+            return buildJsonObject {
+                put("path", pathOf(uri, root))
+                put("uri", uri)
+                put("title", SpecTitles.heading(text) ?: SpecTitles.nameOf(uri))
+                put("all", blocks?.isAll == true)
+                put("useCases", buildJsonArray { own.mapNotNull { it.second }.distinctBy(FileUris::key).forEach { add(it) } })
+                put("tasks", buildJsonArray { blocks?.tasks.orEmpty().forEach { add(it) } })
+                put("iterations", buildJsonArray { pending.filter { (_, has) -> blocks?.isAll == true || keys.any { it in has } }.forEach { add(it.first) } })
+                // It is no error of the project: the question goes with the ones that stop something.
+                when {
+                    blocks == null || blocks.written.isEmpty() -> "It does not say what it blocks"
+                    blocks.isWrong -> "What it blocks cannot be read: ${SpecTitles.plain(blocks.written)}"
+                    else -> own.firstOrNull { it.second == null }?.let { "It blocks ${it.first}, which is no use case of the project" }
+                }?.let { put("problem", it) }
+            }
+        }
+        val questions = if (spec == null) emptyList() else places.markdownIn(root.child("docs").child("questions"), known).filter { QUESTION.containsMatchIn(SpecTitles.nameOf(it)) }
+            .sortedWith(compareBy(NaturalOrder) { it }).mapNotNull { uri -> (read(uri) as? ClosedRead.Text)?.let { questionOf(uri, it.text) } }
         // Of the repository of project.md, also when the iterations are in another one.
         val boards = iterations.distinctBy { it.names.board }.mapNotNull { (_, _, _, _, names) ->
             if (names.isBoardAddress) names.board to names.board
@@ -140,6 +166,7 @@ internal class ProjectFilesRequest(params: String) {
             put("files", buildJsonArray { files.forEach { add(it) } })
             put("iterations", buildJsonArray { iterationAnswers.forEach { add(it) } })
             put("boards", buildJsonArray { for ((path, uri) in boards) add(buildJsonObject { put("path", path); put("uri", uri) }) })
+            put("questions", buildJsonArray { questions.forEach { add(it) } })
             put("missing", buildJsonArray { missing.forEach { add(it) } })
             put("problems", buildJsonArray { problems.sortedBy { it.first }.forEach { (line, message) -> add(buildJsonObject { put("line", JsonPrimitive(line)); put("message", message) }) } })
         }.toString()
@@ -153,6 +180,7 @@ internal class ProjectFilesRequest(params: String) {
 
     private companion object {
         val eventModeling = EventModeling()
+        val QUESTION = Regex("^Q-\\d+(?!\\d).*\\.md$", RegexOption.IGNORE_CASE)
     }
 }
 
